@@ -428,10 +428,10 @@ CSDR/
 | ADC Supply voltage | PA3 (ADC1_INP15) |
 | ADC NTC | PA4 (ADC1_INP18) |
 | Fan PWM (TIM17_CH1) | PB9 |
-| T/R relay | PB1 |
+| T/R relay | PB2 |
 | PTT | PE1 |
 | DIT / DAH paddle | PE0, PB8 |
 | PW button | PB12 |
-| PW_HOLD | PB2 |
+| PW_HOLD | PB1 |
 | PCA9555 INT | PB14 |
 | PA_OC_ALERT (INA226) | PB13 |

@@ -6,6 +6,7 @@
 /* USER CODE END Header */
 #include "pe4302.h"
 #include "csdr_app.h"
+#include "ctl_bus.h"   /* CtlBus_FrameDone */
 
 /* USER CODE BEGIN PV */
 PE4302_Handle_t g_att;
@@ -76,6 +77,7 @@ static void pe4302_write(PE4302_Handle_t *att, uint8_t val_x2)
   PE4302_BB_DELAY();     /* tLEPW: LE pulse width */
   _LE_L(att);
   _DAT_L(att);
+  CtlBus_FrameDone();   /* restore the ATU shift register (ctl_bus.h) */
 }
 
 /* USER CODE END 0 */
@@ -84,7 +86,7 @@ void PE4302_Init(PE4302_Handle_t *att)
 {
   /* USER CODE BEGIN PE4302_Init_0 */
   /* DATA/CLK = shared control bus (ctl_bus.h); only LE is ATT-private.
-   * BPF/DAC frames clock junk into the PE4312 shift register while LE
+   * DAC/ATU frames clock junk into the PE4312 shift register while LE
    * stays LOW — harmless, the 6-bit frame below overwrites it before LE. */
   att->dat_port = CTL_SDO_GPIO_Port;  att->dat_pin = CTL_SDO_Pin;
   att->clk_port = CTL_SCK_GPIO_Port;  att->clk_pin = CTL_SCK_Pin;

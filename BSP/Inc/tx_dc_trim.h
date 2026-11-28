@@ -8,8 +8,8 @@
   *  qua tụ chặn C21/C22 nên DC cộng vào mẫu I/Q không tới được mixer.  Phần
   *  cứng (sheet 6, .epro 2026-10-25) bơm offset vào IN+ của tầng đảo đầu:
   *
-  *    PA8 TIM1_CH1 (I_BIAS) ─10k─┬─100k─┬─ U13.5 INB+  (tầng B: OUTB = −I)
-  *    PA9 TIM1_CH2 (Q_BIAS) ─10k─┤      ├─ U13.3 INA+  (tầng A: OUTA = −Q)
+  *    PA9 TIM1_CH2 (I_BIAS) ─10k─┬─100k─┬─ U13.5 INB+  (tầng B: OUTB = −I)
+  *    PA8 TIM1_CH1 (Q_BIAS) ─10k─┤      ├─ U13.3 INA+  (tầng A: OUTA = −Q)   [đảo 2026-11-26]
   *                              1µF    1µF ─10k─ TX_BIAS
   *
   *  Tầng C/D đảo lại từ OUTB/OUTA với IN+ = TX_BIAS → cặp nút mux nhận +δ/−δ

@@ -1,8 +1,9 @@
 /* USER CODE BEGIN Header */
 /**
   * @file atu.c
-  * @brief Automatic antenna tuner — L-network over a private 2-chip 74AHC595
-  *        chain.  See atu.h for the pin map, bit layout and search strategy.
+  * @brief Automatic antenna tuner — L-network over a 2-chip 74AHC595 chain on
+  *        the shared CTL bus (own RCLK/OE).  See atu.h for the pin map, bit
+  *        layout and search strategy.
   */
 /* USER CODE END Header */
 #include "atu.h"
@@ -11,6 +12,7 @@
 #include "fsdr_analog.h"
 #include "pa_protect.h"
 #include "w25q.h"
+#include "ctl_bus.h"   /* CtlBus_Shift, CTL_BUS_DELAY — ATU rides the shared bus */
 #include <stdio.h>
 #include <string.h>
 
@@ -125,17 +127,54 @@ static bool     s_word_valid;
  * the L/C ladder relays are independent series/shunt elements, not a mux
  * whose enables must never overlap, so an atomic single-latch update is
  * both correct and kinder to the relay coils. */
+/* ATU_RCLK has a ~1 µs RC (1k/1nF) + 10k pull-down on the PA board to eat
+ * noise spikes picked up in the FPC next to the PA, so the real latch pulse
+ * must be much longer than that: 160 × CTL_BUS_DELAY (≥40 ns each) holds
+ * RCLK HIGH ≥ 6.4 µs.  Plain NOP loop, same "bounded, never hangs" reason as
+ * CTL_BUS_DELAY itself.  Only runs on an actual relay change (rare). */
+#define ATU_RCLK_HOLD_LOOPS  160U
+
 static void atu595_shift(uint16_t word)
 {
-  for (int8_t i = 15; i >= 0; i--) {
-    HAL_GPIO_WritePin(ATU_SER_GPIO_Port, ATU_SER_Pin,
-                      (word & (1U << i)) ? GPIO_PIN_SET : GPIO_PIN_RESET);
-    HAL_GPIO_WritePin(ATU_SRCLK_GPIO_Port, ATU_SRCLK_Pin, GPIO_PIN_SET);
-    HAL_GPIO_WritePin(ATU_SRCLK_GPIO_Port, ATU_SRCLK_Pin, GPIO_PIN_RESET);
-  }
+  /* SER/SRCLK = CTL_SDO/CTL_SCK (ctl_bus.h).  Low-speed GPIO + CTL_BUS_DELAY
+   * between every edge: the old private bit-bang toggled SRCLK in tens of ns,
+   * which double-clocks through a cable. */
+  CtlBus_Shift(word, 16U);
+  CTL_BUS_DELAY();                                   /* data settled, SCK low */
   HAL_GPIO_WritePin(ATU_RCLK_GPIO_Port, ATU_RCLK_Pin, GPIO_PIN_SET);
+  for (uint32_t i = 0U; i < ATU_RCLK_HOLD_LOOPS; i++) CTL_BUS_DELAY();
   HAL_GPIO_WritePin(ATU_RCLK_GPIO_Port, ATU_RCLK_Pin, GPIO_PIN_RESET);
 }
+
+/* ── Shared-bus refresh (see CtlBus_FrameDone in ctl_bus.h) ──────────────
+ * Called at the end of every ATT/DAC frame.  Re-shifts the word that is
+ * already on the relays, WITHOUT latching, so the ATU shift register never
+ * holds another device's bits.  Before ATU_Init has latched anything
+ * (s_word_valid == false) OE is still held HIGH by the PA-board pull-up and
+ * there is nothing valid to restore, so it does nothing. */
+volatile uint32_t dbg_atu_refresh;  /* debug: shadow refreshes (CtlBus_FrameDone) */
+
+void CtlBus_FrameDone(void)
+{
+  if (!s_word_valid) return;
+  CtlBus_Shift(s_word_shadow, 16U);
+  dbg_atu_refresh++;
+}
+
+/* ── Self-heal ───────────────────────────────────────────────────────────
+ * The firmware skips writes when the wanted word equals s_word_shadow, so a
+ * relay state corrupted by a glitch would otherwise never be corrected.
+ * Once per ATU_RELATCH_MS in RX (never under RF), latch the shadow again:
+ * if the relays are right nothing moves, if a glitch changed them they snap
+ * back.  Never during TX or a tune — a corrective move there would be a hot
+ * switch. */
+#define ATU_RELATCH_MS  1000U
+static uint32_t s_relatch_tick;
+volatile uint32_t dbg_atu_relatch;  /* debug: periodic self-heal relatches       */
+/* EMI A/B (GĐ8 Bước C): chu kỳ self-heal chỉnh được lúc chạy qua debugger.
+ * 0 = tắt relatch định kỳ (bus CTL im lặng khi RX) để so birdie/tick 1 Hz;
+ * mặc định giữ ATU_RELATCH_MS. */
+volatile uint32_t dbg_atu_relatch_ms = ATU_RELATCH_MS;
 
 static uint16_t atu_word(uint8_t l, uint8_t c, bool c_tx_side, bool bypass)
 {
@@ -332,17 +371,21 @@ void ATU_Init(void)
   };
   HAL_GPIO_Init(ATU_OE_GPIO_Port, &gi);
 
-  HAL_GPIO_WritePin(ATU_SER_GPIO_Port,   ATU_SER_Pin,   GPIO_PIN_RESET);
-  HAL_GPIO_WritePin(ATU_SRCLK_GPIO_Port, ATU_SRCLK_Pin, GPIO_PIN_RESET);
-  HAL_GPIO_WritePin(ATU_RCLK_GPIO_Port,  ATU_RCLK_Pin,  GPIO_PIN_RESET);
-  gi.Pin = ATU_SER_Pin | ATU_SRCLK_Pin | ATU_RCLK_Pin;
-  HAL_GPIO_Init(ATU_SER_GPIO_Port, &gi);   /* SER/SRCLK/RCLK share GPIOD */
+  /* Only RCLK is ATU-private now; SER/SRCLK are CTL_SDO/CTL_SCK, already
+   * configured (and parked LOW) by MX_GPIO_Init.  PD2/PD3 (old ATU_SER /
+   * ATU_SRCLK) are no longer driven by this driver. */
+  HAL_GPIO_WritePin(ATU_RCLK_GPIO_Port, ATU_RCLK_Pin, GPIO_PIN_RESET);
+  gi.Pin = ATU_RCLK_Pin;
+  HAL_GPIO_Init(ATU_RCLK_GPIO_Port, &gi);
 
   /* Shift the bypass word in while the outputs are still Hi-Z, then enable
-   * them — the relays go straight from "all released" to "bypass". */
+   * them — the relays go straight from "all released" to "bypass".  Every
+   * BPF/ATT/DAC frame sent before this point (their *_Init run earlier) only
+   * left junk in the 595 shift register: OE is HIGH and RCLK never pulsed. */
   s_word_valid = false;
   atu_apply(0U, 0U, false, true);
   HAL_GPIO_WritePin(ATU_OE_GPIO_Port, ATU_OE_Pin, GPIO_PIN_RESET);
+  s_relatch_tick = HAL_GetTick();
 
   s_tune.state     = AST_IDLE;
   s_tune.result    = 0U;
@@ -456,6 +499,17 @@ void ATU_Poll(void)
     s_recall_pending = false;
     if (s_defer_bypass) { s_defer_bypass = false; atu_apply(0U, 0U, false, true); }
     else                { atu_mem_recall(s_recall_freq); }
+  }
+
+  /* Periodic self-heal latch — RX only, idle only (see ATU_RELATCH_MS). */
+  uint32_t relatch_ms = dbg_atu_relatch_ms;
+  if (relatch_ms != 0U && s_word_valid && !g_sdr.tx_mode && !ATU_IsTuning() && !s_recall_pending) {
+    uint32_t t = HAL_GetTick();
+    if ((t - s_relatch_tick) >= relatch_ms) {
+      s_relatch_tick = t;
+      atu595_shift(s_word_shadow);
+      dbg_atu_relatch++;
+    }
   }
 
   if (!ATU_IsTuning()) return;

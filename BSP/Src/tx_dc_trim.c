@@ -52,8 +52,9 @@ void TxDcTrim_Set(int16_t i, int16_t q)
   q = clamp_trim(q);
   if (i == s_i && q == s_q) return;
   s_i = i; s_q = q;
-  TIM1->CCR1 = (uint32_t)(TXDC_ZERO_CODE + i);   /* I → INB+ */
-  TIM1->CCR2 = (uint32_t)(TXDC_ZERO_CODE + q);   /* Q → INA+ */
+  /* 2026-11-26: đảo I/Q ở MCU để gỡ chỗ chéo dây dưới U1 (PCB). */
+  TIM1->CCR2 = (uint32_t)(TXDC_ZERO_CODE + i);   /* PA9 CH2 = I → INB+ */
+  TIM1->CCR1 = (uint32_t)(TXDC_ZERO_CODE + q);   /* PA8 CH1 = Q → INA+ */
 }
 
 void TxDcTrim_FollowBand(uint8_t band)

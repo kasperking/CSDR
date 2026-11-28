@@ -68,17 +68,23 @@ static uint16_t adc_read(ADC_HandleTypeDef *hadc)
 }
 
 /* ── ADC single-shot with explicit channel select ────────── */
-static uint16_t adc_read_ch(ADC_HandleTypeDef *hadc, uint32_t channel)
+static uint16_t adc_read_ch_st(ADC_HandleTypeDef *hadc, uint32_t channel,
+                               uint32_t sampling_time)
 {
   ADC_ChannelConfTypeDef cfg = {0};
   cfg.Channel      = channel;
   cfg.Rank         = ADC_REGULAR_RANK_1;
-  cfg.SamplingTime = ADC_SAMPLETIME_1CYCLE_5;
+  cfg.SamplingTime = sampling_time;
   cfg.SingleDiff   = ADC_SINGLE_ENDED;
   cfg.OffsetNumber = ADC_OFFSET_NONE;
   cfg.Offset       = 0;
   if (HAL_ADC_ConfigChannel(hadc, &cfg) != HAL_OK) return 0U;
   return adc_read(hadc);
+}
+
+static uint16_t adc_read_ch(ADC_HandleTypeDef *hadc, uint32_t channel)
+{
+  return adc_read_ch_st(hadc, channel, ADC_SAMPLETIME_1CYCLE_5);
 }
 
 /* USER CODE END 0 */
@@ -90,7 +96,7 @@ static uint16_t adc_read_ch(ADC_HandleTypeDef *hadc, uint32_t channel)
 void PWR_Init(void)
 {
   /* USER CODE BEGIN PWR_Init_0 */
-  /* PW_HOLD (PB2, GPIO_Output): already driven HIGH in MX_GPIO_Init_2
+  /* PW_HOLD (PB1, GPIO_Output): already driven HIGH in MX_GPIO_Init_2
    * USER CODE to prevent latch dropout; assert again here as belt-and-suspenders. */
   HAL_GPIO_WritePin(PW_HOLD_GPIO_Port, PW_HOLD_Pin, GPIO_PIN_SET);
   s_pwr_held = true;
@@ -158,14 +164,28 @@ void Analog_Init(void)
   /* USER CODE END Analog_Init_0 */
 }
 
+/* NTC has no RC at the pin (no room on the main board): the divider's
+ * ~5 kOhm source impedance cannot charge the sample cap in 1.5 cycles, so this
+ * channel gets a long sampling time plus a 4-sample average (~40 us total,
+ * called every 100 ms from the main loop). */
 uint16_t Analog_ReadNTC_Raw(void)
 {
-  return adc_read_ch(&hadc1, ADC_CHANNEL_18);   /* ADC1_INP18 = PA4 */
+  uint32_t acc = 0U;
+  for (uint32_t i = 0U; i < 4U; i++)
+    acc += adc_read_ch_st(&hadc1, ADC_CHANNEL_18,       /* ADC1_INP18 = PA4 */
+                          ADC_SAMPLETIME_64CYCLES_5);
+  return (uint16_t)(acc >> 2);
 }
 
 uint16_t Analog_ReadVoltage_Raw(void)
 {
-  return adc_read_ch(&hadc1, ADC_CHANNEL_15);   /* ADC1_INP15 = PA3 */
+  /* Divider source impedance 16.7 kΩ (100k||20k) + C194 100 nF at the pin:
+   * longer sampling + 4× average, same as the NTC channel. */
+  uint32_t acc = 0U;
+  for (uint32_t i = 0U; i < 4U; i++)
+    acc += adc_read_ch_st(&hadc1, ADC_CHANNEL_15,       /* ADC1_INP15 = PA3 */
+                          ADC_SAMPLETIME_64CYCLES_5);
+  return (uint16_t)(acc >> 2);
 }
 
 uint16_t Analog_ReadALC_Raw(void)

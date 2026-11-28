@@ -63,6 +63,12 @@ void Error_Handler(void);
 #define LPF_A0_GPIO_Port GPIOC
 #define LPF_A1_Pin GPIO_PIN_1
 #define LPF_A1_GPIO_Port GPIOC
+#define BPF_SER_Pin GPIO_PIN_2
+#define BPF_SER_GPIO_Port GPIOC
+#define BPF_SCK_Pin GPIO_PIN_3
+#define BPF_SCK_GPIO_Port GPIOC
+#define HP_DET_Pin GPIO_PIN_3
+#define HP_DET_GPIO_Port GPIOD
 #define ALC_Pin GPIO_PIN_0
 #define ALC_GPIO_Port GPIOA
 #define SWR_FOR_Pin GPIO_PIN_1
@@ -87,7 +93,7 @@ void Error_Handler(void);
 #define ATT_LATCH_GPIO_Port GPIOB
 #define FAN_Pin GPIO_PIN_9
 #define FAN_GPIO_Port GPIOB
-#define T_R_SW_Pin GPIO_PIN_1
+#define T_R_SW_Pin GPIO_PIN_2
 #define T_R_SW_GPIO_Port GPIOB
 #define PTT_Pin GPIO_PIN_1
 #define PTT_GPIO_Port GPIOE
@@ -97,7 +103,7 @@ void Error_Handler(void);
 #define DAH_GPIO_Port GPIOB
 #define PW_Pin GPIO_PIN_12
 #define PW_GPIO_Port GPIOB
-#define PW_HOLD_Pin GPIO_PIN_2
+#define PW_HOLD_Pin GPIO_PIN_1
 #define PW_HOLD_GPIO_Port GPIOB
 #define ATU_OE_Pin GPIO_PIN_3
 #define ATU_OE_GPIO_Port GPIOB
@@ -107,10 +113,6 @@ void Error_Handler(void);
 #define LPF_A2_GPIO_Port GPIOB
 #define LCD_BL_Pin GPIO_PIN_9
 #define LCD_BL_GPIO_Port GPIOC
-#define ATU_SER_Pin GPIO_PIN_2
-#define ATU_SER_GPIO_Port GPIOD
-#define ATU_SRCLK_Pin GPIO_PIN_3
-#define ATU_SRCLK_GPIO_Port GPIOD
 #define ATU_RCLK_Pin GPIO_PIN_7
 #define ATU_RCLK_GPIO_Port GPIOD
 #define ENC_CH1_Pin GPIO_PIN_12

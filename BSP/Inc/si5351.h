@@ -98,6 +98,13 @@ extern "C" {
 #define SI5351_CLK_SRC_MS          (3U << 2U)   /*!< CLK src = MultiSynth */
 #define SI5351_CLK_SRC_XTAL        (0U << 2U)
 #define SI5351_CLK_IDRV_8MA        (3U << 0U)
+
+/* Drive CLK0 (LO 4×f → 74LVC74).  EMI (GĐ8 Bước C): giữ 8 mA cho tới khi
+ * đo biên độ/sườn tại chân CLK 74LVC74 trên 10m (~120 MHz); thử 6 mA
+ * (SI5351_CLK_IDRV_6MA) hoặc 4 mA để giảm hài LO nếu divider vẫn ổn. */
+#ifndef SI5351_LO_IDRV
+#define SI5351_LO_IDRV             SI5351_CLK_IDRV_8MA
+#endif
 #define SI5351_CLK_IDRV_6MA        (2U << 0U)
 #define SI5351_CLK_IDRV_4MA        (1U << 0U)
 #define SI5351_CLK_IDRV_2MA        (0U << 0U)

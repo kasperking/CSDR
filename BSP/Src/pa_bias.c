@@ -41,6 +41,7 @@ static void bias_dac_write(uint8_t ch, uint16_t code)
   CTL_BUS_DELAY();                       /* tCSSR: CS low → SCK rise */
   CtlBus_Shift(w, 16U);
   HAL_GPIO_WritePin(PA_BIAS_CS_GPIO_PORT, PA_BIAS_CS_GPIO_PIN, GPIO_PIN_SET);
+  CtlBus_FrameDone();   /* khôi phục shift register ATU (ctl_bus.h) */
 
   g_pa_bias.code[ch] = code;
   g_pa_bias.write_count++;

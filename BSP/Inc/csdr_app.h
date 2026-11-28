@@ -207,7 +207,7 @@ extern TxIqCal_t    g_tx_iq_cal[BAND_COUNT];  /* per-band QSE IQ cal; applied at
 /* NTC / ADC */
 #define ADC_VREF_MV       3300U
 #define ADC_FULL_SCALE    65536U
-#define VOLT_DIV_RATIO    4U
+#define VOLT_DIV_RATIO    6U   /* R155 100k / R156 20k → VIN/6, full scale 19.8 V */
 #define NTC_R_SERIES_OHM  10000U
 #define NTC_R_25C_OHM     10000U
 #define NTC_BETA          3950U
@@ -233,6 +233,10 @@ void     CSDR_ClearDspFlags(void);
 void CSDR_ProcessAudioPending(void);
 
 void CSDR_Loop(void);
+
+/* Headphone jack detect (HP_DET, PD3): trạng thái đã chống dội 30 ms,
+ * cập nhật trong CSDR_Loop.  true = đang cắm tai nghe. */
+bool CSDR_HeadphoneInserted(void);
 
 /* Immediate TX/RX transition for full-screen apps (ft8_app beacon).
  * Call ONLY from CSDR_Loop-equivalent context — runs the full apply chain

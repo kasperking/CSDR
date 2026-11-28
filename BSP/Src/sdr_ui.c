@@ -1064,10 +1064,14 @@ void SDR_UI_DrawSidebarLeft(const SDR_UI_State_t *ui)
           }
           break;
 
-        case 2:  /* VOL — "VOL" left, value right, all MED */
+        case 2:  /* VOL — "VOL" left, value right, all MED.  Cắm tai nghe:
+                    nhãn thành "HP" xanh (âm lượng đang ra tai nghe, loa tắt) */
           if (row >= val_off && row < val_off + MED_H) {
             uint16_t fr = row - val_off;
-            ln_medstr(ln,  2U,   fr, "VOL", UI_STATUS_LBL, UI_SBL_BG);
+            if (ui->hp_inserted)
+              ln_medstr(ln,  2U,   fr, "HP",  UI_STATUS_ON,  UI_SBL_BG);
+            else
+              ln_medstr(ln,  2U,   fr, "VOL", UI_STATUS_LBL, UI_SBL_BG);
             ln_medstr(ln, vol_x, fr, vol_str, UI_STATUS_VAL, UI_SBL_BG);
           }
           break;

@@ -37,7 +37,12 @@
 
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
-
+/* EMI (GĐ8 Bước C, 2026-11-28): backlight TIM8_CH4 + fan TIM17_CH1.
+ * Timer clock 240 MHz, ARR 999 (duty 0..1000 giữ nguyên).
+ *   PSC 0 → 240 kHz: hài cách 240 kHz phủ toàn HF (28.080 MHz = FT8 10m +6 kHz).
+ *   PSC 9 →  24 kHz: mỗi vạch hài thấp hơn ~20 dB, ngoài dải nghe, đúng chuẩn
+ *                    PWM quạt (~25 kHz).  Đặt lại 0 để A/B khi đo birdie. */
+#define BL_FAN_PWM_PSC   9U
 /* USER CODE END PD */
 
 /* Private macro -------------------------------------------------------------*/
@@ -832,7 +837,10 @@ static void MX_TIM8_Init(void)
     Error_Handler();
   }
   /* USER CODE BEGIN TIM8_Init 2 */
-
+  /* Override PSC sau init (CubeMX regen ghi lại Prescaler = 0 ở trên). */
+  htim8.Init.Prescaler = BL_FAN_PWM_PSC;
+  __HAL_TIM_SET_PRESCALER(&htim8, BL_FAN_PWM_PSC);
+  htim8.Instance->EGR = TIM_EGR_UG;          /* nạp PSC ngay, timer chưa chạy */
   /* USER CODE END TIM8_Init 2 */
   HAL_TIM_MspPostInit(&htim8);
 
@@ -891,7 +899,9 @@ static void MX_TIM17_Init(void)
     Error_Handler();
   }
   /* USER CODE BEGIN TIM17_Init 2 */
-
+  htim17.Init.Prescaler = BL_FAN_PWM_PSC;
+  __HAL_TIM_SET_PRESCALER(&htim17, BL_FAN_PWM_PSC);
+  htim17.Instance->EGR = TIM_EGR_UG;
   /* USER CODE END TIM17_Init 2 */
   HAL_TIM_MspPostInit(&htim17);
 
@@ -1099,8 +1109,9 @@ static void MX_GPIO_Init(void)
     can revert it. */
   HAL_GPIO_WritePin(GPIOC, LPF_A0_Pin|LPF_A1_Pin|BPF_OE_Pin, GPIO_PIN_SET);
 
-  /*Configure GPIO pin Output Level */
-  HAL_GPIO_WritePin(BPF_RCLK_GPIO_Port, BPF_RCLK_Pin, GPIO_PIN_RESET);
+  /*Configure GPIO pin Output Level — BPF RCLK LOW; BPF 595 private SER/SRCLK
+    (PC2_C/PC3_C) idle LOW: SRCLK shifts on the rising edge. */
+  HAL_GPIO_WritePin(GPIOC, BPF_RCLK_Pin|BPF_SER_Pin|BPF_SCK_Pin, GPIO_PIN_RESET);
 
   /*Configure GPIO pin Output Level — LPF_A2 HIGH (Y7, see above); DAC_CS
     (MCP4822) parked HIGH before any shared-bus clock edge so the DAC never
@@ -1120,8 +1131,9 @@ static void MX_GPIO_Init(void)
   GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
   HAL_GPIO_Init(GPIOA, &GPIO_InitStruct);
 
-  /*Configure GPIO pins : LPF_A0_Pin LPF_A1_Pin BPF_RCLK_Pin BPF_OE_Pin */
-  GPIO_InitStruct.Pin = LPF_A0_Pin|LPF_A1_Pin|BPF_RCLK_Pin|BPF_OE_Pin;
+  /*Configure GPIO pins : LPF_A0_Pin LPF_A1_Pin BPF_SER_Pin BPF_SCK_Pin
+                           BPF_RCLK_Pin BPF_OE_Pin */
+  GPIO_InitStruct.Pin = LPF_A0_Pin|LPF_A1_Pin|BPF_SER_Pin|BPF_SCK_Pin|BPF_RCLK_Pin|BPF_OE_Pin;
   GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
   GPIO_InitStruct.Pull = GPIO_NOPULL;
   GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
@@ -1165,6 +1177,18 @@ static void MX_GPIO_Init(void)
   /*AnalogSwitch Config */
   HAL_SYSCFG_AnalogSwitchConfig(SYSCFG_SWITCH_PA1, SYSCFG_SWITCH_PA1_CLOSE);
 
+  /*AnalogSwitch Config — PC2_C / PC3_C pads (LQFP100 chỉ có pad _C) nối vào
+    PC2/PC3 digital để dùng làm BPF_SER / BPF_SCK (SER/SRCLK riêng của 74AHC595
+    BPF, tách khỏi bus CTL chung). Pad TT_a: KHÔNG chịu 5V. */
+  HAL_SYSCFG_AnalogSwitchConfig(SYSCFG_SWITCH_PC2, SYSCFG_SWITCH_PC2_CLOSE);
+  HAL_SYSCFG_AnalogSwitchConfig(SYSCFG_SWITCH_PC3, SYSCFG_SWITCH_PC3_CLOSE);
+
+  /*Configure GPIO pin : HP_DET_Pin (PD3) — pull-up ngoài R23 100k lên AVDD_CODEC */
+  GPIO_InitStruct.Pin = HP_DET_Pin;
+  GPIO_InitStruct.Mode = GPIO_MODE_INPUT;
+  GPIO_InitStruct.Pull = GPIO_NOPULL;
+  HAL_GPIO_Init(HP_DET_GPIO_Port, &GPIO_InitStruct);
+
   /* USER CODE BEGIN MX_GPIO_Init_2 */
   /* PA_OC_ALERT (PB13): INA226 ALERT output, active-LOW, falling edge.
    * EXTI15_10_IRQn, priority 5 — below audio DMA (0) and USB (2). */
@@ -1183,17 +1207,21 @@ static void MX_GPIO_Init(void)
   HAL_GPIO_Init(PCA9555_INT_PORT, &GPIO_InitStruct);
   /* NVIC already enabled above for EXTI15_10_IRQn */
 
-  /* AUDIO_SD (PC13): LM4871/NS8002 shutdown, active-LOW.
-   * Open-drain so jack NC switch có thể kéo xuống GND song song với MCU.
-   * Pull-up ngoài 10kΩ lên 3.3V trên PCB giữ amp ON khi MCU thả HIGH-Z. */
+  /* AUDIO_SD / SPK_SD (PC13): speaker amp U6 gate qua Q2 đảo cực
+   * (SPK_SD → R24 10k → base Q2 S8050 NPN; collector = U6.1 TPA6211 SHUTDOWN
+   * active-LOW, R25 100k lên 5V).  SPK_SD HIGH = amp TẮT, LOW = amp BẬT.
+   * Khởi tạo HIGH = loa tắt cho tới khi csdr_spk_apply() quyết định.
+   * Open-drain + pull-up nội (~40k): Ib≈52µA ≫ Ic≈49µA/β → Q2 bão hòa sâu.
+   * PCB 11-16 KHÔNG có pull-up ngoài → trước MX_GPIO_Init base Q2 thả nổi,
+   * amp có thể bật lúc reset (bụp) — nên thêm pull-up 10–47k lên 3V3. */
   HAL_GPIO_WritePin(AUDIO_SD_GPIO_Port, AUDIO_SD_Pin, GPIO_PIN_SET);
   GPIO_InitStruct.Pin   = AUDIO_SD_Pin;
   GPIO_InitStruct.Mode  = GPIO_MODE_OUTPUT_OD;
-  GPIO_InitStruct.Pull  = GPIO_NOPULL;
+  GPIO_InitStruct.Pull  = GPIO_PULLUP;
   GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
   HAL_GPIO_Init(AUDIO_SD_GPIO_Port, &GPIO_InitStruct);
 
-  /* PW_HOLD (PB2): CubeMX nhóm nhầm vào block INPUT trên GPIOD.
+  /* PW_HOLD (PB1, U1.35 — swap với T/R_SW 2026-11-22 theo PCB): CubeMX nhóm nhầm vào block INPUT trên GPIOD.
    * Config lại đúng: OUTPUT_PP, initial HIGH để giữ latch nguồn. */
   GPIO_InitStruct.Pin   = PW_HOLD_Pin;
   GPIO_InitStruct.Mode  = GPIO_MODE_OUTPUT_PP;

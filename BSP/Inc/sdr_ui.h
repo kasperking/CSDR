@@ -222,6 +222,7 @@ typedef struct {
   uint8_t   dsp_level;
   uint8_t   active_vfo;    /*!< 0 = VFO A active, 1 = VFO B active */
   bool      fn_active;     /*!< PW-key FN layer latched — "F" badge at header start */
+  bool      hp_inserted;   /*!< Headphone jack cắm (HP_DET) — nhãn VOL → "HP" xanh */
 } SDR_UI_State_t;
 
 /* ── API ─────────────────────────────────────────────────────────────────────

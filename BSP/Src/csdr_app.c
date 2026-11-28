@@ -320,6 +320,8 @@ static void csdr_update_waterfall(void);
 static void csdr_refresh_display(void);
 static void menu_apply_cb(void);
 static void csdr_vox_poll(void);
+static void csdr_hp_det_poll(uint32_t now);
+static void csdr_spk_set_tx_mute(bool mute);
 static uint32_t default_bw_for_mode(SDR_Mode_t m);
 static uint32_t csdr_lo_offset_now(void);
 static void csdr_apply_nco_if(void);
@@ -726,7 +728,7 @@ void CSDR_Init(void)
   BPF_LPF_Init();
   csdr_apply_band(g_sdr.band_idx);
 
-  /* ATU: own 595 chain on the ATU board (atu.h).  Parks the relays in bypass
+  /* ATU: 595 chain on the PA board, shared CTL bus + own RCLK/OE (atu.h).  Parks the relays in bypass
    * and, when the tuner is enabled, recalls the stored solution for the
    * restored frequency.  Runs after csdr_apply_band so band_idx/freq_hz are
    * final — the recall is keyed off freq_hz. */
@@ -1525,6 +1527,9 @@ void CSDR_Loop(void)
 
   /* GPS NMEA → RTC: drain UART ring + parse; no-op tức thì khi không GPS */
   GPS_NMEA_Poll();
+
+  /* Headphone jack detect — chỉ đọc GPIO + chống dội, không chạm I2C/audio */
+  csdr_hp_det_poll(HAL_GetTick());
 
   /* Timed tasks */
   static uint32_t t_analog=0, t_fan=0, t_pwr=0, t_disp=0, t_cat=0, t_wf=0, t_spec=0, t_tx_spec=0;
@@ -3054,6 +3059,7 @@ static void csdr_refresh_display(void)
     ui.freq_b_hz = g_sdr.vfo_b.freq_hz; /* inactive VFO shown in sub-line */
     ui.active_vfo = g_sdr.active_vfo;
     ui.fn_active  = s_fn_active;
+    ui.hp_inserted = CSDR_HeadphoneInserted();
 
     if (BandSel_IsOpen()) {
       BandSel_Render();
@@ -3386,6 +3392,77 @@ static float csdr_vox_peek_level(void)
     if (fs > peak) peak = fs;
   }
   return peak;
+}
+
+/* ── Headphone detect (HP_DET = PD3) ─────────────────────────────────────
+ * Mạch (từ 2026-11-25: tai nghe = LHPOUT→C24→L_OUT, loa = RHPOUT→C23→R_OUT→amp):
+ * jack L_OUT kéo lên AVDD qua R21 → R22/C29 (lọc audio) → gate Q1;
+ * Q1 drain = HP_DET, pull-up R23 100k lên AVDD_CODEC.
+ *   Không cắm: L_OUT ≈ AVDD → Q1 dẫn → HP_DET LOW.
+ *   Cắm tai nghe: tải 16–32 Ω kéo L_OUT ≈ 0 → Q1 tắt → HP_DET HIGH.
+ * Hai kênh HP mang cùng audio RX (sdr_dsp L=R, RLHPBOTH) nên đảo L/R không ảnh hưởng FW.
+ * CHƯA test HW — nếu đo thấy ngược thì đổi HP_DET_INSERTED_LEVEL. */
+#ifndef HP_DET_INSERTED_LEVEL
+#define HP_DET_INSERTED_LEVEL  GPIO_PIN_SET
+#endif
+#define HP_DET_DEBOUNCE_MS     30U
+
+static bool     s_hp_inserted    = false;
+static bool     s_hp_raw_last    = false;
+static bool     s_hp_primed      = false;
+static uint32_t s_hp_raw_edge_ms = 0U;
+static bool     s_spk_tx_mute    = false;
+
+/* Speaker amp gate (SPK_SD = PC13).  Mạch (netlist PCB 2026-11-24):
+ *   SPK_SD → R24 10k → base Q2 (S8050 NPN, E=GND); collector Q2 = U6.1
+ *   (TPA6211 SHUTDOWN, active-LOW) + R25 100k lên SPK_VCC 5V.
+ * Q2 ĐẢO CỰC:  SPK_SD HIGH → Q2 bão hòa → SHUTDOWN≈0V → amp TẮT;
+ *              SPK_SD LOW  → Q2 tắt → SHUTDOWN=5V → amp BẬT.
+ * Loa chỉ bật khi KHÔNG TX-mute và KHÔNG cắm tai nghe (HP_DET).
+ * LƯU Ý HW: jack PHONE.2 kéo SPK_SD xuống GND khi cắm → ép amp BẬT, chống lại
+ * gate này — cần cắt nối PHONE.2→SPK_SD trên PCB.  Chỉ ghi GPIO — không I2C,
+ * không chạm SAI/USB. */
+static void csdr_spk_apply(void)
+{
+  bool on = !s_spk_tx_mute && !s_hp_inserted;
+  HAL_GPIO_WritePin(AUDIO_SD_GPIO_Port, AUDIO_SD_Pin, on ? GPIO_PIN_RESET : GPIO_PIN_SET);
+}
+
+static void csdr_spk_set_tx_mute(bool mute)
+{
+  s_spk_tx_mute = mute;
+  csdr_spk_apply();
+}
+
+static void csdr_hp_det_poll(uint32_t now)
+{
+  bool raw = (HAL_GPIO_ReadPin(HP_DET_GPIO_Port, HP_DET_Pin) == HP_DET_INSERTED_LEVEL);
+  if (!s_hp_primed) {           /* lần đầu: nhận trạng thái ngay, khỏi nháy loa lúc boot */
+    s_hp_primed = true;
+    s_hp_raw_last = raw;
+    s_hp_raw_edge_ms = now;
+    s_hp_inserted = raw;
+    /* MX_GPIO_Init để SPK_SD HIGH (amp TẮT) → bật loa ở đây, sau khi codec
+     * đã init xong (tránh bụp lúc boot), trừ khi đang cắm tai nghe. */
+    csdr_spk_apply();
+    if (raw) g_sdr.display_dirty |= DIRTY_SBL;
+    return;
+  }
+  if (raw != s_hp_raw_last) {
+    s_hp_raw_last    = raw;
+    s_hp_raw_edge_ms = now;
+    return;
+  }
+  if (raw != s_hp_inserted && (now - s_hp_raw_edge_ms) >= HP_DET_DEBOUNCE_MS) {
+    s_hp_inserted = raw;
+    csdr_spk_apply();
+    g_sdr.display_dirty |= DIRTY_SBL;
+  }
+}
+
+bool CSDR_HeadphoneInserted(void)
+{
+  return s_hp_inserted;
 }
 
 static void csdr_vox_poll(void)
@@ -3779,7 +3856,7 @@ static void csdr_finish_rx_hw(void)
         + CSDR_RxLoOffset());
   }
   g_dsp.mic_buf = NULL;  /* TX → RX: DSP_ProcessTX sẽ không được gọi, clear cho an toàn */
-  HAL_GPIO_WritePin(AUDIO_SD_GPIO_Port, AUDIO_SD_Pin, GPIO_PIN_SET); /* amp enable */
+  csdr_spk_set_tx_mute(false); /* amp enable (trừ khi đang cắm tai nghe) */
   WM8731_SetInputSource(&hi2c1, WM8731_I2C_ADDR, false); /* TX → RX: quay về LINE IN (QSD) */
   /* Lift the drain mute (mirrors csdr_apply_volume's mute convention) */
   g_dsp.rx_volume_scale = (g_sdr.volume == 0U) ? 0.0f : 1.0f;
@@ -3945,7 +4022,7 @@ static void csdr_apply_tx(void)
     WM8731_SetInputSource(&hi2c1, WM8731_I2C_ADDR, use_mic_tx);
     g_dsp.mic_buf = use_mic_tx ? s_rx_buf : NULL;
     if (g_sdr.mode != MODE_CW) {
-      HAL_GPIO_WritePin(AUDIO_SD_GPIO_Port, AUDIO_SD_Pin, GPIO_PIN_RESET); /* amp shutdown */
+      csdr_spk_set_tx_mute(true); /* amp shutdown */
     }
     if (pa_fitted) {
       BPF_SetMode(RF_MODE_TX);

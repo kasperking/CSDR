@@ -4,23 +4,35 @@
   * @file    atu.h
   * @brief   Automatic Antenna Tuner — L-network, 16 relays via 2x 74AHC595
   *
-  *  ── Why a private 595 chain (not the BPF one) ───────────────────────────
-  *  The BPF 74AHC595 (bpf_lpf.c) has 2 spare bits and a free QH' cascade
-  *  output, but its PCB neighbourhood is congested — daisy-chaining from it
-  *  would force new traces through the busiest part of the board.  The ATU
-  *  therefore carries its OWN 2-chip 595 chain on the ATU board itself, fed
-  *  by 4 dedicated MCU pins.  BPF timing/word-building is untouched: the two
-  *  chains share nothing but the bit-bang idiom.
+  *  ── Where the chain lives / why it rides the shared CTL bus ─────────────
+  *  2026-11-20: the ATU relays + their 2×74AHC595 chain sit on the PA BOARD,
+  *  behind the PA FPC.  The chain is still NOT daisy-chained from the BPF
+  *  595 (that one stays alone in the congested BPF area on the main board),
+  *  but its SER/SRCLK now share CTL_SDO/CTL_SCK with the BPF 595, the PE4312
+  *  and the MCP4822 (ctl_bus.h) — each device keeps its own latch, so a
+  *  frame for one never moves another's outputs.  This saves 2 FPC pins and
+  *  2 long cross-board traces versus the old 4 dedicated pins.
   *
-  *  ── Pins (reserved in CSDR.ioc as GPIO_Output + Locked, so CubeMX will
-  *     not reassign them; ATU_Init() ALSO configures them itself, which is
-  *     what makes the driver work today without a regen) ─────────────────
-  *    PD2  ATU_SER    – 595 serial data in (first chip in the chain)
-  *    PD3  ATU_SRCLK  – 595 shift clock, shared by both chips
+  *  Price of sharing: other devices' frames leave junk in the ATU shift
+  *  register.  Two defences keep a noise spike on ATU_RCLK from latching it:
+  *    - CtlBus_FrameDone() (called at the end of every BPF/ATT/DAC frame)
+  *      re-shifts the current word without latching, so the shift register
+  *      always holds what is already on the relays;
+  *    - ATU_Poll() re-latches that word once per second in RX (self-heal:
+  *      no relay moves unless a glitch had changed it).
+  *  Plus hardware on the PA board: 10k pull-down + ~1k/1nF RC on ATU_RCLK,
+  *  RCLK flanked by GND pins in the FPC; the latch pulse is ≥6.4 µs.
+  *
+  *  ── Pins ────────────────────────────────────────────────────────────────
+  *    PA6  CTL_SDO    – 595 SER   (shared bus, ctl_bus.h)
+  *    PA5  CTL_SCK    – 595 SRCLK (shared bus, both chips)
   *    PD7  ATU_RCLK   – 595 storage-register latch, shared (pulse HIGH->LOW)
   *    PB3  ATU_OE     – 595 output-enable, active-LOW, shared
+  *  PD7/PB3 are reserved in CSDR.ioc (GPIO_Output + Locked); ATU_Init()
+  *  configures them itself.  PD2/PD3 (old ATU_SER/ATU_SRCLK) are no longer
+  *  used by this driver and can be freed in CubeMX.
   *
-  *  ATU_OE requires a 10k pull-up to 3V3 ON THE ATU BOARD.  It holds the
+  *  ATU_OE requires a 10k pull-up to 3V3 ON THE PA BOARD.  It holds the
   *  595 outputs in Hi-Z from power-on (and whenever the control cable is
   *  unplugged) until ATU_Init() shifts a known-good word in — see ATU_Init.
   *  PB3 carries PinState=GPIO_PIN_SET in the .ioc for the same reason: if
@@ -47,7 +59,7 @@
   *  ── 595 chain bit map ───────────────────────────────────────────────────
   *  atu595_shift() sends bit15 first, so after 16 clocks the HIGH byte has
   *  travelled through chip 1 into chip 2 (the far chip) and the LOW byte
-  *  sits in chip 1 (the near chip, wired directly to ATU_SER):
+  *  sits in chip 1 (the near chip, wired directly to SER = CTL_SDO):
   *
   *    chip 1 (near)  QA..QG = bit0..bit6  = L1..L7  inductor relays
   *                   QH     = bit7        = C-side select relay
@@ -73,7 +85,7 @@
   *
   *  BYPASS relay: 1 = the whole L/C network is shorted out of the RF path.
   *  Asserted at init and whenever the ATU is disabled, so a radio with no
-  *  ATU board fitted (or a disabled one) behaves exactly as before.
+  *  ATU fitted on the PA board (or a disabled one) behaves exactly as before.
   *
   *  ── Tune cycle ──────────────────────────────────────────────────────────
   *  Non-blocking state machine, one relay move + one SWR reading per
@@ -114,7 +126,7 @@ extern "C" {
 #endif
 
 #include "stm32h7xx_hal.h"
-#include "main.h"   /* authoritative GPIO pin defines: ATU_SER_Pin, ATU_OE_Pin, ... */
+#include "main.h"   /* authoritative GPIO pin defines: ATU_RCLK_Pin, ATU_OE_Pin, ... */
 #include <stdint.h>
 #include <stdbool.h>
 

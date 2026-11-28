@@ -379,7 +379,7 @@ HAL_StatusTypeDef SI5351_SetQSDFrequency(SI5351_Handle_t *si, uint32_t freq_hz)
 
   /* ── 7. CLK0 control: PLL_A source, MS divider, 8 mA ─── */
   ret = SI5351_WriteReg(si, SI5351_REG_CLK0_CTRL,
-                         (uint8_t)(SI5351_CLK_SRC_MS | SI5351_CLK_IDRV_8MA));
+                         (uint8_t)(SI5351_CLK_SRC_MS | SI5351_LO_IDRV));
   if (ret != HAL_OK) { return ret; }
 
   /* ── 8. Reset PLL_A ───────────────────────────────────── */
