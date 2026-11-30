@@ -158,6 +158,24 @@ _Static_assert(
     (HW_HSE_FREQ_HZ / HW_PLL1_M) * HW_PLL1_N / HW_PLL1_P == 480000000UL,
     "PLL1 config does not produce 480 MHz SYSCLK. "
     "Re-run: python tools/hw_config.py");
+
+/* (3) HSE config must match the oscillator actually fitted on the board.
+ *     (1)/(2) only prove the generated files agree with each other; this one
+ *     catches "selected the production board but kept the dev-board 25 MHz
+ *     crystal settings".  Keep in sync with BOARD_REQUIRED_HSE in hw_config.py.
+ *     PRODUCTION: X2 Epson 24 MHz clipped-sine TCXO, AC-coupled into PH0,
+ *     oscillator mode (RCC_HSE_ON) — NOT bypass (H743 bypass needs CMOS levels). */
+#ifndef HW_BOARD_TYPE
+#error "hw_config_active.h has no HW_BOARD_TYPE. Re-run: python tools/hw_config.py"
+#endif
+#if HW_BOARD_TYPE == HW_BOARD_PRODUCTION
+_Static_assert(HW_HSE_FREQ_HZ == 24000000UL,
+    "Production board has a 24 MHz TCXO (X2) but HW_HSE_FREQ_HZ != 24 MHz. "
+    "Re-run: python tools/hw_config.py  (HSE 24 MHz, source CRYSTAL)");
+_Static_assert(HW_HSE_RCC_MODE == RCC_HSE_ON,
+    "Production board: clipped-sine TCXO needs RCC_HSE_ON (oscillator mode), "
+    "not RCC_HSE_BYPASS. Re-run: python tools/hw_config.py  (source CRYSTAL)");
+#endif
 /* USER CODE END 0 */
 
 /**

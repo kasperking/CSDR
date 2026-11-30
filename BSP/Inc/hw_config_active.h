@@ -60,6 +60,13 @@
  * Must be <= SPEC_H (72). Valid range 1-64.                             */
 #define HW_DMA_CHUNK_ROWS   8U
 
+/* -- Board type ----------------------------------------------------------
+ * main.c static-asserts that the HSE config matches the board fitted.   */
+#define HW_BOARD_TEST       1
+#define HW_BOARD_PRODUCTION 2
+#define HW_BOARD_LONG_FPC   3
+#define HW_BOARD_TYPE       HW_BOARD_TEST
+
 /* -- HSE clock source and PLL configuration -----------------------------
  * hw_config.py also patches Core/Src/main.c (PLL1/PLL2 dividers,
  * HSEState) and HSE_VALUE in stm32h7xx_hal_conf.h / system_stm32h7xx.c.

@@ -116,7 +116,8 @@ SETTINGS = OrderedDict([
         "label":   "HSE Source",
         "choices": OrderedDict([
             ("CRYSTAL", "Crystal       (RCC_HSE_ON,     passive oscillator)"),
-            ("TCXO",    "TCXO          (RCC_HSE_BYPASS,  active clock input)"),
+            ("TCXO",    "TCXO (CMOS)   (RCC_HSE_BYPASS,  CMOS-level output only;"
+                        " clipped-sine TCXO -> use CRYSTAL + series cap)"),
             ("BYPASS",  "Clock bypass  (RCC_HSE_BYPASS,  external signal)"),
         ]),
         "default": "CRYSTAL",
@@ -188,7 +189,7 @@ PRESETS = OrderedDict([
             "lcd_controller":  "ST7796", "lcd_color_order": "BGR",
             "fmc_bus_width":   "8BIT",   "gpio_speed":      "VERY_HIGH",
             "board_type":      "PRODUCTION", "dma_chunk_rows": "8",
-            "hse_source":      "CRYSTAL","hse_freq_hz":     "25000000",
+            "hse_source":      "CRYSTAL","hse_freq_hz":     "24000000",
             "storage_type":    "W25Q_NOR", "w25q_model":    "W25Q128",
             "encoder_type":    "EC11",
         },
@@ -292,6 +293,16 @@ BOARD_LABEL = {
     "TEST":       "Test board",
     "PRODUCTION": "Production board",
     "LONG_FPC":   "Long FPC debug",
+}
+
+# HSE fitted on each board: (freq_hz, hse_source).  None = any (dev boards).
+# PRODUCTION: X2 Epson 24 MHz clipped-sine TCXO AC-coupled into PH0, run in
+# oscillator mode (RCC_HSE_ON) so the internal Pierce inverter self-biases.
+# Mirrored by the HW_BOARD_TYPE static asserts in Core/Src/main.c.
+BOARD_REQUIRED_HSE = {
+    "TEST":       None,
+    "PRODUCTION": (24_000_000, "CRYSTAL"),
+    "LONG_FPC":   None,
 }
 
 # Known W25Q model -> capacity in Mbit
@@ -550,6 +561,13 @@ def validate(cfg):
         )
         return errors, warnings
 
+    req = BOARD_REQUIRED_HSE.get(board)
+    if req is not None and (hse_hz != req[0] or cfg["hse_source"] != req[1]):
+        errors.append(
+            f"{BOARD_LABEL[board]} has a {req[0]/1e6:.3f} MHz HSE fitted and needs "
+            f"HSE Source = {req[1]} (got {hse_hz/1e6:.3f} MHz {cfg['hse_source']})."
+        )
+
     pll1 = compute_pll1(hse_hz)
     if pll1 is None:
         errors.append(
@@ -777,6 +795,13 @@ def generate_header(cfg, r):
         "/* -- LCD DMA push chunk size (spectrum strip height) --------------------\n"
         " * Must be <= SPEC_H (72). Valid range 1-64.                             */\n"
         f"#define HW_DMA_CHUNK_ROWS   {r['dma_rows']}U\n"
+        "\n"
+        "/* -- Board type ----------------------------------------------------------\n"
+        " * main.c static-asserts that the HSE config matches the board fitted.   */\n"
+        "#define HW_BOARD_TEST       1\n"
+        "#define HW_BOARD_PRODUCTION 2\n"
+        "#define HW_BOARD_LONG_FPC   3\n"
+        f"#define HW_BOARD_TYPE       HW_BOARD_{cfg['board_type']}\n"
         "\n"
         "/* -- HSE clock source and PLL configuration -----------------------------\n"
         " * hw_config.py also patches Core/Src/main.c (PLL1/PLL2 dividers,\n"
