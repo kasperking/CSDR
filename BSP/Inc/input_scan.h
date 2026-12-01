@@ -42,17 +42,20 @@ extern "C" {
 #define PCA9555_INT_PIN      GPIO_PIN_15
 #define PCA9555_INT_PORT     GPIOB
 
-/* PCA9555 bit assignments — Port 0 (bits 6:0).
- * PTT/DIT/DAH are direct MCU (PE1/PE0/PB8) — NOT on PCA9555.
- * Port 1 (bits 15:8) is reserved for future expansion. */
-#define PCA_BIT_MENU    0U   /*!< MENU key */
-#define PCA_BIT_BAND    1U   /*!< BAND key */
-#define PCA_BIT_MODE    2U   /*!< MODE key */
-#define PCA_BIT_F1      3U   /*!< F1 key   */
-#define PCA_BIT_F2      4U   /*!< F2 key   */
-#define PCA_BIT_F3      5U   /*!< F3 key   */
-#define PCA_BIT_F4      6U   /*!< F4 key   */
-#define PCA_BIT_TUNE    7U   /*!< TUNE key (dedicated, momentary push-to-tune) */
+/* PCA9555 bit assignments (raw: P0 = bits 7:0, P1 = bits 15:8).
+ * Pin map follows UI_PCB 2026-12-01 (chosen for routing, not order):
+ *   P0.0 pin4 MODE, P0.1 pin5 BAND, P0.2 pin6 MENU
+ *   P1.0 pin13 TUNE, P1.1 pin14 F4, P1.2 pin15 F3, P1.3 pin16 F2, P1.4 pin17 F1
+ * Unused: P0.3-P0.7 (pins 7-11), P1.5-P1.7 (pins 18-20).
+ * PTT/DIT/DAH are direct MCU (PE1/PE0/PB8) — NOT on PCA9555. */
+#define PCA_BIT_MODE    0U   /*!< MODE key — P0.0 */
+#define PCA_BIT_BAND    1U   /*!< BAND key — P0.1 */
+#define PCA_BIT_MENU    2U   /*!< MENU key — P0.2 */
+#define PCA_BIT_TUNE    8U   /*!< TUNE key — P1.0 (dedicated, momentary push-to-tune) */
+#define PCA_BIT_F4      9U   /*!< F4 key   — P1.1 */
+#define PCA_BIT_F3     10U   /*!< F3 key   — P1.2 */
+#define PCA_BIT_F2     11U   /*!< F2 key   — P1.3 */
+#define PCA_BIT_F1     12U   /*!< F1 key   — P1.4 */
 
 /* ── INT-driven scan ────────────────────────────────────────────────────── */
 
