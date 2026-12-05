@@ -51,6 +51,25 @@ extern "C" {
 #define PA_BIAS_CS_GPIO_PORT    DAC_CS_GPIO_Port
 #define PA_BIAS_CS_GPIO_PIN     DAC_CS_Pin
 
+/* ─── PA_BIAS_EN — PA10 (U1 pin 69) → FPC → PA board ─────────────────────
+ *  PA board: PA_BIAS_EN → R200 4.7k → BIAS_OK (R201 47k kéo xuống, D200
+ *  BAT54 về PA_OC_ALERT) → Q200 đảo → BIAS_KILL → Q201 kẹp BIAS_1/BIAS_2
+ *  (và bias driver) về GND.  HIGH = cho phép bias, LOW = kẹp bias.
+ *  Active-HIGH và R201 kéo xuống → lúc reset/hi-Z/rút cáp bias luôn bị kẹp.
+ *  ALERT (INA226) vẫn cắt cứng qua D200 bất kể mức chân này.
+ *  Module tự init (giống DAC_CS) — .ioc chỉ cần để PA10 trống. */
+#define PA_BIAS_EN_GPIO_PORT    GPIOA
+#define PA_BIAS_EN_GPIO_PIN     GPIO_PIN_10
+
+/* Đóng/cắt đường bias trên PA board — 1 lần ghi BSRR, atomic, gọi được từ
+ * ISR.  Dùng trực tiếp chỉ cho đường TX "bypass" csdr_apply_tx (SWR scan)
+ * và ISR quá dòng; đường TX thường đi qua PA_Bias_OnTxStart/OnRxFinish. */
+static inline void PA_Bias_SetEnable(bool on)
+{
+  HAL_GPIO_WritePin(PA_BIAS_EN_GPIO_PORT, PA_BIAS_EN_GPIO_PIN,
+                    on ? GPIO_PIN_SET : GPIO_PIN_RESET);
+}
+
 /* Mức bias lưu ở đơn vị 0..200 = 0..100% full-scale DAC (bước 0.5% ≈ 10 mV
  * tại chân DAC ≈ 26 mV tại gate sau op-amp ×2.5) — đủ mịn cho chỉnh Idq. */
 #define PA_BIAS_LEVEL_MAX       200U
@@ -123,6 +142,12 @@ void PA_Bias_OnFault(void);
   *         về target.  No-op khi src=FIXED hoặc auto-cal đang giữ DAC.
   */
 void PA_Bias_Tick(void);
+
+/**
+  * @brief  true khi DAC đã tới target (ramp xong) — hoặc src=FIXED / không
+  *         armed.  Dùng cho đường TX blocking (SWR scan) tự bơm Tick.
+  */
+bool PA_Bias_Settled(void);
 
 /* ─── Auto-cal Idq closed-loop (kênh A / Bias 1 — tầng final) ─────────────
  * Máy trạng thái non-blocking chạy trong CSDR_Loop: key TX với drive = 0

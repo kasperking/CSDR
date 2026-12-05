@@ -110,6 +110,10 @@ void PA_OC_AlertISR(void)
     g_pa_oc.fault_count++;
     g_pa_oc.fault_tick_ms = HAL_GetTick();
 
+    /* Kẹp bias ngay (BSRR, atomic) — ALERT đã cắt cứng qua D200, đây là lớp
+     * thứ 2 để khi INA226 nhả latch, EN đã LOW chứ không đợi drain TX→RX. */
+    PA_Bias_SetEnable(false);
+
     /* Yêu cầu CSDR_Loop tắt TX qua cờ deferred (giống cat_tx_dirty pattern) */
     g_sdr.tx_mode      = false;
     g_sdr.cat_tx_dirty = true;

@@ -22,9 +22,10 @@ static uint32_t s_btn_down_tick = 0U;
 /* USER CODE BEGIN 0 */
 
 /* ── SWR Tandem Match coupler constants ──────────────────────────────────
- *  Core   : BN-61-202 binocular, N = 10 turns secondary, 1 turn primary
- *  Diode  : BAT46JFILM Schottky — Vf ≈ 0.22V at ~2mA detection current
- *  Load   : R36/R54 = 510Ω || C113/C117 = 100nF → peak detector
+ *  Core   : BN-43-202 binocular (PA board T500), N = 10 turns, 1 turn primary
+ *  Diode  : BAT41ZFILM Schottky (D500/D501) — Vf ≈ 0.33V at ~0.6mA
+ *  Load   : C500/C501 100nF → R502/R503 1.5k → R504/R505 5.1k to GND
+ *           (k = 0.773, ~6.6kΩ load keeps the 50Ω coupler ports balanced)
  *  Ref    : STM32H7 16-bit ADC, Vref = 3.3V
  *
  *  Transfer function (N=10, Z0=50Ω):
@@ -34,15 +35,19 @@ static uint32_t s_btn_down_tick = 0U;
  *    P_mW             = (V_ADC/k + Vf)² × 1000
  *
  *  ADC input divider k derived from PA hardware rating (g_sdr.pa_watts):
- *    pa_watts =   0 → R49=0Ω   (k=1.000, P_max≈12W)
- *    pa_watts =  20 → R49=150Ω (k≈0.776, P_max≈20W)
- *    pa_watts =  45 → R49=510Ω (k≈0.509, P_max≈45W)
- *    pa_watts = 100 → R49=1kΩ  (k≈0.338, P_max≈100W)
- *  Formula: k = 3.3 / (sqrt(pa_watts) − Vf), clamped to 1.0
+ *    pa_watts =   0 → k=1.000, P_max≈12W
+ *    pa_watts =  20 → k≈0.776 (HW: 1.5k/5.1k = 0.773), P_max≈20W
+ *    pa_watts =  45 → k≈0.509, P_max≈45W
+ *    pa_watts = 100 → k≈0.338, P_max≈100W
+ *  Formula: k = 3.3 / (sqrt(pa_watts) − SWR_K_DESIGN_VF), clamped to 1.0
+ *  SWR_K_DESIGN_VF is frozen at the value the divider table was designed
+ *  with, so changing the detector diode (SWR_DIODE_VF) does not move k away
+ *  from the resistors actually fitted.
  * ─────────────────────────────────────────────────────────────────────── */
-#define SWR_N           10U                /* Secondary turns (BN-61-202)  */
+#define SWR_N           10U                /* Secondary turns (BN-43-202)  */
 #define SWR_Z0          50U                /* System impedance (Ω)         */
-#define SWR_DIODE_VF    0.22f              /* BAT46JFILM Vf at 2mA, 25°C  */
+#define SWR_DIODE_VF    0.33f              /* BAT41ZFILM Vf at ~0.6mA, 25°C (est.; PWR Scale cal trims the rest) */
+#define SWR_K_DESIGN_VF 0.22f              /* Vf used to size the divider table — do not change */
 #define SWR_ADC_SCALE   (3.3f / 65535.0f) /* 16-bit ADC, 3.3V Vref       */
 #define SWR_MIN_VADC    0.05f              /* Below this → noise floor, P=0 */
 /* P_mW = (V_ADC/k + Vf)^2 × N^2/(2×Z0) × 1000                           */
@@ -54,7 +59,7 @@ static inline float swr_k(void)
 {
     uint8_t w = g_sdr.pa_watts;
     if (w <= 12U) return 1.0f;
-    float k = 3.3f / (sqrtf((float)w) - SWR_DIODE_VF);
+    float k = 3.3f / (sqrtf((float)w) - SWR_K_DESIGN_VF);
     return (k > 1.0f) ? 1.0f : k;
 }
 

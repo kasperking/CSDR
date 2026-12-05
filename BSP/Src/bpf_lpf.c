@@ -69,16 +69,16 @@ static lpf_band_t s_lpf_band = LPF_OFF;
 
 /* LPF per band: band_idx → lpf_band_t (= 74HC238 A2:A1:A0 address) */
 static const lpf_band_t lpf_map[BAND_COUNT] = {
-  LPF_1M8,     /* 160m — 1.8 MHz  → Y0 */
-  LPF_3M5,     /* 80m  — 3.5 MHz  → Y1 */
-  LPF_5M8,     /* 60m  — 5.3 MHz  → Y2 */
-  LPF_8_17M,   /* 40m  — 7.0 MHz  → Y3 */
-  LPF_8_17M,   /* 30m  — 10.1 MHz → Y3 */
-  LPF_8_17M,   /* 20m  — 14.0 MHz → Y3 */
-  LPF_17_32M,  /* 17m  — 18.1 MHz → Y4 */
-  LPF_17_32M,  /* 15m  — 21.0 MHz → Y4 */
-  LPF_17_32M,  /* 12m  — 24.9 MHz → Y4 */
-  LPF_17_32M,  /* 10m  — 28.0 MHz → Y4 */
+  LPF_160M,    /* 160m — 1.8 MHz  → Y3 */
+  LPF_80M,     /* 80m  — 3.5 MHz  → Y2 */
+  LPF_60_40M,  /* 60m  — 5.3 MHz  → Y1 */
+  LPF_60_40M,  /* 40m  — 7.0 MHz  → Y1 */
+  LPF_30_20M,  /* 30m  — 10.1 MHz → Y4 */
+  LPF_30_20M,  /* 20m  — 14.0 MHz → Y4 */
+  LPF_17_15M,  /* 17m  — 18.1 MHz → Y5 */
+  LPF_17_15M,  /* 15m  — 21.0 MHz → Y5 */
+  LPF_12_10M,  /* 12m  — 24.9 MHz → Y0 */
+  LPF_12_10M,  /* 10m  — 28.0 MHz → Y0 */
 };
 
 /* Default frequency per band */

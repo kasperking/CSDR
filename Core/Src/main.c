@@ -1201,7 +1201,7 @@ static void MX_GPIO_Init(void)
   HAL_SYSCFG_AnalogSwitchConfig(SYSCFG_SWITCH_PC2, SYSCFG_SWITCH_PC2_CLOSE);
   HAL_SYSCFG_AnalogSwitchConfig(SYSCFG_SWITCH_PC3, SYSCFG_SWITCH_PC3_CLOSE);
 
-  /*Configure GPIO pin : HP_DET_Pin (PD3) — pull-up ngoài R23 100k lên AVDD_CODEC */
+  /*Configure GPIO pin : HP_DET_Pin (PD3) — pull-up ngoài R30 100k lên AVDD_CODEC */
   GPIO_InitStruct.Pin = HP_DET_Pin;
   GPIO_InitStruct.Mode = GPIO_MODE_INPUT;
   GPIO_InitStruct.Pull = GPIO_NOPULL;
@@ -1225,13 +1225,12 @@ static void MX_GPIO_Init(void)
   HAL_GPIO_Init(PCA9555_INT_PORT, &GPIO_InitStruct);
   /* NVIC already enabled above for EXTI15_10_IRQn */
 
-  /* AUDIO_SD / SPK_SD (PC13): speaker amp U6 gate qua Q2 đảo cực
-   * (SPK_SD → R24 10k → base Q2 S8050 NPN; collector = U6.1 TPA6211 SHUTDOWN
-   * active-LOW, R25 100k lên 5V).  SPK_SD HIGH = amp TẮT, LOW = amp BẬT.
+  /* AUDIO_SD / SPK_SD (PC13): speaker amp U4 gate qua Q1 đảo cực
+   * (SPK_SD → R27 10k → base Q1 S8050 NPN; collector = U4.1 TPA6211 SHUTDOWN
+   * active-LOW, R24 100k lên SPK_VCC 5V).  SPK_SD HIGH = amp TẮT, LOW = amp BẬT.
    * Khởi tạo HIGH = loa tắt cho tới khi csdr_spk_apply() quyết định.
-   * Open-drain + pull-up nội (~40k): Ib≈52µA ≫ Ic≈49µA/β → Q2 bão hòa sâu.
-   * PCB 11-16 KHÔNG có pull-up ngoài → trước MX_GPIO_Init base Q2 thả nổi,
-   * amp có thể bật lúc reset (bụp) — nên thêm pull-up 10–47k lên 3V3. */
+   * Pull-up ngoài R13 47k lên MCU_VDD (PCB 12-02) giữ amp TẮT cả lúc reset;
+   * open-drain + pull-up nội (~40k) ‖ R13 → Ib≈80µA ≫ Ic≈50µA/β → Q1 bão hòa sâu. */
   HAL_GPIO_WritePin(AUDIO_SD_GPIO_Port, AUDIO_SD_Pin, GPIO_PIN_SET);
   GPIO_InitStruct.Pin   = AUDIO_SD_Pin;
   GPIO_InitStruct.Mode  = GPIO_MODE_OUTPUT_OD;

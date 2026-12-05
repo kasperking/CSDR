@@ -54,12 +54,16 @@
   *  Decoder enable pins E1/E2/E3 are hardwired on PCB (always enabled).
   *  Enum value = decoder address: (uint8_t)lpf_band_t → A2:A1:A0 directly.
   *
-  *  A2:A1:A0 = 000 → Y0  LPF_1M8    — 1.8 MHz  (160m TX)
-  *  A2:A1:A0 = 001 → Y1  LPF_3M5    — 3.5 MHz  (80m TX)
-  *  A2:A1:A0 = 010 → Y2  LPF_5M8    — 5.8 MHz  (60m TX)
-  *  A2:A1:A0 = 011 → Y3  LPF_8_17M  — 8-17 MHz (40m/30m/20m TX)
-  *  A2:A1:A0 = 100 → Y4  LPF_17_32M — 17-32 MHz(17m..6m TX)
-  *  A2:A1:A0 = 101 → Y5  (unused, unconnected)
+  *  PA_BOARD (2026-12-03): 6 × 7-pole Chebyshev, one G6K-2F DPDT relay per
+  *  filter (NC poles short the idle filter ends to GND), driven by ULN2003A.
+  *  Y→relay order follows the PA_PCB layout (2026-12-03 remap for planar
+  *  routing of the ULN2003 outputs), NOT the filter order:
+  *  A2:A1:A0 = 000 → Y0  LPF_12_10M  — fc 31 MHz   (12m/10m)  K406
+  *  A2:A1:A0 = 001 → Y1  LPF_60_40M  — fc 7.8 MHz  (60m/40m)  K403
+  *  A2:A1:A0 = 010 → Y2  LPF_80M     — fc 4.3 MHz  (80m)      K402
+  *  A2:A1:A0 = 011 → Y3  LPF_160M    — fc 2.3 MHz  (160m)     K401
+  *  A2:A1:A0 = 100 → Y4  LPF_30_20M  — fc 16 MHz   (30m/20m)  K404
+  *  A2:A1:A0 = 101 → Y5  LPF_17_15M  — fc 22.5 MHz (17m/15m)  K405
   *  A2:A1:A0 = 110 → Y6  (unused, unconnected)
   *  A2:A1:A0 = 111 → Y7  LPF_OFF    — all relay coils released
   ******************************************************************************
@@ -128,14 +132,16 @@ typedef enum {
 /* ── LPF decoder band enum ──────────────────────────────────
  * Enum value = 74HC238 address (A2:A1:A0) written to MCU GPIO.
  * Cast to uint8_t to get the 3-bit decoder address directly.
- * Y5 and Y6 are unused/unconnected on the PCB.
- * LPF_OFF selects Y7 (unconnected) — all relay coils released.  */
+ * Y6 is unused/unconnected on the PA board.
+ * LPF_OFF selects Y7 (unconnected) — all relay coils released.
+ * NOTE: the LPF sits in the RX path too (T/R relay), so LPF_OFF = RX deaf. */
 typedef enum {
-  LPF_1M8    = 0U,   /* A2:A1:A0=000 → Y0 — 1.8 MHz  (160m) */
-  LPF_3M5    = 1U,   /* A2:A1:A0=001 → Y1 — 3.5 MHz  (80m)  */
-  LPF_5M8    = 2U,   /* A2:A1:A0=010 → Y2 — 5.8 MHz  (60m)  */
-  LPF_8_17M  = 3U,   /* A2:A1:A0=011 → Y3 — 8-17 MHz (40m/30m/20m) */
-  LPF_17_32M = 4U,   /* A2:A1:A0=100 → Y4 — 17-32 MHz(17m..6m)     */
+  LPF_160M   = 3U,   /* A2:A1:A0=011 → Y3 — fc 2.3 MHz  (160m)      */
+  LPF_80M    = 2U,   /* A2:A1:A0=010 → Y2 — fc 4.3 MHz  (80m)       */
+  LPF_60_40M = 1U,   /* A2:A1:A0=001 → Y1 — fc 7.8 MHz  (60m/40m)   */
+  LPF_30_20M = 4U,   /* A2:A1:A0=100 → Y4 — fc 16 MHz   (30m/20m)   */
+  LPF_17_15M = 5U,   /* A2:A1:A0=101 → Y5 — fc 22.5 MHz (17m/15m)   */
+  LPF_12_10M = 0U,   /* A2:A1:A0=000 → Y0 — fc 31 MHz   (12m/10m)   */
   LPF_OFF    = 7U,   /* A2:A1:A0=111 → Y7 — all relays released     */
 } lpf_band_t;
 

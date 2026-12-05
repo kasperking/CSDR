@@ -19,6 +19,8 @@
 #include "sdr_ui.h"
 #include "bpf_lpf.h"
 #include "pa_protect.h"
+#include "pa_bias.h"     /* vòng đời bias — scan keys PA trực tiếp      */
+#include "pa_overcurrent.h" /* g_pa_oc.fault_latched — abort khi quá dòng */
 #include <string.h>
 #include <stdio.h>
 #include <math.h>
@@ -112,10 +114,29 @@ static void scan_tx_on(uint32_t freq_hz)
     if (g_sdr.si5351_ok)
         SI5351_SetQSDFrequency(&g_si5351, freq_hz);
     HAL_GPIO_WritePin(T_R_SW_GPIO_Port, T_R_SW_Pin, GPIO_PIN_SET);
+    /* Scan đi tắt csdr_apply_tx → tự gọi vòng đời bias: nhả kẹp PA_BIAS_EN
+     * (PA board) + arm ramp DAC.  CSDR_Loop không chạy trong lúc scan nên
+     * scan_bias_wait() tự bơm PA_Bias_Tick tới khi DAC lên đích. */
+    PA_Bias_OnTxStart();
+}
+
+/* Bơm ramp DAC bias (no-op ở FIXED).  Full-scale ≈ 32 ms; cap 60 ms phòng
+ * Tick không hội tụ.  Bỏ ngang nếu INA226 báo quá dòng giữa chừng. */
+#define SCAN_BIAS_RAMP_MAX_MS  60U
+static void scan_bias_wait(void)
+{
+    uint32_t t0 = HAL_GetTick();
+    for (;;) {
+        PA_Bias_Tick();
+        if (PA_Bias_Settled() || g_pa_oc.fault_latched) break;
+        if ((HAL_GetTick() - t0) >= SCAN_BIAS_RAMP_MAX_MS) break;
+        HAL_Delay(1U);
+    }
 }
 
 static void scan_tx_off(uint32_t restore_rx_hz)
 {
+    PA_Bias_OnRxFinish();   /* kẹp EN + DAC về 0 trước khi relay nhả */
     HAL_GPIO_WritePin(T_R_SW_GPIO_Port, T_R_SW_Pin, GPIO_PIN_RESET);
     /* Switch BPF mux back to the RX side (OE1=0, OE2=1). */
     BPF_SetMode(RF_MODE_RX);
@@ -365,6 +386,7 @@ void SWR_Scan_Run(void)
 
         /* Short TX burst */
         scan_tx_on(freq);
+        scan_bias_wait();          /* DAC mode: ramp tới Idq trước khi đo */
         HAL_Delay(SCAN_TX_SETTLE_MS);
 
         /* Read SWR: two updates for stability */
@@ -378,6 +400,13 @@ void SWR_Scan_Run(void)
         /* Return to RX at original frequency */
         scan_tx_off(center_hz);
         HAL_Delay(10U);
+
+        /* INA226 quá dòng (ISR đã hạ EN): dừng sweep — điểm sau sẽ nhả
+         * EN lại; PA_OC_HandleFaultInLoop xử lý latch khi về CSDR_Loop. */
+        if (g_pa_oc.fault_latched) {
+            aborted = true;
+            break;
+        }
 
         /* Incremental plot update */
         scan_draw_zone(start_hz, stop_hz, i + 1U, npts, false);

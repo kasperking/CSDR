@@ -3395,11 +3395,14 @@ static float csdr_vox_peek_level(void)
 }
 
 /* ── Headphone detect (HP_DET = PD3) ─────────────────────────────────────
- * Mạch (từ 2026-11-25: tai nghe = LHPOUT→C24→L_OUT, loa = RHPOUT→C23→R_OUT→amp):
- * jack L_OUT kéo lên AVDD qua R21 → R22/C29 (lọc audio) → gate Q1;
- * Q1 drain = HP_DET, pull-up R23 100k lên AVDD_CODEC.
- *   Không cắm: L_OUT ≈ AVDD → Q1 dẫn → HP_DET LOW.
- *   Cắm tai nghe: tải 16–32 Ω kéo L_OUT ≈ 0 → Q1 tắt → HP_DET HIGH.
+ * Mạch (PCB 2026-12-02): tai nghe = LHPOUT→C41 220µ→L_OUT→R142 33Ω→PHONE1
+ * (tip+ring chung); loa = RHPOUT→C26→R_OUT→C37→R25→U4 TPA6211.
+ * L_OUT kéo lên AVDD_CODEC qua R28 470k → R29 100k + C42 1µF (τ≈0.1 s, lọc
+ * audio) → base Q2 MMBT3904 (E=GND); collector Q2 = HP_DET, pull-up R30 100k
+ * lên AVDD_CODEC.
+ *   Không cắm: L_OUT ≈ 1.1 V DC (kẹp bởi Vbe) → Q2 dẫn → HP_DET LOW.
+ *   Cắm tai nghe: tải 16–32 Ω kéo L_OUT ≈ 0 → Q2 tắt → HP_DET HIGH.
+ * C42 trước đây 1nF (τ 0.1 ms) → audio trên L_OUT làm HP_DET nháy; đổi 1µF.
  * Hai kênh HP mang cùng audio RX (sdr_dsp L=R, RLHPBOTH) nên đảo L/R không ảnh hưởng FW.
  * CHƯA test HW — nếu đo thấy ngược thì đổi HP_DET_INSERTED_LEVEL. */
 #ifndef HP_DET_INSERTED_LEVEL
@@ -3413,14 +3416,14 @@ static bool     s_hp_primed      = false;
 static uint32_t s_hp_raw_edge_ms = 0U;
 static bool     s_spk_tx_mute    = false;
 
-/* Speaker amp gate (SPK_SD = PC13).  Mạch (netlist PCB 2026-11-24):
- *   SPK_SD → R24 10k → base Q2 (S8050 NPN, E=GND); collector Q2 = U6.1
- *   (TPA6211 SHUTDOWN, active-LOW) + R25 100k lên SPK_VCC 5V.
- * Q2 ĐẢO CỰC:  SPK_SD HIGH → Q2 bão hòa → SHUTDOWN≈0V → amp TẮT;
- *              SPK_SD LOW  → Q2 tắt → SHUTDOWN=5V → amp BẬT.
+/* Speaker amp gate (SPK_SD = PC13).  Mạch (PCB 2026-12-02):
+ *   SPK_SD (pull-up R13 47k lên MCU_VDD) → R27 10k → base Q1 (S8050 NPN,
+ *   E=GND); collector Q1 = U4.1 (TPA6211 SHUTDOWN, active-LOW) + R24 100k
+ *   lên SPK_VCC 5V.
+ * Q1 ĐẢO CỰC:  SPK_SD HIGH → Q1 bão hòa → SHUTDOWN≈0V → amp TẮT;
+ *              SPK_SD LOW  → Q1 tắt → SHUTDOWN=5V → amp BẬT.
  * Loa chỉ bật khi KHÔNG TX-mute và KHÔNG cắm tai nghe (HP_DET).
- * LƯU Ý HW: jack PHONE.2 kéo SPK_SD xuống GND khi cắm → ép amp BẬT, chống lại
- * gate này — cần cắt nối PHONE.2→SPK_SD trên PCB.  Chỉ ghi GPIO — không I2C,
+ * PHONE1.2 để hở (đã bỏ nối PHONE.2→SPK_SD).  Chỉ ghi GPIO — không I2C,
  * không chạm SAI/USB. */
 static void csdr_spk_apply(void)
 {

@@ -90,6 +90,13 @@ void PA_Bias_Init(void)
     .Speed = GPIO_SPEED_FREQ_LOW,
   };
   HAL_GPIO_Init(PA_BIAS_CS_GPIO_PORT, &gi);
+
+  /* PA_BIAS_EN (PA10): LOW trước khi chuyển output → bias kẹp suốt boot
+   * (R201 47k trên PA board đã giữ LOW từ reset tới đây). */
+  __HAL_RCC_GPIOA_CLK_ENABLE();
+  PA_Bias_SetEnable(false);
+  gi.Pin = PA_BIAS_EN_GPIO_PIN;
+  HAL_GPIO_Init(PA_BIAS_EN_GPIO_PORT, &gi);
   s_ready = true;
 
   g_pa_bias.src      = PA_BIAS_SRC_FIXED;
@@ -119,6 +126,9 @@ void PA_Bias_Configure(uint8_t src, uint8_t level_a, uint8_t level_b)
 
 void PA_Bias_OnTxStart(void)
 {
+  /* Nhả kẹp bias — cả FIXED lẫn DAC (FIXED: trimmer có hiệu lực ngay;
+   * DAC: output đang 0, Tick ramp lên).  Gọi sau PA_OC_SetCurrentLimit. */
+  PA_Bias_SetEnable(true);
   if (g_pa_bias.src != PA_BIAS_SRC_DAC) return;
   if (PA_BiasCal_Active()) return;   /* máy cal đang giữ DAC — không arm đè */
   g_pa_bias.armed        = true;
@@ -127,6 +137,7 @@ void PA_Bias_OnTxStart(void)
 
 void PA_Bias_OnRxFinish(void)
 {
+  PA_Bias_SetEnable(false);   /* kẹp bias — sau drain, trước khi relay nhả */
   if (g_pa_bias.src != PA_BIAS_SRC_DAC) return;
   bias_force_zero();
 }
@@ -135,6 +146,7 @@ void PA_Bias_OnFault(void)
 {
   /* Vô điều kiện (kể cả FIXED) — xem bias_force_zero.  Chạy TRƯỚC
    * INA226_ReadAndClearLatch để lúc ALERT nhả Q1, DAC đã là 0. */
+  PA_Bias_SetEnable(false);   /* EN cũng LOW: nhả latch không mở lại bias */
   bias_force_zero();
 }
 
@@ -177,6 +189,13 @@ void PA_Bias_Tick(void)
              ? (uint16_t)(cur - PA_BIAS_STEP_CODE) : tgt;
     bias_dac_write(ch, next);
   }
+}
+
+bool PA_Bias_Settled(void)
+{
+  if (g_pa_bias.src != PA_BIAS_SRC_DAC) return true;
+  return g_pa_bias.code[0] == g_pa_bias.target[0] &&
+         g_pa_bias.code[1] == g_pa_bias.target[1];
 }
 
 /* ═══════════════════════════════════════════════════════════════════════════
