@@ -15,6 +15,20 @@ extern W25Q_Handle_t g_flash;
 /* ── Protocol constants ─────────────────────────────────────────────────── */
 #define HDR_LEN   7U   /* magic(1) + cmd(1) + addr(3) + dlen(2) */
 
+/* ── Protected range (TX-unlock audit log) ───────────────────────────────
+ * The out-of-band TX permission and its audit counters live in this sector.
+ * Writing or erasing it over USB used to unlock the radio (forged record +
+ * CRC) or wipe the trace without any license — refuse every WRITE / ERASE
+ * that overlaps it, incl. the 64 KB block that contains it.  The license
+ * sector (FLASH_ADDR_TX_LICENSE) stays writable: that is how a signed
+ * license is delivered.  (Audit 2026-12-09.) */
+static bool fp_hits_protected(uint32_t addr, uint32_t len)
+{
+    const uint32_t p0 = FLASH_ADDR_TX_UNLOCK;
+    const uint32_t p1 = FLASH_ADDR_TX_UNLOCK + W25Q_SECTOR_SIZE;
+    return (addr < p1) && (addr + len > p0);
+}
+
 /* ── State machine ──────────────────────────────────────────────────────── */
 typedef enum {
     FPS_IDLE    = 0,
@@ -119,6 +133,10 @@ static void execute(void)
             build_resp(FP_STATUS_ERR_ADDR, NULL, 0U);
             break;
         }
+        if (fp_hits_protected(addr, dlen)) {
+            build_resp(FP_STATUS_ERR_ADDR, NULL, 0U);
+            break;
+        }
         r = W25Q_Write(&g_flash, addr, s_data, dlen);
         build_resp((r == HAL_OK) ? FP_STATUS_OK : FP_STATUS_ERR_FLASH, NULL, 0U);
         break;
@@ -130,6 +148,10 @@ static void execute(void)
             break;
         }
         if (addr >= W25Q_TOTAL_SIZE) {
+            build_resp(FP_STATUS_ERR_ADDR, NULL, 0U);
+            break;
+        }
+        if (fp_hits_protected(addr, W25Q_SECTOR_SIZE)) {
             build_resp(FP_STATUS_ERR_ADDR, NULL, 0U);
             break;
         }
@@ -164,6 +186,10 @@ static void execute(void)
             build_resp(FP_STATUS_ERR_ADDR, NULL, 0U);
             break;
         }
+        if (fp_hits_protected(addr, W25Q_BLOCK64_SIZE)) {
+            build_resp(FP_STATUS_ERR_ADDR, NULL, 0U);
+            break;
+        }
         r = W25Q_BlockErase64K(&g_flash, addr);
         build_resp((r == HAL_OK) ? FP_STATUS_OK : FP_STATUS_ERR_FLASH, NULL, 0U);
         break;
@@ -184,6 +210,12 @@ static void execute(void)
     case FP_CMD_WRITE_SR1:
         if (s_data_len < 1U) {
             build_resp(FP_STATUS_ERR_LEN, NULL, 0U);
+            break;
+        }
+        /* Only "clear protection" (0x00) — setting BP/TB/SEC/SRP bits could
+         * freeze the audit-log sector so the firmware can no longer record. */
+        if (s_data[0] != 0x00U) {
+            build_resp(FP_STATUS_ERR_ADDR, NULL, 0U);
             break;
         }
         r = W25Q_WriteSR1(&g_flash, s_data[0]);

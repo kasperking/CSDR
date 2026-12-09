@@ -1,7 +1,7 @@
 /* USER CODE BEGIN Header */
 /**
   * @file atu.c
-  * @brief Automatic antenna tuner — L-network over a 2-chip 74AHC595 chain on
+  * @brief Automatic antenna tuner — L-network over a 2-chip STPIC6C595 chain on
   *        the shared CTL bus (own RCLK/OE).  See atu.h for the pin map, bit
   *        layout and search strategy.
   */
@@ -12,6 +12,7 @@
 #include "fsdr_analog.h"
 #include "pa_protect.h"
 #include "w25q.h"
+#include "bpf_lpf.h"   /* BPF_FreqToBand — split TX band check */
 #include "ctl_bus.h"   /* CtlBus_Shift, CTL_BUS_DELAY — ATU rides the shared bus */
 #include <stdio.h>
 #include <string.h>
@@ -100,6 +101,9 @@ static struct {
   uint8_t  bad_reads;       /* consecutive measurements with no carrier   */
   uint32_t t_start;
   uint32_t t_step;
+  uint32_t freq_hz;      /* TX carrier being tuned (split → VFO B) */
+  bool     ptt_hold;     /* started from a key-down: hand TX back, don't unkey */
+  bool     auto_attempt; /* started by Auto Tune (PTT), not the TUNE key       */
   uint8_t  result;       /* 0 none pending, 1 success, 2 failed           */
 } s_tune;
 
@@ -116,26 +120,78 @@ static bool     s_recall_pending;
 static bool     s_defer_bypass;
 static uint32_t s_recall_freq;
 
+/* Split key-down swapped the RX match for the TX carrier's — restore the RX
+ * frequency's solution on the TX→RX release (ATU_OnTxEnd). */
+static bool     s_tx_override;
+
+/* Auto Tune state (bucket indices; ATU_IDX_NONE = none).
+ *   s_retune_idx    — high-SWR watch flagged this bucket: tune on next PTT
+ *                     even though a solution is stored (antenna changed).
+ *   s_auto_skip_idx — an auto attempt here failed / came out POOR: don't
+ *                     re-tune on every over; cleared when the RX frequency
+ *                     leaves the bucket (ATU_OnFreqChange). */
+#define ATU_IDX_NONE 0xFFFFU
+static uint16_t s_retune_idx    = ATU_IDX_NONE;
+static uint16_t s_auto_skip_idx = ATU_IDX_NONE;
+static bool     s_retune_notice;
+static uint32_t s_swr_hi_ms;
+static uint32_t s_swr_tick;
+
+/* RF may be on the relays: keyed, or the TX→RX release drain is still
+ * running (tx_mode already false, T/R still closed). */
+static bool atu_rf_live(void)
+{
+  return CSDR_TxHwActive();
+}
+
 /* Shadow of the last word actually latched, so redundant writes are skipped
  * (every skipped write is one less relay-coil transient). */
 static uint16_t s_word_shadow;
 static bool     s_word_valid;
 
-/* ── 595 chain ───────────────────────────────────────────────────────────
+/* ── STPIC6C595 chain ─────────────────────────────────────────────────────
  * Shift 16 bits MSB-first, then one RCLK pulse commits both chips at once.
  * Unlike the BPF mux (bpf_lpf.c) there is NO break-before-make word here:
  * the L/C ladder relays are independent series/shunt elements, not a mux
  * whose enables must never overlap, so an atomic single-latch update is
  * both correct and kinder to the relay coils. */
-/* ATU_RCLK has a ~1 µs RC (1k/1nF) + 10k pull-down on the PA board to eat
+/* ATU_RCLK has a ~1 µs RC (1k/1nF) + 100k pull-down on the PA board to eat
  * noise spikes picked up in the FPC next to the PA, so the real latch pulse
  * must be much longer than that: 160 × CTL_BUS_DELAY (≥40 ns each) holds
  * RCLK HIGH ≥ 6.4 µs.  Plain NOP loop, same "bounded, never hangs" reason as
  * CTL_BUS_DELAY itself.  Only runs on an actual relay change (rare). */
 #define ATU_RCLK_HOLD_LOOPS  160U
 
+/* ── Logical -> physical bit permutation (PA_BOARD 2026-12-07, STPIC) ────
+ * Relay coils hang straight on the STPIC6C595 open-drain outputs; drains
+ * are assigned to relays by layout (shortest coil traces), not in order.
+ * Chain: CTL_SDO -> U500 SER IN, U500 SER OUT -> U501.  Shifted MSB-first,
+ * so word bit n<8 lands on U500 DRAINn and bits 8..15 on U501 DRAIN(n-8).
+ *   U500: D0 RL2  D1 RL0  D2 RL1  D3 RL3  D4 RL4  D5 RL6  D6 RL5  D7 RL7
+ *   U501: D0 RL11 D1 RL8  D2 RL9  D3 RL10 D4 RL12 D5 RL13 D6 RL14 D7 RL15
+ * Relay per RL net:
+ *   RL0 K516  RL1 K514  RL2 K509  RL3 K515  RL4 K510  RL5 K511  RL6 K513
+ *   RL7 K512  RL8 K502  RL9 K501  RL10 K503 RL11 K508 RL12 K507 RL13 K505
+ *   RL14 K504 RL15 K506
+ * Index = logical bit (atu.h map: K501..K516 = bit0..bit15), value = bit
+ * position in the 16-bit word handed to CtlBus_Shift.  s_word_shadow stays
+ * LOGICAL; only the wire format is permuted. */
+static const uint8_t k_atu_phys_bit[16] = {
+  10U,  9U, 11U, 14U, 13U, 15U, 12U,  8U,   /* K501..K508 (L1..L7, C-side) */
+   0U,  4U,  6U,  7U,  5U,  2U,  3U,  1U    /* K509..K516 (C1..C7, BYPASS) */
+};
+
+static uint16_t atu_to_phys(uint16_t logical)
+{
+  uint16_t w = 0U;
+  for (uint32_t b = 0U; b < 16U; b++)
+    if (logical & (1U << b)) w |= (uint16_t)(1U << k_atu_phys_bit[b]);
+  return w;
+}
+
 static void atu595_shift(uint16_t word)
 {
+  word = atu_to_phys(word);
   /* SER/SRCLK = CTL_SDO/CTL_SCK (ctl_bus.h).  Low-speed GPIO + CTL_BUS_DELAY
    * between every edge: the old private bit-bang toggled SRCLK in tens of ns,
    * which double-clocks through a cable. */
@@ -157,7 +213,7 @@ volatile uint32_t dbg_atu_refresh;  /* debug: shadow refreshes (CtlBus_FrameDone
 void CtlBus_FrameDone(void)
 {
   if (!s_word_valid) return;
-  CtlBus_Shift(s_word_shadow, 16U);
+  CtlBus_Shift(atu_to_phys(s_word_shadow), 16U);
   dbg_atu_refresh++;
 }
 
@@ -262,7 +318,7 @@ static bool atu_measure(uint16_t *swr_out)
   if (vf < ATU_MIN_FWD_RAW) return false;     /* no usable carrier */
 
   uint16_t s = Analog_Calc_SWR_x100((uint16_t)vf, (uint16_t)vr);
-  int16_t sc = g_band_cal[g_sdr.band_idx].swr_scale;
+  int16_t sc = g_band_cal[CSDR_SwrBandIdx()].swr_scale;   /* TX carrier band (split) */
   if (sc <  50) sc =  50;
   if (sc > 200) sc = 200;
   uint32_t scaled = ((uint32_t)s * (uint32_t)(uint16_t)sc + 50U) / 100U;
@@ -335,19 +391,90 @@ static void atu_finish(bool ok)
                      ? (uint8_t)ATU_STATUS_OK : (uint8_t)ATU_STATUS_POOR;
     /* Remember even a POOR result: it is still the best known match for this
      * bucket, and storing it stops the radio re-tuning on every band visit. */
-    atu_mem_store(g_sdr.freq_hz, s_tune.best_l, s_tune.best_c,
+    atu_mem_store(s_tune.freq_hz, s_tune.best_l, s_tune.best_c,
                   s_tune.best_c_tx, s_tune.best_bypass);
     s_tune.result = 1U;
   } else {
     /* Aborted: fall back to bypass rather than leaving whatever half-searched
-     * L/C happened to be latched in the antenna path. */
-    atu_apply(0U, 0U, false, true);
+     * L/C happened to be latched in the antenna path.  Key already released
+     * but the release drain still running → park it, ATU_Poll applies it
+     * once the relays are cold. */
+    if (!g_sdr.tx_mode && atu_rf_live()) {
+      s_recall_pending = true;
+      s_defer_bypass   = true;
+    } else {
+      atu_apply(0U, 0U, false, true);
+    }
     g_atu.status  = (uint8_t)ATU_STATUS_FAILED;
     s_tune.result = 2U;
   }
   g_atu.progress = 100U;
   s_tune.state   = AST_DONE;
-  atu_unkey();
+
+  /* Auto Tune bookkeeping for the tuned bucket. */
+  uint16_t ti = atu_mem_idx(s_tune.freq_hz);
+  bool good = ok && (g_atu.status == (uint8_t)ATU_STATUS_OK);
+  if (s_tune.auto_attempt)  s_auto_skip_idx = good ? ATU_IDX_NONE : ti;
+  else if (good && ti == s_auto_skip_idx) s_auto_skip_idx = ATU_IDX_NONE;
+  if (ok && ti == s_retune_idx) s_retune_idx = ATU_IDX_NONE;
+  /* Split: tuned the TX bucket — restore the RX match on release. */
+  if (ok && ti != atu_mem_idx(g_sdr.freq_hz)) s_tx_override = true;
+
+  if (s_tune.ptt_hold) {
+    s_tune.ptt_hold = false;
+    CSDR_AtuPttTuneDone();   /* key still held → continue the over normally */
+  } else {
+    atu_unkey();
+  }
+}
+
+/* Common cycle set-up (TUNE key and PTT auto).  Latches the bypass probe
+ * word — callers guarantee no RF on the relays yet.  Returns true if that
+ * moved relays. */
+static bool atu_tune_setup(void)
+{
+  memset(&s_tune, 0, sizeof(s_tune));
+  s_tune.best_swr       = 0xFFFFU;
+  s_tune.best_bypass    = true;    /* bypass is the fallback until beaten */
+  s_tune.probing_bypass = true;
+  s_tune.t_start        = HAL_GetTick();
+  s_tune.freq_hz        = CSDR_TxCarrierHz();   /* split: tune/store VFO B's bucket */
+  s_tune.t_step         = s_tune.t_start;
+  s_tune.state          = AST_TX_SETTLE;
+  g_atu.status          = (uint8_t)ATU_STATUS_TUNING;
+  g_atu.progress        = 0U;
+  s_recall_pending      = false;   /* the cycle decides the word now */
+  s_tx_override         = false;
+
+  /* Probe bypass first, so an antenna that is already flat ends the cycle
+   * without inserting the network's loss. */
+  uint16_t before = s_word_valid ? s_word_shadow : 0xFFFFU;
+  atu_apply(0U, 0U, false, true);
+  return (s_word_shadow != before);
+}
+
+/* High-SWR watch (Auto Tune, method 2): a normal over (not tune) running at
+ * SWR >= ATU_AUTO_SWR_X100 for ATU_AUTO_SWR_HOLD_MS flags its bucket for a
+ * tune on the next key-down.  Never touches relays mid-TX.  Samples with no
+ * usable forward level (CW gaps, SSB pauses, PA foldback) neither count nor
+ * reset; a good sample resets. */
+static void atu_swr_watch(void)
+{
+  uint32_t now = HAL_GetTick();
+  uint32_t dt  = now - s_swr_tick;
+  s_swr_tick = now;
+  if (dt > 50U) dt = 50U;
+  if (!g_sdr.tx_mode || g_sdr.tune_mode || ATU_IsTuning()
+      || !g_atu.enabled || !g_atu.auto_tune) { s_swr_hi_ms = 0U; return; }
+  if (g_analog.adc_swr_for < ATU_MIN_FWD_RAW) return;
+  if (g_analog.swr_x100 < ATU_AUTO_SWR_X100) { s_swr_hi_ms = 0U; return; }
+  s_swr_hi_ms += dt;
+  if (s_swr_hi_ms < ATU_AUTO_SWR_HOLD_MS) return;
+  s_swr_hi_ms = 0U;
+  uint16_t i = atu_mem_idx(CSDR_TxCarrierHz());
+  if (i >= ATU_MEM_SLOTS || i == s_auto_skip_idx || i == s_retune_idx) return;
+  s_retune_idx    = i;
+  s_retune_notice = true;
 }
 
 /* USER CODE END 0 */
@@ -358,9 +485,9 @@ void ATU_Init(void)
   __HAL_RCC_GPIOB_CLK_ENABLE();
   __HAL_RCC_GPIOD_CLK_ENABLE();
 
-  /* Park OE HIGH (595 outputs Hi-Z) BEFORE the pin becomes an output, so the
-   * switch to push-pull cannot momentarily pull OE low and expose whatever
-   * random word the 595s powered up with.  The board's pull-up has been
+  /* Park OE (STPIC G) HIGH = all drains off BEFORE the pin becomes an
+   * output, so the switch to push-pull cannot momentarily pull G low and
+   * expose whatever random word the STPICs powered up with.  The board's pull-up has been
    * holding OE high since power-on; this hands over without a gap. */
   HAL_GPIO_WritePin(ATU_OE_GPIO_Port, ATU_OE_Pin, GPIO_PIN_SET);
   GPIO_InitTypeDef gi = {
@@ -378,10 +505,10 @@ void ATU_Init(void)
   gi.Pin = ATU_RCLK_Pin;
   HAL_GPIO_Init(ATU_RCLK_GPIO_Port, &gi);
 
-  /* Shift the bypass word in while the outputs are still Hi-Z, then enable
+  /* Shift the bypass word in while the drains are still off, then enable
    * them — the relays go straight from "all released" to "bypass".  Every
    * BPF/ATT/DAC frame sent before this point (their *_Init run earlier) only
-   * left junk in the 595 shift register: OE is HIGH and RCLK never pulsed. */
+   * left junk in the STPIC shift register: G is HIGH and RCLK never pulsed. */
   s_word_valid = false;
   atu_apply(0U, 0U, false, true);
   HAL_GPIO_WritePin(ATU_OE_GPIO_Port, ATU_OE_Pin, GPIO_PIN_RESET);
@@ -404,7 +531,7 @@ void ATU_SetEnabled(bool on)
   if (!on) {
     atu_apply(0U, 0U, false, true);        /* out of the RF path entirely */
     g_atu.status = (uint8_t)ATU_STATUS_IDLE;
-  } else if (!g_sdr.tx_mode) {
+  } else if (!atu_rf_live()) {
     atu_mem_recall(g_sdr.freq_hz);
   }
   /* USER CODE END ATU_SetEnabled_0 */
@@ -421,7 +548,7 @@ void ATU_SetBypass(bool on)
 {
   /* USER CODE BEGIN ATU_SetBypass_0 */
   if (ATU_IsTuning()) return;
-  if (g_sdr.tx_mode) {
+  if (atu_rf_live()) {
     /* Never switch relays under RF outside a tune cycle — defer to RX,
      * preserving which of the two actions was actually asked for. */
     s_recall_pending = true;
@@ -452,21 +579,9 @@ bool ATU_StartTune(void)
    * The bypass probe below would otherwise hot-switch the network out of a
    * live RF path, and CSDR_RequestTuneCarrier could not key tune_mode over an
    * existing transmission anyway. */
-  if (g_sdr.tx_mode)              return false;
+  if (atu_rf_live())              return false;   /* incl. release drain */
 
-  memset(&s_tune, 0, sizeof(s_tune));
-  s_tune.best_swr       = 0xFFFFU;
-  s_tune.best_bypass    = true;    /* bypass is the fallback until beaten */
-  s_tune.probing_bypass = true;
-  s_tune.t_start        = HAL_GetTick();
-  s_tune.t_step         = s_tune.t_start;
-  s_tune.state          = AST_TX_SETTLE;
-  g_atu.status          = (uint8_t)ATU_STATUS_TUNING;
-  g_atu.progress        = 0U;
-
-  /* Probe bypass first, so an antenna that is already flat ends the cycle
-   * without inserting the network's loss. */
-  atu_apply(0U, 0U, false, true);
+  (void)atu_tune_setup();
 
   /* Key a low-power carrier through the same path the TUNE button uses:
    * tune_mode caps drive at TUNE_POWER_PCT and tells PA_Protect to ignore
@@ -495,7 +610,7 @@ void ATU_Poll(void)
   /* USER CODE BEGIN ATU_Poll_0 */
   /* Deferred recall from a mid-TX frequency change — apply now that the
    * relays are no longer carrying RF. */
-  if (s_recall_pending && !g_sdr.tx_mode && !ATU_IsTuning()) {
+  if (s_recall_pending && !atu_rf_live() && !ATU_IsTuning()) {
     s_recall_pending = false;
     if (s_defer_bypass) { s_defer_bypass = false; atu_apply(0U, 0U, false, true); }
     else                { atu_mem_recall(s_recall_freq); }
@@ -503,7 +618,7 @@ void ATU_Poll(void)
 
   /* Periodic self-heal latch — RX only, idle only (see ATU_RELATCH_MS). */
   uint32_t relatch_ms = dbg_atu_relatch_ms;
-  if (relatch_ms != 0U && s_word_valid && !g_sdr.tx_mode && !ATU_IsTuning() && !s_recall_pending) {
+  if (relatch_ms != 0U && s_word_valid && !atu_rf_live() && !ATU_IsTuning() && !s_recall_pending) {
     uint32_t t = HAL_GetTick();
     if ((t - s_relatch_tick) >= relatch_ms) {
       s_relatch_tick = t;
@@ -511,6 +626,8 @@ void ATU_Poll(void)
       dbg_atu_relatch++;
     }
   }
+
+  atu_swr_watch();
 
   if (!ATU_IsTuning()) return;
 
@@ -625,8 +742,9 @@ uint8_t ATU_PollResult(uint16_t *swr_out)
 void ATU_OnFreqChange(uint32_t freq_hz)
 {
   /* USER CODE BEGIN ATU_OnFreqChange_0 */
+  s_auto_skip_idx = ATU_IDX_NONE;  /* new bucket: a failed auto try may retry */
   if (!g_atu.enabled || ATU_IsTuning()) return;
-  if (g_sdr.tx_mode) {
+  if (atu_rf_live()) {
     s_recall_pending = true;      /* relays stay put until RX */
     s_defer_bypass   = false;     /* a freq change means recall, not bypass */
     s_recall_freq    = freq_hz;
@@ -634,6 +752,67 @@ void ATU_OnFreqChange(uint32_t freq_hz)
   }
   atu_mem_recall(freq_hz);
   /* USER CODE END ATU_OnFreqChange_0 */
+}
+
+bool ATU_PrepareTx(uint32_t tx_hz, uint32_t rx_hz)
+{
+  /* USER CODE BEGIN ATU_PrepareTx_0 */
+  if (!g_atu.enabled || ATU_IsTuning()) return false;
+  uint16_t ti = atu_mem_idx(tx_hz);
+  if (ti == atu_mem_idx(rx_hz)) return false;      /* RX match already right */
+  if (s_recall_pending && s_defer_bypass) return false;  /* operator forced bypass */
+  if (!(ti < ATU_MEM_SLOTS && (s_mem[ti].flags & ATU_MEM_F_VALID))) {
+    uint8_t tb = BPF_FreqToBand(tx_hz);
+    if (tb != 0xFFU && tb == BPF_FreqToBand(rx_hz))
+      return false;   /* nothing stored, same band: RX match is the best guess */
+  }
+  uint16_t before = s_word_valid ? s_word_shadow : 0xFFFFU;
+  atu_mem_recall(tx_hz);            /* stored solution, or bypass if none */
+  s_recall_pending = false;         /* ATU_OnTxEnd re-derives RX from freq_hz */
+  s_tx_override    = true;
+  return (s_word_shadow != before);
+  /* USER CODE END ATU_PrepareTx_0 */
+}
+
+void ATU_OnTxEnd(uint32_t rx_hz)
+{
+  /* USER CODE BEGIN ATU_OnTxEnd_0 */
+  if (!s_tx_override) return;
+  s_tx_override = false;
+  if (!g_atu.enabled || ATU_IsTuning()) return;
+  if (s_recall_pending) return;     /* mid-TX request parked — ATU_Poll applies it */
+  atu_mem_recall(rx_hz);
+  /* USER CODE END ATU_OnTxEnd_0 */
+}
+
+bool ATU_AutoTuneWanted(uint32_t tx_hz)
+{
+  if (!g_atu.enabled || !g_atu.auto_tune || ATU_IsTuning()) return false;
+  uint16_t i = atu_mem_idx(tx_hz);
+  if (i >= ATU_MEM_SLOTS || i == s_auto_skip_idx) return false;
+  if (i == s_retune_idx) return true;
+  return (s_mem[i].flags & ATU_MEM_F_VALID) == 0U;
+}
+
+bool ATU_BeginPttTune(bool *relays_moved)
+{
+  if (relays_moved) *relays_moved = false;
+  if (!g_atu.enabled || ATU_IsTuning())   return false;
+  if (g_sdr.pa_watts == 0U)               return false;
+  if (!PA_Protect_IsTxAllowed())          return false;
+  bool moved = atu_tune_setup();
+  s_tune.ptt_hold     = true;
+  s_tune.auto_attempt = true;
+  s_retune_idx        = ATU_IDX_NONE;
+  if (relays_moved) *relays_moved = moved;
+  return true;
+}
+
+bool ATU_TakeRetuneNotice(void)
+{
+  bool n = s_retune_notice;
+  s_retune_notice = false;
+  return n;
 }
 
 void ATU_MemLoad(void)

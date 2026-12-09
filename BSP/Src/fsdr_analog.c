@@ -22,45 +22,82 @@ static uint32_t s_btn_down_tick = 0U;
 /* USER CODE BEGIN 0 */
 
 /* ── SWR Tandem Match coupler constants ──────────────────────────────────
- *  Core   : BN-43-202 binocular (PA board T500), N = 10 turns, 1 turn primary
- *  Diode  : BAT41ZFILM Schottky (D500/D501) — Vf ≈ 0.33V at ~0.6mA
- *  Load   : C500/C501 100nF → R502/R503 1.5k → R504/R505 5.1k to GND
- *           (k = 0.773, ~6.6kΩ load keeps the 50Ω coupler ports balanced)
+ *  Core   : BN-43-2402 binocular (PA board T500, both transformers on one
+ *           core, one per hole — same as ATU-100), N = 15, 1 turn primary.
+ *           2026-12-08: 202 → 2402 for size; N 10 → 15 because the hole-B
+ *           winding sits across the 50 Ω line and the small core would run
+ *           ~3.5× the flux density at N=10 (core loss ∝ 1/N²).
+ *  Diode  : BAT46JFILM Schottky (D500/D501) — Vf ≈ 0.33V at detector current
+ *  Load   : C500/C501 100nF → R502/R503 1.5k → R504/R505 9.1k to GND
+ *           (k = 9.1/10.6 = 0.858; 10.6 kΩ load ≫ 50 Ω port)
  *  Ref    : STM32H7 16-bit ADC, Vref = 3.3V
  *
- *  Transfer function (N=10, Z0=50Ω):
- *    V_secondary_peak = sqrt(P_fwd_watts)        [exact for Z0=50Ω, N=10]
+ *  Transfer function (Z0=50Ω):
+ *    V_secondary_peak = sqrt(2·Z0·P_fwd_watts) / N   (= 2.98 V at 20 W, N=15)
  *    V_ADC            = (V_secondary_peak − Vf) × k
  *    V_secondary_peak = V_ADC/k + Vf
- *    P_mW             = (V_ADC/k + Vf)² × 1000
+ *    P_mW             = (V_ADC/k + Vf)² × N²/(2·Z0) × 1000
  *
- *  ADC input divider k derived from PA hardware rating (g_sdr.pa_watts):
- *    pa_watts =   0 → k=1.000, P_max≈12W
- *    pa_watts =  20 → k≈0.776 (HW: 1.5k/5.1k = 0.773), P_max≈20W
- *    pa_watts =  45 → k≈0.509, P_max≈45W
- *    pa_watts = 100 → k≈0.338, P_max≈100W
- *  Formula: k = 3.3 / (sqrt(pa_watts) − SWR_K_DESIGN_VF), clamped to 1.0
- *  SWR_K_DESIGN_VF is frozen at the value the divider table was designed
- *  with, so changing the detector diode (SWR_DIODE_VF) does not move k away
- *  from the resistors actually fitted.
+ *  20 W PA board headroom (N=15, R504/R505 9.1k):
+ *    20 W → V_ADC ≈ 2.28 V (69 % FS);  full scale 3.3 V ≈ 39 W (+3 dB).
+ *    Covers PA overshoot and an open antenna (REF ≈ FWD) without clipping.
+ *
+ *  Other PA tiers (no board yet) keep the formula
+ *    k = 3.3 / (V_secondary_peak(pa_watts) − SWR_K_DESIGN_VF), clamped to 1.0
+ *
+ *  Per-band coupler cal (g_swr_cal, Cal menu "SWR Coupler"):
+ *    Γ = g_ref × (Vr/Vf) − leak     (clamped ≥ 0)
+ *    leak  : Γ read into a 50 Ω dummy load (finite directivity)
+ *    g_ref : REF/FWD detector gain match, from an open-antenna reading
+ *  PA protection uses Γ WITHOUT the leak subtraction: leakage can only make
+ *  the uncorrected figure read high, so protection stays conservative.
  * ─────────────────────────────────────────────────────────────────────── */
-#define SWR_N           10U                /* Secondary turns (BN-43-202)  */
+#define SWR_N           15U                /* Secondary turns (BN-43-2402) */
 #define SWR_Z0          50U                /* System impedance (Ω)         */
-#define SWR_DIODE_VF    0.33f              /* BAT41ZFILM Vf at ~0.6mA, 25°C (est.; PWR Scale cal trims the rest) */
+#define SWR_DIODE_VF    0.33f              /* BAT46JFILM Vf, 25°C (est.; PWR Scale cal trims the rest) */
 #define SWR_K_DESIGN_VF 0.22f              /* Vf used to size the divider table — do not change */
+#define SWR_R_SER_PA20   1500.0f           /* R502/R503 (PA board 20 W)    */
+#define SWR_R_SHUNT_PA20 9100.0f           /* R504/R505 (PA board 20 W)    */
 #define SWR_ADC_SCALE   (3.3f / 65535.0f) /* 16-bit ADC, 3.3V Vref       */
 #define SWR_MIN_VADC    0.05f              /* Below this → noise floor, P=0 */
 /* P_mW = (V_ADC/k + Vf)^2 × N^2/(2×Z0) × 1000                           */
 #define SWR_PWR_COEFF   ((float)(SWR_N * SWR_N) * 1000.0f / (2.0f * (float)SWR_Z0))
 
-/* Divider ratio k derived from calibrated PA watts.
+/* Divider ratio k for the fitted PA board.
  * Returns 1.0 when pa_watts=0 (no external PA / P_max≤12W). */
 static inline float swr_k(void)
 {
     uint8_t w = g_sdr.pa_watts;
     if (w <= 12U) return 1.0f;
-    float k = 3.3f / (sqrtf((float)w) - SWR_K_DESIGN_VF);
+    if (w == 20U) return SWR_R_SHUNT_PA20 / (SWR_R_SER_PA20 + SWR_R_SHUNT_PA20);
+    float vsec = sqrtf(2.0f * (float)SWR_Z0 * (float)w) / (float)SWR_N;
+    float k = 3.3f / (vsec - SWR_K_DESIGN_VF);
     return (k > 1.0f) ? 1.0f : k;
+}
+
+/* Current band's coupler cal; out-of-range (incl. zero-init) → identity. */
+static inline float swr_cal_gain(void)
+{
+    uint8_t bi = CSDR_SwrBandIdx();   /* TX carrier band (split), else band_idx */
+    if (bi >= BAND_COUNT) return 1.0f;
+    int16_t g = g_swr_cal[bi].ref_gain_x1e3;
+    if (g < SWR_CAL_GAIN_MIN || g > SWR_CAL_GAIN_MAX) return 1.0f;
+    return (float)g * 0.001f;
+}
+static inline float swr_cal_leak(void)
+{
+    uint8_t bi = CSDR_SwrBandIdx();   /* TX carrier band (split), else band_idx */
+    if (bi >= BAND_COUNT) return 0.0f;
+    int16_t l = g_swr_cal[bi].leak_x1e4;
+    if (l < 0 || l > SWR_CAL_LEAK_MAX) return 0.0f;
+    return (float)l * 0.0001f;
+}
+
+/* Diode-compensated secondary peak voltage; 0 below the noise gate. */
+static inline float swr_vcomp(uint16_t raw)
+{
+    float v = (float)raw * SWR_ADC_SCALE;
+    return (v >= SWR_MIN_VADC) ? (v / swr_k() + SWR_DIODE_VF) : 0.0f;
 }
 
 /* ── ADC single-shot ─────────────────────────────────────── */
@@ -252,23 +289,63 @@ uint16_t Analog_ADC_to_mV(uint16_t adc_raw, uint16_t gain_x1)
   *         SWR = (Vf + Vr) / (Vf - Vr)   → × 100 để tránh float
   * @retval SWR × 100 (ví dụ: 150 = SWR 1.50)
   */
-uint16_t Analog_Calc_SWR_x100(uint16_t vfor, uint16_t vref)
+float Analog_SwrGammaRaw(uint16_t vfor, uint16_t vref)
 {
-  /* USER CODE BEGIN Analog_Calc_SWR_x100_0 */
-  float vf_v = (float)vfor * SWR_ADC_SCALE;
-  if (vf_v < SWR_MIN_VADC) return 100U;   /* no TX signal */
   /* Gamma = amplitude reflection coefficient = V_ref_wave / V_fwd_wave.
    * Both voltages are peak-detected secondary voltages minus Vf; the Vf
    * offset must be restored before taking the ratio so that the formula
    * stays linear (Γ ≠ raw_vref / raw_vfor when Vf is significant). */
-  float k       = swr_k();
-  float vf_comp = vf_v / k + SWR_DIODE_VF;
-  float vr_comp = (float)vref * SWR_ADC_SCALE / k + SWR_DIODE_VF;
-  if (vr_comp >= vf_comp) return 9999U;    /* open/short antenna */
-  float gamma = vr_comp / vf_comp;
-  float swr   = (1.0f + gamma) / (1.0f - gamma + 1e-6f);
-  return (uint16_t)(swr * 100.0f);
+  float vf_comp = swr_vcomp(vfor);
+  if (vf_comp <= 0.0f) return -1.0f;     /* no TX signal */
+  return swr_vcomp(vref) / vf_comp;
+}
+
+/* Γ → SWR×100.  Γ ≥ 1 = open/short antenna. */
+static uint16_t swr_from_gamma(float gamma)
+{
+  if (gamma < 0.0f)  gamma = 0.0f;
+  if (gamma >= 1.0f) return 9999U;
+  float swr = (1.0f + gamma) / (1.0f - gamma + 1e-6f);
+  return (swr < 99.99f) ? (uint16_t)(swr * 100.0f) : 9999U;
+}
+
+static uint16_t swr_calc(uint16_t vfor, uint16_t vref, bool sub_leak)
+{
+  float g = Analog_SwrGammaRaw(vfor, vref);
+  if (g < 0.0f) return 100U;             /* no TX signal */
+  g *= swr_cal_gain();
+  if (sub_leak) g -= swr_cal_leak();
+  return swr_from_gamma(g);
+}
+
+uint16_t Analog_Calc_SWR_x100(uint16_t vfor, uint16_t vref)
+{
+  /* USER CODE BEGIN Analog_Calc_SWR_x100_0 */
+  return swr_calc(vfor, vref, true);
   /* USER CODE END Analog_Calc_SWR_x100_0 */
+}
+
+/* ── SSB peak hold for FWD/REF ───────────────────────────────────────────
+ * One sample per 100 ms Analog_Update lands anywhere on the SSB envelope
+ * (pauses between syllables → FWD under the noise gate, power/SWR jumping).
+ * Analog_SwrPeakTick() samples the pair every ~2 ms while transmitting and
+ * keeps the pair with the highest FWD; Analog_Update consumes it.  REF is
+ * taken from the SAME instant as the FWD peak (not its own max) so Γ is a
+ * true ratio — same idea as the ATU-100's 120×3 ms peak detector.
+ * The detector RC (C500 100 nF, 3.3 kΩ → τ 330 µs) is far shorter than the
+ * 2 ms spacing, so each sample is an independent envelope reading. */
+#define SWR_PK_MAX_AGE_MS  250U   /* older window (sampling stopped) = stale */
+
+static uint16_t s_pk_for, s_pk_ref, s_pk_n;
+static uint32_t s_pk_t0;
+
+void Analog_SwrPeakTick(void)
+{
+  uint16_t f = Analog_ReadSWR_For_Raw();
+  uint16_t r = Analog_ReadSWR_Ref_Raw();
+  if (s_pk_n == 0U) { s_pk_t0 = HAL_GetTick(); s_pk_for = f; s_pk_ref = r; }
+  else if (f > s_pk_for) { s_pk_for = f; s_pk_ref = r; }
+  if (s_pk_n < 0xFFFFU) s_pk_n++;
 }
 
 /**
@@ -293,19 +370,25 @@ void Analog_Update(void)
   g_analog.adc_alc      = Analog_ReadALC_Raw();
   g_analog.alc_percent  = (uint16_t)((uint32_t)g_analog.adc_alc * 100U / 65535U);
 
-  /* SWR */
-  g_analog.adc_swr_for  = Analog_ReadSWR_For_Raw();
-  g_analog.adc_swr_ref  = Analog_ReadSWR_Ref_Raw();
-  g_analog.swr_x100     = Analog_Calc_SWR_x100(g_analog.adc_swr_for,
-                                                  g_analog.adc_swr_ref);
+  /* SWR: peak-held pair from Analog_SwrPeakTick when a fresh window exists
+   * (TX via CSDR_PollTxSequencing), otherwise a single read (RX, or loops
+   * that call Analog_Update without the tick). */
+  if (s_pk_n != 0U && (HAL_GetTick() - s_pk_t0) <= SWR_PK_MAX_AGE_MS) {
+    g_analog.adc_swr_for = s_pk_for;
+    g_analog.adc_swr_ref = s_pk_ref;
+  } else {
+    g_analog.adc_swr_for = Analog_ReadSWR_For_Raw();
+    g_analog.adc_swr_ref = Analog_ReadSWR_Ref_Raw();
+  }
+  s_pk_n = 0U;   /* next window */
+  g_analog.swr_x100      = swr_calc(g_analog.adc_swr_for,
+                                     g_analog.adc_swr_ref, true);
+  g_analog.swr_prot_x100 = swr_calc(g_analog.adc_swr_for,
+                                     g_analog.adc_swr_ref, false);
 
-  /* Forward/reflected power (N=10, Z0=50Ω → P_mW = (V_ADC + Vf)² × 1000) */
-  float vf_v = (float)g_analog.adc_swr_for * SWR_ADC_SCALE;
-  float vr_v = (float)g_analog.adc_swr_ref * SWR_ADC_SCALE;
-  /* Undo voltage divider (k derived from pa_watts) then restore Vf */
-  float k       = swr_k();
-  float vf_comp = (vf_v >= SWR_MIN_VADC) ? (vf_v / k + SWR_DIODE_VF) : 0.0f;
-  float vr_comp = (vr_v >= SWR_MIN_VADC) ? (vr_v / k + SWR_DIODE_VF) : 0.0f;
+  /* Forward/reflected power (Z0=50Ω → P_mW = (V_ADC/k + Vf)² × N²/(2·Z0) × 1000) */
+  float vf_comp = swr_vcomp(g_analog.adc_swr_for);
+  float vr_comp = swr_vcomp(g_analog.adc_swr_ref) * swr_cal_gain();
   /* User power cal (PWR Scale %, 50-200): corrects detector-vs-theory error
    * (diode Vf spread, divider tolerance).  Applied to both fwd and ref so
    * their ratio is preserved; SWR uses its own per-band scale. */

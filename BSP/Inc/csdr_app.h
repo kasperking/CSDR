@@ -187,6 +187,7 @@ typedef struct {
 extern SDR_State_t  g_sdr;
 extern BandCal_t    g_band_cal[BAND_COUNT];   /* per-band cal; loaded from flash at boot */
 extern TxIqCal_t    g_tx_iq_cal[BAND_COUNT];  /* per-band QSE IQ cal; applied at each TX start */
+extern SwrCal_t     g_swr_cal[BAND_COUNT];    /* per-band SWR coupler cal (fsdr_analog.c) */
 
 /* ── Application constants ───────────────────────────────── */
 #define CSDR_FREQ_MIN_HZ       100000UL
@@ -246,6 +247,40 @@ void CSDR_RequestTX(bool tx);
  * TUNE_POWER_PCT, PA_Protect ignores SWR warn/trip).  Used by atu.c to key
  * TX for an automatic tune cycle; raising is a no-op if already in TX. */
 void CSDR_RequestTuneCarrier(bool on);
+
+/* TUNE drive cap (amplitude %), independent of tx_power (min of the two).
+ * PA_Protect's Power ALC servos tune to the matching nominal power,
+ * pa_watts × (pct/100)² — see pa_protect.c. */
+#define TUNE_POWER_PCT  25U
+
+/* Frequency the TX carrier sits on: SWR-scan override, else split → VFO B,
+ * else freq_hz. */
+uint32_t CSDR_TxCarrierHz(void);
+
+/* SWR scan (audit 2026-12-09 F-10): key the TUNE carrier on a frequency other
+ * than the operating one through the normal TX chain (filters, ATU, LO,
+ * TxUnlock, gate/drain all follow it).  hz = 0 clears.  While set, the TX
+ * transition UI side effects (spectrum blank, TX meters, "TX BLOCKED" text)
+ * are suppressed — the scan owns the screen.  Set/clear only in RX with the
+ * release drain finished (CSDR_TxHwActive() == false). */
+void CSDR_SetTxFreqOverride(uint32_t hz);
+
+/* true while the key-down gate still holds drive at zero (relay settle /
+ * ext-PA delay) — RF is not on the coupler yet. */
+bool CSDR_RfGatePending(void);
+
+/* Band whose SWR cal (coupler g_swr_cal, swr_scale) applies to the bridge
+ * reading right now: TX → the carrier's band (split may TX on another band),
+ * else / out of band → band_idx.  Always < BAND_COUNT. */
+uint8_t CSDR_SwrBandIdx(void);
+
+/* true while RF may be on the relays: keyed, or the TX→RX release drain is
+ * still running (tx_mode already false, T/R still closed). */
+bool CSDR_TxHwActive(void);
+
+/* atu.c: a PTT-started auto tune ended.  Drops tune_mode; if the key is
+ * still held the over continues at normal drive. */
+void CSDR_AtuPttTuneDone(void);
 
 /* Persist g_sdr to flash (same serialiser as the menu path).  For apps that
  * edit persisted fields outside the menu (ft8_app station setup). */

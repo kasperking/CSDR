@@ -7,7 +7,7 @@
   *  Sensor pipeline:
   *    INA226 current (PA_OC_ReadCurrent)
   *    NTC temperature (g_analog.temp_c, °C×10)
-  *    SWR bridge      (g_analog.swr_x100, SWR×100)
+  *    SWR bridge      (g_analog.swr_prot_x100, SWR×100, no leak subtraction)
   *    → IIR filter → threshold comparison → state machine → drive limit
   *
   *  Foldback steps (k_drive_pct[]):
@@ -139,7 +139,9 @@ static inline float ext_alc_pct_of_range(float adc_pct)
 
 static void update_filters(void)
 {
-    float new_swr  = (float)g_analog.swr_x100;
+    /* swr_prot_x100: coupler REF-gain cal only, no leak subtraction —
+     * never reads lower than the true SWR because of an optimistic cal. */
+    float new_swr  = (float)g_analog.swr_prot_x100;
     float new_temp = (float)g_analog.temp_c;
     float new_curr = PA_OC_ReadCurrent();
 
@@ -219,7 +221,7 @@ void PA_Protect_OnTxStart(void)
      * a known-good baseline rather than the cold-boot defaults.  This prevents
      * the 100 ms blanking window from hiding a genuinely bad condition that was
      * already present before TX started. */
-    s_filt_swr  = (float)g_analog.swr_x100;
+    s_filt_swr  = (float)g_analog.swr_prot_x100;
     s_filt_temp = (float)g_analog.temp_c;
     s_filt_curr = PA_OC_ReadCurrent();
 
@@ -335,6 +337,18 @@ void PA_Protect_Update(void)
     if (g_sdr.pa_watts > 0U) {
         uint32_t target_mw = (uint32_t)g_sdr.pa_watts * 1000U
                               * (uint32_t)g_sdr.tx_power / 100U;
+        if (g_sdr.tune_mode) {
+            /* TUNE: csdr_apply_tx caps drive AMPLITUDE at pct = min(tx_power,
+             * TUNE_POWER_PCT); the power that cap gives nominally is
+             * pa_watts × (pct/100)² (25 % → 1.25 W on a 20 W PA).  Aiming at
+             * pa_watts × tx_power% instead left the corrector pinned at
+             * PWR_ALC_MAX_PCT during every tune (~2.8 W, audit 2026-12-09):
+             * now it only trims band/supply gain spread around the nominal,
+             * so tune power — and the ATU's FWD level — is repeatable. */
+            uint32_t pct = (g_sdr.tx_power < TUNE_POWER_PCT)
+                           ? (uint32_t)g_sdr.tx_power : (uint32_t)TUNE_POWER_PCT;
+            target_mw = (uint32_t)g_sdr.pa_watts * 1000U * pct * pct / 10000U;
+        }
         if (target_mw > 0U) {
             float meas  = (float)g_analog.fwd_power_mw;
             float alpha = (meas > s_pwr_env) ? ALC_ALPHA_ATK : ALC_ALPHA_REL;

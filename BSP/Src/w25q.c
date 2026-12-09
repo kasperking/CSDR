@@ -381,6 +381,57 @@ HAL_StatusTypeDef Flash_SaveTxIqCal(W25Q_Handle_t *dev,
                     (const uint8_t*)&blk, sizeof(blk));
 }
 
+void SwrCal_Defaults(SwrCal_t band[BAND_COUNT])
+{
+  for (uint8_t i = 0U; i < BAND_COUNT; i++) {
+    band[i].leak_x1e4     = 0;
+    band[i].ref_gain_x1e3 = 1000;
+  }
+}
+
+HAL_StatusTypeDef Flash_LoadSwrCal(W25Q_Handle_t *dev,
+                                    SwrCal_t band[BAND_COUNT])
+{
+  SwrCalBlock_t blk;
+  bool ok = (W25Q_Read(dev, FLASH_ADDR_SWR_CAL,
+                        (uint8_t*)&blk, sizeof(blk)) == HAL_OK)
+            && (blk.magic == SWR_CAL_MAGIC)
+            && (crc32_simple((const uint8_t*)&blk,
+                              sizeof(blk) - sizeof(blk.crc32)) == blk.crc32);
+  SwrCal_Defaults(band);
+  if (ok) {
+    for (uint8_t i = 0U; i < BAND_COUNT; i++) {
+      int16_t l = blk.band[i].leak_x1e4;
+      int16_t g = blk.band[i].ref_gain_x1e3;
+      if (l >= 0 && l <= SWR_CAL_LEAK_MAX)                   band[i].leak_x1e4     = l;
+      if (g >= SWR_CAL_GAIN_MIN && g <= SWR_CAL_GAIN_MAX)    band[i].ref_gain_x1e3 = g;
+    }
+  }
+  return ok ? HAL_OK : HAL_ERROR;
+}
+
+HAL_StatusTypeDef Flash_SaveSwrCal(W25Q_Handle_t *dev,
+                                    const SwrCal_t band[BAND_COUNT])
+{
+  SwrCalBlock_t blk;
+  memset(&blk, 0, sizeof(blk));
+  blk.magic = SWR_CAL_MAGIC;
+  for (uint8_t i = 0U; i < BAND_CAL_SLOTS; i++) {   /* unused tail = defaults */
+    blk.band[i].leak_x1e4     = 0;
+    blk.band[i].ref_gain_x1e3 = 1000;
+  }
+  memcpy(blk.band, band, BAND_COUNT * sizeof(SwrCal_t));
+  blk.crc32 = crc32_simple((const uint8_t*)&blk,
+                             sizeof(blk) - sizeof(blk.crc32));
+  HAL_StatusTypeDef r = W25Q_SectorErase(dev, FLASH_ADDR_SWR_CAL);
+  if (r != HAL_OK) return r;
+  return W25Q_Write(dev, FLASH_ADDR_SWR_CAL,
+                    (const uint8_t*)&blk, sizeof(blk));
+}
+
+_Static_assert(sizeof(SwrCalBlock_t) == 4U + 4U * BAND_CAL_SLOTS + 4U,
+               "SwrCalBlock_t must have no implicit padding");
+
 /* The ATU block's CRC covers sizeof(blk)-4 bytes and Flash_SaveAtuMem does NOT
  * pre-zero the struct, which is only safe because the layout has no implicit
  * padding.  ATU_MEM_SLOTS was chosen (284, not the 283 the band plan needs) to

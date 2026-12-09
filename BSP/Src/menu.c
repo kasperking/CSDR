@@ -418,7 +418,7 @@ void Menu_Init(Menu_Handle_t *m)
    * heads the group (s_view_order[]).  The two ACTION items are dispatched by label
    * in csdr_handle_keys, like SWR Scan / FT8 / Bias Calibration. */
   m->items[52] = (MenuItem_t){ "Antenna Tuner",   MENU_TYPE_ENUM, 0,0,0, &_atuon_val,  onoff_strs,2U,apply_atu_on,    NULL,49 };
-  m->items[75] = (MenuItem_t){ "Auto on TUNE Key",MENU_TYPE_ENUM, 0,0,0, &_atuauto_val,onoff_strs,2U,apply_atu_auto,  NULL,49 };
+  m->items[75] = (MenuItem_t){ "Auto Tune",       MENU_TYPE_ENUM, 0,0,0, &_atuauto_val,onoff_strs,2U,apply_atu_auto,  NULL,49 };
   m->items[76] = (MenuItem_t){ "Bypass",          MENU_TYPE_ENUM, 0,0,0, &_atubyp_val, onoff_strs,2U,apply_atu_bypass,NULL,49 };
   m->items[77] = (MenuItem_t){ "Tune Now",        MENU_TYPE_ACTION,0,0,0,NULL,NULL,           0U,NULL,NULL,49 };
   m->items[78] = (MenuItem_t){ "Clear ATU Memory",MENU_TYPE_ACTION,0,0,0,NULL,NULL,           0U,NULL,NULL,49 };

@@ -29,7 +29,11 @@ extern "C" {
 /**
   * @brief  Run SWR scan (blocking).
   *         Sweeps ±SCAN_SPAN_HZ around current frequency in SCAN_STEP_HZ steps.
-  *         Keys TX briefly at each step, reads SWR, plots result.
+  *         Keys a short TUNE carrier at each step through the normal TX
+  *         chain (CSDR_SetTxFreqOverride + CSDR_RequestTuneCarrier: TUNE
+  *         drive cap, Power ALC, TX band lock, keying gate/drain), reads SWR,
+  *         plots result.  Out-of-band points (band lock) are left as gaps.
+  *         The radio stays alive (audio/USB/power key) while it runs.
   *         Returns when user presses F4.
   */
 void SWR_Scan_Run(void);

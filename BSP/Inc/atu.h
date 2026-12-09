@@ -2,10 +2,10 @@
 /**
   ******************************************************************************
   * @file    atu.h
-  * @brief   Automatic Antenna Tuner — L-network, 16 relays via 2x 74AHC595
+  * @brief   Automatic Antenna Tuner — L-network, 16 relays via 2x STPIC6C595
   *
   *  ── Where the chain lives / why it rides the shared CTL bus ─────────────
-  *  2026-11-20: the ATU relays + their 2×74AHC595 chain sit on the PA BOARD,
+  *  2026-11-20: the ATU relays + their 2-chip shift chain sit on the PA BOARD,
   *  behind the PA FPC.  The chain is still NOT daisy-chained from the BPF
   *  595 (that one stays alone in the congested BPF area on the main board),
   *  but its SER/SRCLK now share CTL_SDO/CTL_SCK with the BPF 595, the PE4312
@@ -20,27 +20,31 @@
   *      always holds what is already on the relays;
   *    - ATU_Poll() re-latches that word once per second in RX (self-heal:
   *      no relay moves unless a glitch had changed it).
-  *  Plus hardware on the PA board: 10k pull-down + ~1k/1nF RC on ATU_RCLK,
+  *  Plus hardware on the PA board: 100k pull-down + ~1k/1nF RC on ATU_RCLK,
   *  RCLK flanked by GND pins in the FPC; the latch pulse is ≥6.4 µs.
   *
   *  ── Pins ────────────────────────────────────────────────────────────────
-  *    PA6  CTL_SDO    – 595 SER   (shared bus, ctl_bus.h)
-  *    PA5  CTL_SCK    – 595 SRCLK (shared bus, both chips)
-  *    PD7  ATU_RCLK   – 595 storage-register latch, shared (pulse HIGH->LOW)
-  *    PB3  ATU_OE     – 595 output-enable, active-LOW, shared
+  *    PA6  CTL_SDO    – STPIC SER IN (shared bus, ctl_bus.h)
+  *    PA5  CTL_SCK    – STPIC SRCK   (shared bus, both chips)
+  *    PD7  ATU_RCLK   – STPIC RCK latch, shared (pulse HIGH->LOW)
+  *    PB3  ATU_OE     – STPIC G (output enable), active-LOW, shared
   *  PD7/PB3 are reserved in CSDR.ioc (GPIO_Output + Locked); ATU_Init()
   *  configures them itself.  PD2/PD3 (old ATU_SER/ATU_SRCLK) are no longer
   *  used by this driver and can be freed in CubeMX.
   *
   *  ATU_OE requires a 10k pull-up to 3V3 ON THE PA BOARD.  It holds the
-  *  595 outputs in Hi-Z from power-on (and whenever the control cable is
+  *  STPIC drains OFF (all relays released) from power-on (and whenever the control cable is
   *  unplugged) until ATU_Init() shifts a known-good word in — see ATU_Init.
   *  PB3 carries PinState=GPIO_PIN_SET in the .ioc for the same reason: if
   *  MX_GPIO_Init ever starts configuring this pin (after a regen) it must
-  *  park OE HIGH first, never drive it low onto an unknown 595 state.  This
+  *  park OE HIGH first, never drive it low onto an unknown STPIC state.  This
   *  mirrors what PC5/BPF_OE already does.
-  *  The ULN2803 relay-driver inputs need 10k pull-DOWNs so Hi-Z reads as
-  *  "all relays released" rather than floating.
+  *  2026-12-07: 74AHC595 + ULN2803 replaced by 2x STPIC6C595 (open-drain
+  *  100 mA outputs, internal 33 V drain clamp -> no flyback diodes, no
+  *  pull-down arrays: G HIGH already means every drain off).  The STPICs
+  *  run from 3V3_PA, below the 4.5 V datasheet minimum (as in Wolf-SDR);
+  *  VIH = 0.85*VCC ~ 2.8 V, so verify RCLK latching and relay VDS at
+  *  bring-up.
   *
   *  PB3 IS THE JTDO/TRACESWO PIN.  Using it as GPIO costs SWO trace, which
   *  this project does not use: SWV is off in CSDR.launch, no ITM code exists,
@@ -56,15 +60,18 @@
   *
   *  PA8, PA9 and PA10 are left free.
   *
-  *  ── 595 chain bit map ───────────────────────────────────────────────────
-  *  atu595_shift() sends bit15 first, so after 16 clocks the HIGH byte has
-  *  travelled through chip 1 into chip 2 (the far chip) and the LOW byte
-  *  sits in chip 1 (the near chip, wired directly to SER = CTL_SDO):
+  *  ── Shift word bit map (LOGICAL) ──────────────────────────────────────────
+  *  The bits below are logical relay numbers (K501..K516 = bit0..bit15):
   *
-  *    chip 1 (near)  QA..QG = bit0..bit6  = L1..L7  inductor relays
-  *                   QH     = bit7        = C-side select relay
-  *    chip 2 (far)   QA..QG = bit8..bit14 = C1..C7  capacitor relays
-  *                   QH     = bit15       = BYPASS relay
+  *    bit0..bit6  = L1..L7  inductor relays   (K501..K507)
+  *    bit7        = C-side select relay       (K508)
+  *    bit8..bit14 = C1..C7  capacitor relays  (K509..K515)
+  *    bit15       = BYPASS relay              (K516)
+  *
+  *  On PA_BOARD (2026-12-07) STPIC drains are assigned to relays by layout,
+  *  not in order, and the chain is CTL_SDO -> U500 -> U501.  atu595_shift()
+  *  and CtlBus_FrameDone() run the word through k_atu_phys_bit[] (atu.c)
+  *  just before shifting MSB-first; s_word_shadow stays logical.
   *
   *  L and C are 7-bit binary-weighted ladders (0..127 steps).  Nominal
   *  hardware values, matching the usual L-network ATU build:
@@ -135,11 +142,11 @@ extern "C" {
  * pins to a peripheral behind the driver s back. */
 
 /* ─── 595 word bit positions (see header comment for the chain layout) ──── */
-#define ATU_BIT_L_SHIFT       0U    /* bits 0..6  : L ladder, chip 1 QA..QG */
-#define ATU_BIT_C_TX_SIDE     7U    /* bit 7: C-side relay, chip 1 QH;      
+#define ATU_BIT_L_SHIFT       0U    /* bits 0..6  : L ladder, K501..K507     */
+#define ATU_BIT_C_TX_SIDE     7U    /* bit 7: C-side relay K508;            
                                      1 = C bank on the transceiver side */
-#define ATU_BIT_C_SHIFT       8U    /* bits 8..14 : C ladder, chip 2 QA..QG */
-#define ATU_BIT_BYPASS       15U    /* bit 15     : bypass relay, chip 2 QH */
+#define ATU_BIT_C_SHIFT       8U    /* bits 8..14 : C ladder, K509..K515     */
+#define ATU_BIT_BYPASS       15U    /* bit 15     : bypass relay K516        */
 #define ATU_LC_MAX          127U    /* 7-bit ladder: 0..127                 */
 
 /* ─── Tune cycle parameters ─────────────────────────────────────────────── */
@@ -148,6 +155,8 @@ extern "C" {
 #define ATU_TIMEOUT_MS     15000U   /* hard safety stop for the whole cycle  */
 #define ATU_SWR_GOOD_X100    120U   /* <=1.20 -> accept immediately (bypass) */
 #define ATU_SWR_OK_X100      200U   /* <=2.00 -> tune reported as successful */
+#define ATU_AUTO_SWR_X100    250U   /* auto: SWR >= 2.50 while TX ...           */
+#define ATU_AUTO_SWR_HOLD_MS 400U   /* ... for this long → retune on next PTT   */
 #define ATU_MIN_FWD_RAW     1200U   /* raw ADC floor for a valid SWR reading;
                                        Analog_Calc_SWR_x100 returns 1.00 (a
                                        false "perfect match") below its own
@@ -165,7 +174,9 @@ typedef enum {
 /* ─── Live state (read-only for UI/CAT) ─────────────────────────────────── */
 typedef struct {
   bool     enabled;      /*!< ATU hardware fitted + enabled (menu/EEPROM)   */
-  bool     auto_tune;    /*!< auto-tune on band change when no memory hit   */
+  bool     auto_tune;    /*!< Auto Tune: TUNE key runs a cycle; PTT on an
+                              un-tuned (or SWR-flagged) bucket tunes first;
+                              high SWR mid-TX flags the bucket for retune  */
   bool     bypass;       /*!< network currently shorted out of the RF path  */
   uint8_t  l_val;        /*!< live inductor ladder value 0..127             */
   uint8_t  c_val;        /*!< live capacitor ladder value 0..127            */
@@ -181,8 +192,8 @@ extern Atu_State_t g_atu;
 
 /**
   * @brief  Init the ATU control pins and park the relays safely.
-  *         Drives ATU_OE HIGH (595 Hi-Z) BEFORE switching the pin to an
-  *         output, shifts the bypass word in while still Hi-Z, then enables
+  *         Drives ATU_OE HIGH (STPIC drains off) BEFORE switching the pin to an
+  *         output, shifts the bypass word in while still off, then enables
   *         the outputs — the relays therefore go straight from "all
   *         released" to "bypass" with no intermediate garbage state.
   *         Call from CSDR_Init() after the settings blob has been loaded.
@@ -238,10 +249,52 @@ uint8_t ATU_PollResult(uint16_t *swr_out);
 /**
   * @brief  Frequency/band changed — recall the stored solution for the new
   *         frequency, or bypass when none exists.  Deferred to the next RX
-  *         if called while transmitting.  Never starts a tune by itself;
-  *         auto-tune is armed here and fired from ATU_Poll() in RX.
+  *         if called while transmitting.  Never starts a tune by itself —
+  *         auto tune only ever runs on an operator key-down (ATU_BeginPttTune),
+  *         the radio never transmits on its own.  Leaving the bucket also
+  *         forgets a failed auto attempt so it may be retried later.
   */
 void ATU_OnFreqChange(uint32_t freq_hz);
+
+/**
+  * @brief  Key-down hook (csdr_apply_tx, BEFORE T/R closes): match the
+  *         network to the TX carrier when it lies in another memory bucket
+  *         than the RX frequency (split).  Stored TX solution → latched;
+  *         none and another band → bypass; none but same band → keep the
+  *         RX match.  No-op while disabled or tuning.
+  * @retval true if relays moved (caller waits ATU_SETTLE_MS before RF).
+  */
+bool ATU_PrepareTx(uint32_t tx_hz, uint32_t rx_hz);
+
+/**
+  * @brief  Auto Tune policy check for a NEW key-down on tx_hz: true when auto
+  *         is on and the bucket has no stored solution, or was flagged by the
+  *         high-SWR watch.  A bucket whose auto attempt failed / came out
+  *         POOR is not retried until the RX frequency leaves the bucket.
+  */
+bool ATU_AutoTuneWanted(uint32_t tx_hz);
+
+/**
+  * @brief  Turn the key-down in progress into a tune cycle (csdr_apply_tx,
+  *         BEFORE T/R closes — the bypass probe word is latched cold).  The
+  *         caller then raises tune_mode itself (25 % drive, SWR trip off).
+  *         When the cycle ends with the key still held, CSDR_AtuPttTuneDone()
+  *         drops tune_mode and the over continues at normal drive; releasing
+  *         the key aborts the cycle like any other unkey.
+  * @param  relays_moved  out: true if the probe word moved relays
+  * @retval false if not allowed (disabled, tuning, no PA, protection).
+  */
+bool ATU_BeginPttTune(bool *relays_moved);
+
+/** @brief  true once after the high-SWR watch flagged a bucket (UI notice). */
+bool ATU_TakeRetuneNotice(void);
+
+/**
+  * @brief  TX→RX hook (csdr_finish_rx_hw, after T/R released, RF drained):
+  *         if ATU_PrepareTx swapped the match for the over, recall the RX
+  *         frequency's solution again.
+  */
+void ATU_OnTxEnd(uint32_t rx_hz);
 
 /**
   * @brief  Load the solution memory from flash.  Call once in CSDR_Init()

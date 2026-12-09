@@ -31,6 +31,7 @@
 #include "fsdr_analog.h"
 #include "runtime_diag.h"
 #include "tx_dc_trim.h"  /* Carrier I/Q — QSE carrier-leak DC trim */
+#include "atu.h"         /* g_atu / ATU_SetBypass — coupler cal measures with the network out */
 #include <string.h>
 #include <stdio.h>
 #include <stdbool.h>
@@ -73,6 +74,15 @@ static inline uint16_t sw16(uint16_t c)
 static void push_ln(uint16_t y)
 {
   LCD_PushWindow(0U, y, (uint16_t)(LCD_W - 1U), y, LN, LCD_W);
+}
+
+/* Wait ms while keeping RX/USB audio (and the PCA9555 key scan) running —
+ * a bare HAL_Delay here froze the DSP, so measurements that read
+ * s_dsp->signal_power_db after a wait saw a stale value (audit 2026-12-09). */
+static void cal_wait_ms(uint32_t ms)
+{
+  uint32_t t0 = HAL_GetTick();
+  while ((HAL_GetTick() - t0) < ms) CSDR_ProcessAudioPending();
 }
 
 /* ── Data model ─────────────────────────────────────────────────────────── */
@@ -127,6 +137,11 @@ static int32_t v_txiq_phase;
 static int32_t v_txiq_dci;    /* carrier null, PWM code lệch zero */
 static int32_t v_txiq_dcq;
 static char    s_txiq_title[24] = "TX IQ (QSE)";
+
+/* ── SWR coupler cal working storage — per band ────────────────────────── */
+static int32_t v_swr_leak;    /* Γ×10⁴ = 0.01 % units                     */
+static int32_t v_swr_gain;    /* REF/FWD gain ×10³ = 0.1 % units          */
+static char    s_swr_title[24] = "SWR Coupler";
 
 /* ── Value storage ─ mirrors Cal_Params_t fields for live editing ───────── */
 static int32_t v_xtal_ppb;   /* nguồn chân lý — GPS cal ghi ppb chính xác  */
@@ -208,6 +223,15 @@ static const CalItem_t items_band[] = {
   { "Exit",          CAL_T_BACK,     0,   0,  0, NULL,              NULL },
 };
 
+static const CalItem_t items_swr[] = {
+  { "Leak 0.01%",    CAL_T_INT,      0, SWR_CAL_LEAK_MAX, 5, &v_swr_leak, NULL },
+  { "REF Gain 0.1%", CAL_T_INT, SWR_CAL_GAIN_MIN, SWR_CAL_GAIN_MAX, 1, &v_swr_gain, NULL },
+  { "Meas Open Ant", CAL_T_ACTION,   0,   0,  0, NULL,              NULL, "TX" },
+  { "Meas 50R Load", CAL_T_ACTION,   0,   0,  0, NULL,              NULL, "TX" },
+  { "Save Band",     CAL_T_ACTION,   0,   0,  0, NULL,              NULL, "SAVE" },
+  { "Exit",          CAL_T_BACK,     0,   0,  0, NULL,              NULL },
+};
+
 /* s_sections is non-const so the band entry title can be updated at runtime */
 static CalSection_t s_sections[] = {
   { "Frequency Cal",   items_freq,  4U },
@@ -218,8 +242,9 @@ static CalSection_t s_sections[] = {
   { "RF / Display Cal",items_rf,    6U },
   { "PA Hardware",     items_hw,    4U },
   { s_band_cal_title,  items_band,  7U },
+  { s_swr_title,       items_swr,   6U },
 };
-#define SECTION_COUNT  8U
+#define SECTION_COUNT  9U
 
 /* Top-level item types */
 #define TOP_SECT   0   /* enter section submenu */
@@ -238,12 +263,13 @@ static const TopItem_t s_top[] = {
   { "RF / Display Cal", TOP_SECT  },
   { "PA Hardware",      TOP_SECT  },
   { "Band Cal",         TOP_SECT  },
+  { "SWR Coupler",      TOP_SECT  },
   { "Save Settings",    TOP_SAVE  },
   { "Load Settings",    TOP_LOAD  },
   { "Reset Default",    TOP_RESET },
   { "Exit Calibration", TOP_EXIT  },
 };
-#define TOP_COUNT  12U
+#define TOP_COUNT  13U
 
 /* ── Rendering ──────────────────────────────────────────────────────────── */
 
@@ -409,7 +435,7 @@ static void render_cal_result(const char *line1, const char *line2)
                   line2, &Font6x8, 0xFFFFU, CAL_SAVE_BG);
     push_ln(y + fr);
   }
-  HAL_Delay(1400U);
+  cal_wait_ms(1400U);
 }
 
 /* ── XTAL / GPS frequency cal ───────────────────────────────────────────── */
@@ -606,7 +632,7 @@ static void auto_iq_cal(void)
 
   /* Prompt: user must have a real signal present */
   render_cal_progress("IQ Cal: tune to signal", 0U, 1U);
-  HAL_Delay(600U);
+  cal_wait_ms(600U);
 
   /* 16384 samples ≈ 341 ms — enough to average out noise */
   DSP_CalStart(s_dsp, DSP_CAL_IQ, 16384U);
@@ -658,8 +684,10 @@ static void auto_noise_floor(void)
 
   /* Sample signal_power_db for 2 s (IIR α=0.1 per sample → well settled) */
   uint32_t t0 = HAL_GetTick();
-  while (HAL_GetTick() - t0 < 2000U)
+  while (HAL_GetTick() - t0 < 2000U) {
+    CSDR_ProcessAudioPending();   /* DSP must run: signal_power_db is read below */
     render_cal_progress("Noise: sampling (no sig)", HAL_GetTick() - t0, 2000U);
+  }
 
   int16_t floor_i = (int16_t)s_dsp->signal_power_db;
   char buf[40];
@@ -675,8 +703,10 @@ static void auto_smeter_zero(void)
 
   /* Measure noise floor — disconnect antenna or use terminated input */
   uint32_t t0 = HAL_GetTick();
-  while (HAL_GetTick() - t0 < 2000U)
+  while (HAL_GetTick() - t0 < 2000U) {
+    CSDR_ProcessAudioPending();   /* DSP must run: signal_power_db is read below */
     render_cal_progress("S-Meter: remove antenna", HAL_GetTick() - t0, 2000U);
+  }
 
   float floor_db = s_dsp->signal_power_db;
 
@@ -706,8 +736,10 @@ static void auto_agc_ref(void)
 
   /* Measure noise floor (same 2 s settle) */
   uint32_t t0 = HAL_GetTick();
-  while (HAL_GetTick() - t0 < 2000U)
+  while (HAL_GetTick() - t0 < 2000U) {
+    CSDR_ProcessAudioPending();   /* DSP must run: signal_power_db is read below */
     render_cal_progress("AGC: sampling floor...", HAL_GetTick() - t0, 2000U);
+  }
 
   float noise_db  = s_dsp->signal_power_db;
   float noise_rms = powf(10.0f, noise_db / 20.0f);
@@ -733,8 +765,10 @@ static void auto_band_noise_floor(void)
   s_last_render_tick = 0U;
 
   uint32_t t0 = HAL_GetTick();
-  while (HAL_GetTick() - t0 < 2000U)
+  while (HAL_GetTick() - t0 < 2000U) {
+    CSDR_ProcessAudioPending();   /* DSP must run: signal_power_db is read below */
     render_cal_progress("BandNF: no signal...", HAL_GetTick() - t0, 2000U);
+  }
 
   float floor_db = s_dsp->signal_power_db;
   /* Solve for noise_floor_off so that S-meter reads S0 at the noise floor:
@@ -922,6 +956,182 @@ static void save_txiq_band(void)
   render_cal_result("TX IQ Cal saved:", BPF_BandName(bi));
 }
 
+/* ── SWR coupler cal ───────────────────────────────────────────────────────
+ * Tandem-match correction per band (fsdr_analog.c):  Γ = g·(Vr/Vf) − leak.
+ *   Meas Open Ant : antenna connector open, |Γ| must read 1 → g = 1/Γraw.
+ *                   An existing leak is rescaled by g_new/g_old so the two
+ *                   steps can be run in either order (open first is cleaner).
+ *   Meas 50R Load : 50 Ω dummy load AT the connector, Γ must read 0
+ *                   → leak = g·Γraw (= finite directivity of the coupler).
+ * Both key the TUNE carrier (TUNE_POWER_PCT, PA_Protect SWR trip ignored,
+ * OC/thermal armed) for SWRCAL_TX_MS with the ATU network bypassed, then
+ * restore the ATU.  Results go to the working values; "Save Band" persists. */
+#define SWRCAL_TX_MS      2000U   /* total key-down per measurement        */
+#define SWRCAL_SETTLE_MS   600U   /* ignore samples before this (relays, ALC) */
+
+/* Wait for ENC (go) / F4 (cancel) on a 2-line prompt.  true = go. */
+static bool swr_cal_prompt(const char *l1, const char *l2)
+{
+  Key_t k_enc = {0}, k_f4 = {0};
+  Key_Init   (&k_enc, ENC_SW_GPIO_Port, ENC_SW_Pin);
+  Key_InitPCA(&k_f4,  &g_pca9555_raw,  PCA_BIT_F4);
+  Key_Sync(&k_enc); Key_Sync(&k_f4);
+  render_gps_status(l1, l2);
+  for (;;) {
+    Input_Scan();
+    Key_Poll(&k_enc); Key_Poll(&k_f4);
+    RuntimeDiag_WatchdogRefreshIfHealthy(HAL_GetTick());
+    if (Key_Press(&k_enc)) return true;
+    if (Key_Press(&k_f4))  return false;
+  }
+}
+
+/* Key the carrier and return the averaged uncorrected Γ (Vr/Vf).
+ * Returns false (with *why set) when it could not measure. */
+static bool swr_cal_measure(float *gamma_raw, uint32_t *fwd_mw, const char **why)
+{
+  *why = NULL;
+  if (g_sdr.pa_watts == 0U)                    { *why = "PA Power = None (no RF)"; return false; }
+  if (g_cat.split_on)                          { *why = "Turn Split off first";    return false; }
+  if (g_sdr.tx_mode || !PA_Protect_IsTxAllowed()) { *why = "TX not allowed now";   return false; }
+  if (ATU_IsTuning())                          { *why = "ATU is tuning";           return false; }
+
+  /* The coupler sits before the ATU: take the network out so the open /
+   * dummy load at the connector is what the coupler actually sees. */
+  bool atu_restore = g_atu.enabled && !g_atu.bypass;
+  if (atu_restore) {
+    ATU_SetBypass(true);
+    cal_wait_ms(30U);   /* relay settle before RF */
+  }
+
+  CSDR_RequestTuneCarrier(true);
+  if (!g_sdr.tx_mode) {
+    CSDR_RequestTuneCarrier(false);
+    *why = "TX refused (see status)";
+  } else {
+    uint32_t t0 = HAL_GetTick(), t_pa = 0U, t_an = 0U, t_smp = 0U;
+    uint64_t sum_f = 0U, sum_r = 0U;
+    uint32_t n = 0U;
+    for (;;) {
+      CSDR_ProcessAudioPending();
+      CSDR_PollTxSequencing();
+      PA_OC_HandleFaultInLoop();
+      uint32_t now = HAL_GetTick();
+      RuntimeDiag_WatchdogRefreshIfHealthy(now);
+      if ((now - t_pa) >=  20U) { t_pa = now; PA_Protect_Update(); }
+      if ((now - t_an) >= 100U) { t_an = now; Analog_Update(); }
+      uint32_t el = now - t0;
+      if (el >= SWRCAL_SETTLE_MS && (now - t_smp) >= 5U) {
+        t_smp  = now;
+        sum_f += Analog_ReadSWR_For_Raw();
+        sum_r += Analog_ReadSWR_Ref_Raw();
+        n++;
+      }
+      render_cal_progress("Measuring coupler...", el, SWRCAL_TX_MS);
+      if (!g_sdr.tx_mode || !PA_Protect_IsTxAllowed()) { *why = "TX dropped (protection)"; break; }
+      if (el >= SWRCAL_TX_MS) break;
+    }
+    *fwd_mw = g_analog.fwd_power_mw;
+    CSDR_RequestTuneCarrier(false);
+    /* Let the TX→RX release drain finish (see txiq_test_run). */
+    for (uint32_t t = HAL_GetTick(); (HAL_GetTick() - t) < 40U; ) {
+      CSDR_ProcessAudioPending();
+      CSDR_PollTxSequencing();
+    }
+    if (!*why) {
+      if (n == 0U) {
+        *why = "No samples";
+      } else {
+        float g = Analog_SwrGammaRaw((uint16_t)(sum_f / n), (uint16_t)(sum_r / n));
+        if (g < 0.0f) *why = "No FWD signal - check PA";
+        else          *gamma_raw = g;
+      }
+    }
+  }
+
+  /* Back to the stored match; deferred to ATU_Poll if relays are still hot. */
+  if (atu_restore) ATU_SetBypass(false);
+  return (*why == NULL);
+}
+
+/* "x.yz" from a ×100 integer, no float printf. */
+static void fmt_x100(char *buf, size_t sz, uint16_t v)
+{
+  snprintf(buf, sz, "%u.%02u", (unsigned)(v / 100U), (unsigned)(v % 100U));
+}
+
+static void swr_cal_open(void)
+{
+  if (!swr_cal_prompt("Antenna connector OPEN", "ENC=TX ~2s  F4=cancel")) return;
+  float gr; uint32_t mw; const char *why;
+  if (!swr_cal_measure(&gr, &mw, &why)) { render_cal_result("Coupler cal failed:", why); return; }
+
+  char l1[44], a[16];
+  if (gr < 0.3f) {
+    fmt_x100(a, sizeof(a), (uint16_t)(gr * 100.0f + 0.5f));   /* gr < 0.3 here */
+    snprintf(l1, sizeof(l1), "REF too low: G=%s", a);
+    render_cal_result(l1, "Load not open? D501/R503?");
+    return;
+  }
+  int32_t g_new = (int32_t)(1000.0f / gr + 0.5f);
+  if (g_new < SWR_CAL_GAIN_MIN || g_new > SWR_CAL_GAIN_MAX) {
+    snprintf(l1, sizeof(l1), "REF gain %ld.%ld%% out of range",
+             (long)(g_new / 10), (long)(g_new % 10));
+    render_cal_result(l1, "Check REF detector parts");
+    return;
+  }
+  if (v_swr_gain > 0) {   /* keep leak (= g·Γ50) consistent with the new gain */
+    int32_t l = (int32_t)((float)v_swr_leak * (float)g_new / (float)v_swr_gain + 0.5f);
+    v_swr_leak = (l > SWR_CAL_LEAK_MAX) ? SWR_CAL_LEAK_MAX : l;
+  }
+  v_swr_gain = g_new;
+  snprintf(l1, sizeof(l1), "REF gain %ld.%ld%%  @%lu.%luW",
+           (long)(g_new / 10), (long)(g_new % 10),
+           (unsigned long)(mw / 1000U), (unsigned long)((mw % 1000U) / 100U));
+  render_cal_result(l1, "Save Band to keep");
+}
+
+static void swr_cal_load(void)
+{
+  if (!swr_cal_prompt("50R dummy load AT connector", "ENC=TX ~2s  F4=cancel")) return;
+  float gr; uint32_t mw; const char *why;
+  if (!swr_cal_measure(&gr, &mw, &why)) { render_cal_result("Coupler cal failed:", why); return; }
+
+  char l1[44], l2[44];
+  float g    = (v_swr_gain >= SWR_CAL_GAIN_MIN && v_swr_gain <= SWR_CAL_GAIN_MAX)
+               ? (float)v_swr_gain * 0.001f : 1.0f;
+  float leak = g * gr;
+  int32_t l  = (int32_t)(leak * 10000.0f + 0.5f);
+  if (l > SWR_CAL_LEAK_MAX) {
+    snprintf(l1, sizeof(l1), "Leak %ld.%02ld%% too high",
+             (long)(l / 100), (long)(l % 100));
+    render_cal_result(l1, "Load/coupler phase/wiring?");
+    return;
+  }
+  v_swr_leak = l;
+  if (l == 0) {
+    snprintf(l1, sizeof(l1), "Leak 0 (REF < det floor)");
+  } else {
+    int32_t dir10 = (int32_t)(-200.0f * log10f(leak) + 0.5f);   /* dB ×10 */
+    snprintf(l1, sizeof(l1), "Leak %ld.%02ld%%  Dir %ld.%lddB",
+             (long)(l / 100), (long)(l % 100),
+             (long)(dir10 / 10), (long)(dir10 % 10));
+  }
+  snprintf(l2, sizeof(l2), "@%lu.%luW  Save Band to keep",
+           (unsigned long)(mw / 1000U), (unsigned long)((mw % 1000U) / 100U));
+  render_cal_result(l1, l2);
+}
+
+static void save_swr_band(void)
+{
+  uint8_t bi = g_sdr.band_idx;
+  if (bi >= BAND_COUNT) return;
+  g_swr_cal[bi].leak_x1e4     = (int16_t)v_swr_leak;
+  g_swr_cal[bi].ref_gain_x1e3 = (int16_t)v_swr_gain;
+  Flash_SaveSwrCal(&g_flash, g_swr_cal);
+  render_cal_result("SWR Coupler saved:", BPF_BandName(bi));
+}
+
 /* ── Sub-level loop ─────────────────────────────────────────────────────── */
 static void render_sublevel(uint8_t sect_idx, uint8_t cursor,
                              bool editing, uint8_t scroll)
@@ -957,6 +1167,9 @@ static void run_section(uint8_t sect_idx)
   render_sublevel(sect_idx, cursor, editing, scroll);
 
   for (;;) {
+    /* RX + USB audio keep running while the Cal menu is open (audit
+     * 2026-12-09); the pump also runs Input_Scan for the PCA9555 keys (F-08). */
+    CSDR_ProcessAudioPending();
     Key_Poll(&k_enc); Key_Poll(&k_f1); Key_Poll(&k_f2); Key_Poll(&k_f4);
 
     /* While the ENC shaft button is physically down (press or release in
@@ -1007,6 +1220,9 @@ static void run_section(uint8_t sect_idx)
         if (sect_idx == 5U && cursor == 4U) auto_agc_ref();
         if (sect_idx == 7U && cursor == 4U) auto_band_noise_floor();
         if (sect_idx == 7U && cursor == 5U) save_band_cal();
+        if (sect_idx == 8U && cursor == 2U) swr_cal_open();
+        if (sect_idx == 8U && cursor == 3U) swr_cal_load();
+        if (sect_idx == 8U && cursor == 4U) save_swr_band();
         /* Actions block for seconds (measure + toast): drop any key press
          * or knob turn made during that time. */
         Key_Sync(&k_enc); Key_Sync(&k_f1); Key_Sync(&k_f2); Key_Sync(&k_f4);
@@ -1103,6 +1319,7 @@ bool Cal_Run(Cal_Params_t *params, DSP_State_t *dsp)
   render_toplevel(cursor, scroll);
 
   for (;;) {
+    CSDR_ProcessAudioPending();   /* audio/USB alive + PCA9555 keys (F-08) */
     Key_Poll(&k_enc); Key_Poll(&k_f4);
 
     if (k_enc.state != KS_IDLE) { enc_flush(); }
@@ -1140,6 +1357,16 @@ bool Cal_Run(Cal_Params_t *params, DSP_State_t *dsp)
           snprintf(s_band_cal_title, sizeof(s_band_cal_title),
                    "Band Cal [%s]", BPF_BandName(bi));
           s_sections[7U].title = s_band_cal_title;
+        }
+        if (cursor == 8U) {
+          /* SWR coupler cal is per band: load the current band's pair */
+          uint8_t bi = g_sdr.band_idx;
+          int16_t l  = g_swr_cal[bi].leak_x1e4;
+          int16_t g  = g_swr_cal[bi].ref_gain_x1e3;
+          v_swr_leak = (l >= 0 && l <= SWR_CAL_LEAK_MAX) ? (int32_t)l : 0;
+          v_swr_gain = (g >= SWR_CAL_GAIN_MIN && g <= SWR_CAL_GAIN_MAX) ? (int32_t)g : 1000;
+          snprintf(s_swr_title, sizeof(s_swr_title),
+                   "SWR Coupler [%s]", BPF_BandName(bi));
         }
         run_section((uint8_t)cursor);
         /* Test Carrier leaves the working carrier trim on the pins — drop
@@ -1225,8 +1452,10 @@ bool Cal_Run(Cal_Params_t *params, DSP_State_t *dsp)
           g_tx_iq_cal[bi].dc_i           = 0;
           g_tx_iq_cal[bi].dc_q           = 0;
         }
+        SwrCal_Defaults(g_swr_cal);
         Flash_SaveBandCal(&g_flash, g_band_cal);
         Flash_SaveTxIqCal(&g_flash, g_tx_iq_cal);
+        Flash_SaveSwrCal(&g_flash, g_swr_cal);
         TxDcTrim_FollowBand(g_sdr.band_idx);
         render_cal_result("Reset to defaults", "Cal saved to flash");
         return true;

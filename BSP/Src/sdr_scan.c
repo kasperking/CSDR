@@ -14,19 +14,19 @@
 #include "sdr_scan.h"
 #include "csdr_app.h"
 #include "input_scan.h"
-#include "si5351.h"
 #include "fsdr_analog.h"
 #include "sdr_ui.h"
-#include "bpf_lpf.h"
 #include "pa_protect.h"
-#include "pa_bias.h"     /* vòng đời bias — scan keys PA trực tiếp      */
+#include "pa_bias.h"     /* PA_Bias_Settled — chờ ramp DAC trước khi đo */
 #include "pa_overcurrent.h" /* g_pa_oc.fault_latched — abort khi quá dòng */
+#include "tx_unlock.h"      /* TxUnlock_FreqAllowed — bỏ điểm ngoài band  */
+#include "encoder.h"        /* xả xung encoder dồn lúc scan               */
+#include "runtime_diag.h"   /* watchdog refresh trong vòng pump           */
+#include "w25q.h"           /* Flash_SaveTick — save đang dở vẫn chạy     */
 #include <string.h>
 #include <stdio.h>
 #include <math.h>
 
-/* ── extern handles (defined in si5351.c / fsdr_analog.c) ── */
-extern SI5351_Handle_t g_si5351;
 
 /* ── byte-swap helper (LCD SPI is big-endian) ── */
 static inline uint16_t sw16(uint16_t c)
@@ -103,45 +103,78 @@ static uint16_t swr_to_y(uint16_t swr_x100)
 }
 
 /* ════════════════════════════════════════════════
- *  TX control (direct hardware, no side-effects on g_sdr.tx_mode)
+ *  Radio pump + TX via the standard chain (audit 2026-12-09 F-10)
+ *
+ *  The scan used to close T/R itself while the DSP was frozen, so the QSE
+ *  re-played the last ~10 ms of RX audio at an uncontrolled level, with no
+ *  ALC, no TX band lock and no ext-PA gate.  Each point is now a short TUNE
+ *  carrier keyed through csdr_apply_tx (CSDR_SetTxFreqOverride moves the
+ *  carrier, filters, ATU and LO to the point): TUNE_POWER_PCT drive, Power
+ *  ALC, TxUnlock, keying gate, release drain, OC/thermal protection — and
+ *  the radio (audio/USB/power key/watchdog) stays alive the whole time.
  * ════════════════════════════════════════════════ */
-static void scan_tx_on(uint32_t freq_hz)
+#define SCAN_READY_MAX_MS   150U   /* cap: gate + bias ramp before measuring */
+#define SCAN_DRAIN_MAX_MS   100U   /* cap: TX→RX release drain                */
+
+static void scan_pump(void)
 {
-    /* Switch BPF mux to the TX side (OE1=1, OE2=0, active-LOW OEs) before
-     * closing the T/R relay.  BPF_SetMode() is break-before-make internally. */
-    PA_Protect_OnTxStart();
-    BPF_SetMode(RF_MODE_TX);
-    if (g_sdr.si5351_ok)
-        SI5351_SetQSDFrequency(&g_si5351, freq_hz);
-    HAL_GPIO_WritePin(T_R_SW_GPIO_Port, T_R_SW_Pin, GPIO_PIN_SET);
-    /* Scan đi tắt csdr_apply_tx → tự gọi vòng đời bias: nhả kẹp PA_BIAS_EN
-     * (PA board) + arm ramp DAC.  CSDR_Loop không chạy trong lúc scan nên
-     * scan_bias_wait() tự bơm PA_Bias_Tick tới khi DAC lên đích. */
-    PA_Bias_OnTxStart();
+    static uint32_t t_pa = 0U, t_analog = 0U;
+    CSDR_ProcessAudioPending();
+    CSDR_PollTxSequencing();
+    Flash_SaveTick(&g_flash);
+    PA_OC_HandleFaultInLoop();
+    uint32_t now = HAL_GetTick();
+    RuntimeDiag_WatchdogRefreshIfHealthy(now);
+    if ((now - t_pa)     >=  20U) { t_pa     = now; PA_Protect_Update(); }
+    if ((now - t_analog) >= 100U) { t_analog = now; Analog_Update(); }
 }
 
-/* Bơm ramp DAC bias (no-op ở FIXED).  Full-scale ≈ 32 ms; cap 60 ms phòng
- * Tick không hội tụ.  Bỏ ngang nếu INA226 báo quá dòng giữa chừng. */
-#define SCAN_BIAS_RAMP_MAX_MS  60U
-static void scan_bias_wait(void)
+static void scan_wait(uint32_t ms)
 {
     uint32_t t0 = HAL_GetTick();
-    for (;;) {
-        PA_Bias_Tick();
-        if (PA_Bias_Settled() || g_pa_oc.fault_latched) break;
-        if ((HAL_GetTick() - t0) >= SCAN_BIAS_RAMP_MAX_MS) break;
-        HAL_Delay(1U);
-    }
+    while ((HAL_GetTick() - t0) < ms) scan_pump();
 }
 
-static void scan_tx_off(uint32_t restore_rx_hz)
+/* Wait until the TX→RX drain has released the hardware (bounded). */
+static void scan_wait_rx(void)
 {
-    PA_Bias_OnRxFinish();   /* kẹp EN + DAC về 0 trước khi relay nhả */
-    HAL_GPIO_WritePin(T_R_SW_GPIO_Port, T_R_SW_Pin, GPIO_PIN_RESET);
-    /* Switch BPF mux back to the RX side (OE1=0, OE2=1). */
-    BPF_SetMode(RF_MODE_RX);
-    if (g_sdr.si5351_ok)
-        SI5351_SetQSDFrequency(&g_si5351, restore_rx_hz + CSDR_RxLoOffset());
+    uint32_t t0 = HAL_GetTick();
+    while (CSDR_TxHwActive() && (HAL_GetTick() - t0) < SCAN_DRAIN_MAX_MS)
+        scan_pump();
+}
+
+/* One point: key the TUNE carrier on freq_hz, measure, unkey.
+ * Returns SWR×100 (≥100), or 0 if TX was refused / dropped. */
+static uint16_t scan_measure_point(uint32_t freq_hz)
+{
+    CSDR_SetTxFreqOverride(freq_hz);
+    CSDR_RequestTuneCarrier(true);
+    if (!g_sdr.tx_mode) {                       /* refused: INA226 / band lock */
+        CSDR_RequestTuneCarrier(false);         /* clear tune_mode flags */
+        scan_wait_rx();
+        return 0U;
+    }
+
+    /* RF is held at zero while the keying gate runs (relay settle, ext PA);
+     * DAC bias ramps meanwhile.  Then let the carrier and Power ALC settle. */
+    uint32_t t0 = HAL_GetTick();
+    while ((CSDR_RfGatePending() || !PA_Bias_Settled())
+           && g_sdr.tx_mode && (HAL_GetTick() - t0) < SCAN_READY_MAX_MS)
+        scan_pump();
+    scan_wait(SCAN_TX_SETTLE_MS);
+
+    uint16_t swr = 0U;
+    if (g_sdr.tx_mode && !g_pa_oc.fault_latched) {
+        Analog_Update();
+        scan_wait(5U);
+        Analog_Update();
+        swr = g_analog.swr_x100;
+        if (swr < 100U) swr = 100U;             /* floor at 1.00 */
+    }
+
+    CSDR_RequestTuneCarrier(false);
+    scan_wait_rx();
+    return swr;
 }
 
 /* ════════════════════════════════════════════════
@@ -348,6 +381,9 @@ static void scan_draw_zone(uint32_t start_hz, uint32_t stop_hz,
 void SWR_Scan_Run(void)
 {
     if (!PA_Protect_IsTxAllowed()) return;
+    if (g_sdr.pa_watts == 0U) { SDR_UI_DrawCWText("SWR SCAN: NO PA"); return; }
+    if (g_sdr.tx_mode) return;                  /* already keyed (PTT/CAT/TUNE) */
+    scan_wait_rx();                             /* previous over still draining */
 
     uint32_t center_hz = g_sdr.freq_hz;
 
@@ -365,68 +401,31 @@ void SWR_Scan_Run(void)
     /* Initial display (empty plot, 0/N progress) */
     scan_draw_zone(start_hz, stop_hz, 0U, npts, false);
 
-    bool aborted = false;
-
     /* ── Sweep loop ── */
+    uint32_t done_pts = 0U;                     /* points visited (gaps = 0) */
     for (uint32_t i = 0U; i < npts; i++) {
         uint32_t freq = start_hz + i * SCAN_STEP_HZ;
 
+        scan_pump();
         /* Abort: F4 held down */
-        if (Input_F4_IsPressed()) {
-            aborted = true;
-            break;
-        }
+        if (Input_F4_IsPressed()) break;
+        /* Protection tripped / OC latched: stop the sweep */
+        if (!PA_Protect_IsTxAllowed() || g_pa_oc.fault_latched) break;
+        /* INA226 offline: csdr_apply_tx refuses every key-down — stop */
+        if (!g_pa_oc.ina_ok) { SDR_UI_DrawCWText("TX BLOCKED: INA226 FAULT"); break; }
 
-        /* Switch BPF + TX LPF for this frequency */
-        uint8_t band = BPF_FreqToBand(freq);
-        if (band != 0xFFU) {
-            BPF_SetBand(band);
-            LPF_SetBand(band);
-        }
-
-        /* Short TX burst */
-        scan_tx_on(freq);
-        scan_bias_wait();          /* DAC mode: ramp tới Idq trước khi đo */
-        HAL_Delay(SCAN_TX_SETTLE_MS);
-
-        /* Read SWR: two updates for stability */
-        Analog_Update();
-        HAL_Delay(5U);
-        Analog_Update();
-        uint16_t swr = g_analog.swr_x100;
-        if (swr < 100U) swr = 100U;   /* floor at 1.00 */
-        s_swr[i] = swr;
-
-        /* Return to RX at original frequency */
-        scan_tx_off(center_hz);
-        HAL_Delay(10U);
-
-        /* INA226 quá dòng (ISR đã hạ EN): dừng sweep — điểm sau sẽ nhả
-         * EN lại; PA_OC_HandleFaultInLoop xử lý latch khi về CSDR_Loop. */
-        if (g_pa_oc.fault_latched) {
-            aborted = true;
-            break;
-        }
+        /* Out of the ham bands while locked: leave a gap, no RF */
+        if (TxUnlock_FreqAllowed(freq))
+            s_swr[i] = scan_measure_point(freq);
+        done_pts = i + 1U;
 
         /* Incremental plot update */
-        scan_draw_zone(start_hz, stop_hz, i + 1U, npts, false);
+        scan_draw_zone(start_hz, stop_hz, done_pts, npts, false);
     }
 
-    /* Restore BPF/LPF to original band */
-    BPF_SetBand(g_sdr.band_idx);
-    LPF_SetBand(g_sdr.band_idx);
-
-    /* Restore QSD (RX) frequency */
-    if (g_sdr.si5351_ok)
-        SI5351_SetQSDFrequency(&g_si5351, center_hz + CSDR_RxLoOffset());
-    g_sdr.freq_hz = center_hz;
-
-    /* Count actually measured points (needed when aborted) */
-    uint32_t done_pts = npts;
-    if (aborted) {
-        done_pts = 0U;
-        while (done_pts < npts && s_swr[done_pts] != 0U) done_pts++;
-    }
+    /* Back to normal TX routing: RX LO / filters were restored by the
+     * release drain (csdr_finish_rx_hw) for freq_hz, which never changed. */
+    CSDR_SetTxFreqOverride(0U);
 
     /* Final result display */
     scan_draw_zone(start_hz, stop_hz, done_pts, npts, true);
@@ -434,12 +433,19 @@ void SWR_Scan_Run(void)
     /* Wait: release held F4 (from abort), then wait for a fresh press+release.
      * Input_F4_IsPressed() reports released on any I2C fault (fail-safe), so
      * these loops cannot wedge on a dead PCA9555; the 5 s timeout below also
-     * covers the chip-absent build (HAS_PCA9555=0). */
-    while (Input_F4_IsPressed())  HAL_Delay(5U);
-    HAL_Delay(60U);   /* debounce */
+     * covers the chip-absent build (HAS_PCA9555=0).  The radio stays alive
+     * (scan_pump) the whole time. */
+    while (Input_F4_IsPressed())  scan_wait(5U);
+    scan_wait(60U);   /* debounce */
     { uint32_t _t0 = HAL_GetTick();
-      while (!Input_F4_IsPressed() && (HAL_GetTick() - _t0 < 5000U)) HAL_Delay(10U); }
-    while (Input_F4_IsPressed())  HAL_Delay(5U);
+      while (!Input_F4_IsPressed() && (HAL_GetTick() - _t0 < 5000U)) scan_wait(10U); }
+    while (Input_F4_IsPressed())  scan_wait(5U);
+
+    /* Encoder steps / button events taken while the scan owned the input
+     * would otherwise jump the VFO on return (same residue class as FT8/Cal). */
+    (void)Encoder_GetDelta(&g_encoder);
+    (void)Encoder_GetButton(&g_encoder);
+    (void)Encoder_GetLongPress(&g_encoder);
 
     /* The scan painted over VFO/sidebar/INFO/spectrum zones whose redraw
      * paths are cache-gated: without invalidation the DIRTY_ALL refresh

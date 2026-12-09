@@ -214,10 +214,38 @@ void LPF_Set(lpf_band_t band);
 void LPF_SetBand(uint8_t band_idx);
 
 /**
-  * @brief  Select BPF + LPF from frequency.
-  * @param  freq_hz  Operating frequency in Hz
+  * @brief  Select BPF + LPF from frequency (general coverage).
+  *
+  *  Picks filters by frequency, not by ham band, so a receive frequency
+  *  between bands (SWBC, utility, MW…) gets a BPF that covers it and the
+  *  LPF with the lowest cutoff still above it — the LPF sits in the RX path
+  *  (T/R relay), so keeping the previous band's LPF would deafen anything
+  *  above its fc.  Inside a ham band the result equals bpf_map/lpf_map.
+  *  BPF keeps the current RF mode; nothing is re-latched / no relay cycles
+  *  when the selection is unchanged (safe to call on every tuning step).
+  *  Ignored while the BPF is in TX: no filter relay may switch under RF, and
+  *  in split the TX filters belong to the TX VFO, not freq_hz.  The RX
+  *  selection is re-derived on the TX→RX release (csdr_finish_rx_hw).
+  * @param  freq_hz  Listening (RX) or carrier (TX) frequency in Hz
   */
 void BPF_LPF_SetFrequency(uint32_t freq_hz);
+
+/**
+  * @brief  Select RF mode + BPF + LPF for freq_hz in one go (T/R transitions).
+  *         Unlike BPF_LPF_SetFrequency this is NOT blocked while in TX: the
+  *         caller (csdr_apply_tx / csdr_finish_rx_hw) guarantees no RF is on
+  *         the relays — call it BEFORE T/R closes (RX→TX) or AFTER the drain
+  *         released T/R (TX→RX).
+  * @retval true if the LPF relay actually changed (caller must allow the
+  *         relay operate time before RF is applied through it).
+  */
+bool BPF_LPF_Select(rf_mode_t mode, uint32_t freq_hz);
+
+/** @brief  BPF channel whose passband covers freq_hz (nearest at the ends). */
+bpf_filter_t BPF_FilterForFreq(uint32_t freq_hz);
+
+/** @brief  LPF with the lowest cutoff that still passes freq_hz. */
+lpf_band_t LPF_FilterForFreq(uint32_t freq_hz);
 
 /**
   * @brief  Lấy band index từ tần số.

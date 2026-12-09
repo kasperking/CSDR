@@ -74,7 +74,8 @@ typedef struct {
   uint16_t voltage_mv;       /* Điện áp nguồn (mV)    */
   uint16_t alc_percent;      /* PA0 % of ADC FS (raw; pa_protect rescales to
                                 the amp's range).  Meter = csdr_alc_meter_update */
-  uint16_t swr_x100;         /* SWR × 100 (e.g. 150=1.50) */
+  uint16_t swr_x100;         /* SWR × 100 (e.g. 150=1.50), full coupler cal */
+  uint16_t swr_prot_x100;    /* SWR × 100, REF gain cal only (no leak subtraction) — PA protection */
   uint16_t fwd_power_mw;     /* Forward power (mW)    */
   uint16_t ref_power_mw;     /* Reflected power (mW)  */
 
@@ -97,6 +98,9 @@ void Analog_Init(void);
   *         Gọi mỗi 100ms từ vòng lặp chính.
   */
 void Analog_Update(void);
+/* Peak-hold sampler for SWR FWD/REF (SSB): call every ~2 ms while TX;
+ * Analog_Update uses the max-FWD pair of the window, else a single read. */
+void Analog_SwrPeakTick(void);
 
 /* Individual reads */
 uint16_t Analog_ReadNTC_Raw(void);
@@ -109,6 +113,9 @@ uint16_t Analog_ReadSWR_Ref_Raw(void);
 int16_t  Analog_NTC_to_Temp_C10(uint16_t adc_raw);   /* °C × 10 */
 uint16_t Analog_ADC_to_mV(uint16_t adc_raw, uint16_t gain_x1);
 uint16_t Analog_Calc_SWR_x100(uint16_t vfor, uint16_t vref);
+/* Uncorrected Γ = Vr/Vf after divider + diode compensation (no coupler cal).
+ * Returns -1 when FWD is below the noise gate.  Used by the coupler cal. */
+float    Analog_SwrGammaRaw(uint16_t vfor, uint16_t vref);
 
 /* ══════════════════════════════════════════════════════════
  *  FAN CONTROL

@@ -11,3 +11,6 @@ Release/
 summerize.txt
 .history/
 *.kicad_*
+# TX-unlock license: private key must never enter the repo; generated licenses are per-device
+*.pem
+txul_*.bin

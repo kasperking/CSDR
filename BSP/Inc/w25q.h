@@ -106,7 +106,12 @@ extern "C" {
 #define FLASH_ADDR_ATU_MEM       0x069000UL   /* 4KB: ATU solution memory (atu.c) — own
                                                * sector so a tune result never triggers a
                                                * Settings rewrite (different write cadence). */
-/* 0x06A000 and beyond: free (15.6 MB remaining on W25Q128) */
+#define FLASH_ADDR_SWR_CAL       0x06A000UL   /* 4KB: per-band SWR coupler cal (leak /
+                                               * REF gain) — own sector, Cal menu only. */
+#define FLASH_ADDR_TX_LICENSE    0x06B000UL   /* 4KB: signed TX-unlock license (96 B,
+                                               * written by the PC tool over USB;
+                                               * Ed25519-verified by tx_unlock.c). */
+/* 0x06C000 and beyond: free (15.6 MB remaining on W25Q128) */
 
 /* Timeouts */
 #define W25Q_TIMEOUT_SECTOR_MS   400U
@@ -334,6 +339,29 @@ typedef struct {
 /* Magic đổi khi thêm dc_i/dc_q (2026-10-25): block 4-byte cũ → identity. */
 #define TX_IQ_CAL_MAGIC  0x51E1CA1CUL
 
+/* Per-band SWR coupler (tandem match) cal, stored at FLASH_ADDR_SWR_CAL.
+ * leak_x1e4    : int16, Γ×10⁴, 0..2000 — REF/FWD ratio read into a 50 Ω
+ *                dummy load (finite directivity: BN-43-2402 shared core,
+ *                pad/trace coupling).  Subtracted from the measured Γ.
+ * ref_gain_x1e3: int16, ×10⁻³, 800..1250 — REF detector gain relative to
+ *                FWD, from an open-antenna reading (Γ must be 1).
+ * Default 0 / 1000 = no correction.  Blank sector → defaults. */
+typedef struct {
+  int16_t leak_x1e4;
+  int16_t ref_gain_x1e3;
+} SwrCal_t;                   /* 4 bytes */
+
+typedef struct {
+  uint32_t  magic;                 /* SWR_CAL_MAGIC when valid             */
+  SwrCal_t  band[BAND_CAL_SLOTS];  /* BAND_CAL_SLOTS×4 = 44 bytes          */
+  uint32_t  crc32;                 /* CRC covers all bytes before this     */
+} SwrCalBlock_t;                   /* 4 + 44 + 4 = 52 bytes                */
+
+#define SWR_CAL_MAGIC     0x5C0CA1B0UL
+#define SWR_CAL_LEAK_MAX  2000      /* Γ 0.20 — worse than that is a wiring fault */
+#define SWR_CAL_GAIN_MIN  800
+#define SWR_CAL_GAIN_MAX  1250
+
 /* ── ATU solution memory (atu.c) stored at FLASH_ADDR_ATU_MEM ─────────────
  * One slot per ATU_MEM_BUCKET_HZ of spectrum from ATU_MEM_FREQ_MIN upward,
  * so a tune is remembered per 100 kHz segment rather than per band — an
@@ -428,6 +456,16 @@ HAL_StatusTypeDef Flash_LoadTxIqCal(W25Q_Handle_t *dev,
                                      TxIqCal_t band[BAND_COUNT]);
 HAL_StatusTypeDef Flash_SaveTxIqCal(W25Q_Handle_t *dev,
                                      const TxIqCal_t band[BAND_COUNT]);
+
+/* Per-band SWR coupler cal API — reads/writes FLASH_ADDR_SWR_CAL.
+ * Flash_LoadSwrCal: on magic/CRC failure fills defaults (0 / 1000) and
+ *                   returns HAL_ERROR.  Out-of-range entries are clamped.
+ * Flash_SaveSwrCal: sector-erase + page-write (blocking — RX only). */
+HAL_StatusTypeDef Flash_LoadSwrCal(W25Q_Handle_t *dev,
+                                    SwrCal_t band[BAND_COUNT]);
+HAL_StatusTypeDef Flash_SaveSwrCal(W25Q_Handle_t *dev,
+                                    const SwrCal_t band[BAND_COUNT]);
+void SwrCal_Defaults(SwrCal_t band[BAND_COUNT]);   /* 0 leak / ×1.000 gain */
 
 /* ATU solution memory API — reads/writes FLASH_ADDR_ATU_MEM.
  * Flash_LoadAtuMem: on magic/CRC failure (including a blank sector on a radio

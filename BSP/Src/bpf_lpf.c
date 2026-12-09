@@ -238,14 +238,52 @@ void LPF_SetBand(uint8_t band_idx)
   /* USER CODE END LPF_SetBand_0 */
 }
 
+/* BPF channel upper switch points (Hz) — picked inside the overlap of
+ * neighbouring passbands (see header table), with every ham band landing on
+ * the same channel as bpf_map[]:
+ *   ch0 1.5-2.5 | ch1 2.4-4.5 | ch2 4.6-7.5 | ch3 7.5-12.3 | ch4 11-14.8 |
+ *   ch5 13.8-22.1 | ch6 19-32.  Below 1.5 MHz / above 32 MHz → end channel. */
+bpf_filter_t BPF_FilterForFreq(uint32_t freq_hz)
+{
+  if (freq_hz <  2450000UL) return BPF_160M;
+  if (freq_hz <  4550000UL) return BPF_80M;
+  if (freq_hz <  7500000UL) return BPF_40M;
+  if (freq_hz < 11600000UL) return BPF_30M;
+  if (freq_hz < 14800000UL) return BPF_20M;
+  if (freq_hz < 20500000UL) return BPF_17M;     /* 15m (21.0) → ch6 as bpf_map */
+  return BPF_15_10M;
+}
+
+/* LPF: lowest-fc filter with freq ≤ ~0.96·fc (stay off the Chebyshev
+ * ripple edge).  fc = 2.3 / 4.3 / 7.8 / 16 / 22.5 / 31 MHz.  Every ham band
+ * gives the same filter as lpf_map[]; above ~31 MHz the 12/10 m LPF is the
+ * widest there is (LO tops out at 37.5 MHz anyway). */
+lpf_band_t LPF_FilterForFreq(uint32_t freq_hz)
+{
+  if (freq_hz <=  2200000UL) return LPF_160M;
+  if (freq_hz <=  4100000UL) return LPF_80M;
+  if (freq_hz <=  7500000UL) return LPF_60_40M;
+  if (freq_hz <= 15300000UL) return LPF_30_20M;
+  if (freq_hz <= 21600000UL) return LPF_17_15M;
+  return LPF_12_10M;
+}
+
 void BPF_LPF_SetFrequency(uint32_t freq_hz)
 {
   /* USER CODE BEGIN BPF_LPF_SetFrequency_0 */
-  uint8_t band = BPF_FreqToBand(freq_hz);
-  if (band == 0xFFU) { band = 0U; }
-  BPF_SetBand(band);
-  LPF_SetBand(band);
+  if (s_rf_mode == RF_MODE_TX) { return; }   /* never hot-switch; TX VFO owns filters */
+  (void)BPF_LPF_Select(RF_MODE_RX, freq_hz);
   /* USER CODE END BPF_LPF_SetFrequency_0 */
+}
+
+bool BPF_LPF_Select(rf_mode_t mode, uint32_t freq_hz)
+{
+  bpf_filter_t f = BPF_FilterForFreq(freq_hz);
+  if (f != s_bpf_filter || mode != s_rf_mode) { BPF_Set(mode, f); }  /* no 595 frame per tune step */
+  lpf_band_t l = LPF_FilterForFreq(freq_hz);
+  bool changed = (l != s_lpf_band);
+  LPF_Set(l);                                           /* cached: no relay cycle if same */
+  return changed;
 }
 
 
