@@ -1361,7 +1361,7 @@ static void cat_exec(CAT_Handle_t *cat, const char *cmd, char *resp)
      * ALC (RM3) is REAL: the unified ALC meter (0-100 %, max of internal
      * compressor gain reduction and external-amp ALC cut — identical to the
      * on-screen bar) mapped linearly to the 0-20 needle scale Hamlib expects
-     * (val = raw/4 → 0..5.0); zero in RX.  COMP (RM2) reads 0000. */
+     * (reading = pct/5, clamped → 0..20); zero in RX.  COMP (RM2) reads 0000. */
     else if (cmd[0] == 'R' && cmd[1] == 'M') {
         if (cmd[2] == '\0') {
             uint32_t reading = 0U;
