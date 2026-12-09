@@ -14,3 +14,7 @@ summerize.txt
 # TX-unlock license: private key must never enter the repo; generated licenses are per-device
 *.pem
 txul_*.bin
+
+# PCB/EDA files are not tracked
+*.epro
+tools/easyeda_bridge/
