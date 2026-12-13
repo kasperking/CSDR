@@ -22,6 +22,7 @@
 PA_Bias_State_t g_pa_bias;
 
 static bool s_ready = false;   /* chặn ghi trước PA_Bias_Init */
+static bool s_finals_mute = false;   /* PA_Bias_SetFinalsMute — target 0 */
 
 /* Ramp: mỗi PA_BIAS_STEP_MS bước PA_BIAS_STEP_CODE về target →
  * full-scale 4095 hết ≈ 16 bước × 2 ms = 32 ms (trong blanking 100 ms). */
@@ -162,7 +163,7 @@ void PA_Bias_Tick(void)
   g_pa_bias.comp_codes = comp;
   for (uint8_t ch = 0U; ch < 2U; ch++) {
     int32_t des = 0;
-    if (g_pa_bias.armed && g_pa_bias.level[ch] > 0U) {
+    if (g_pa_bias.armed && !s_finals_mute && g_pa_bias.level[ch] > 0U) {
       des = (int32_t)bias_level_to_code(g_pa_bias.level[ch]) + comp;
       if (des < 0)    des = 0;
       if (des > 4095) des = 4095;
@@ -202,6 +203,11 @@ void PA_Bias_Tick(void)
              ? (uint16_t)(cur - PA_BIAS_STEP_CODE) : tgt;
     bias_dac_write(ch, next);
   }
+}
+
+void PA_Bias_SetFinalsMute(bool mute)
+{
+  s_finals_mute = mute;   /* Tick hội tụ target mới qua đường ramp thường */
 }
 
 bool PA_Bias_Settled(void)

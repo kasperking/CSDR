@@ -124,6 +124,10 @@ static volatile bool s_wf_suppressed = false;
 /* TX zone blank flag — cleared on TX→RX so next TX session re-blanks */
 static bool s_tx_zone_blanked = false;
 
+/* Full-screen overlay (menu) active: every zone renderer stays off the LCD
+ * until SDR_UI_SetOverlayActive(false) restores the screen. */
+static bool s_ui_overlay = false;
+
 /* PA warn INFO-zone cache */
 static PA_State_t s_pa_warn_drawn  = (PA_State_t)0xFFU;
 static PA_Fault_t s_pa_wflt_drawn  = (PA_Fault_t)0xFFU;
@@ -449,6 +453,12 @@ bool SDR_UI_IsTXZoneBlanked(void) { return s_tx_zone_blanked; }
 
 void SDR_UI_SetTXMode(bool tx_active)
 {
+  if (s_ui_overlay) {
+    /* Remember the wanted zone state; SDR_UI_SetOverlayActive(false) blanks. */
+    s_tx_zone_blanked = tx_active;
+    s_spec_py_valid   = false;
+    return;
+  }
   if (tx_active) {
     if (!s_tx_zone_blanked) {
       /* Blank SPEC zone — fill and push all strips */
@@ -504,6 +514,7 @@ void SDR_UI_SetTXMode(bool tx_active)
 void SDR_UI_DrawTXSpectrum(const float *fft_db, uint16_t bins,
                             uint8_t mode, uint32_t sr)
 {
+  if (s_ui_overlay) return;   /* full-screen overlay (menu) owns the LCD */
   if (!bins || !sr) return;
 
   /* ── Audio band window ───────────────────────────────────────────────────── *
@@ -757,6 +768,8 @@ static void draw_footer_rows(uint32_t half_hz)
   uint16_t tick_maj = SWAP16(UI_STATUS_VAL);
   uint16_t tick_med = SWAP16(UI_SMETER_TICK);
 
+  if (s_ui_overlay) return;   /* marks updated; pushed again on overlay exit */
+
   for (uint16_t row = 0U; row < FTR_H; row++) {
     uint16_t *ln = LCD_GetLineBuf();
     LCD_LineFill(ln, 0U, LCD_W, UI_BG);
@@ -818,6 +831,7 @@ static void hdr_warn_append(char *buf, uint8_t size, uint8_t *pos, const char *t
  * ════════════════════════════════════════════════════════════════════════════ */
 void SDR_UI_DrawHeader(const SDR_UI_State_t *ui)
 {
+  if (s_ui_overlay) return;   /* full-screen overlay (menu) owns the LCD */
   char vstr[12];
   fmt_1dp(vstr, sizeof(vstr), ui->voltage_x10, 'V');
   uint16_t vcol    = (ui->voltage_x10 < 115 && ui->voltage_x10 > 5)
@@ -982,6 +996,7 @@ void SDR_UI_DrawHeader(const SDR_UI_State_t *ui)
  * ════════════════════════════════════════════════════════════════════════════ */
 void SDR_UI_DrawSidebarLeft(const SDR_UI_State_t *ui)
 {
+  if (s_ui_overlay) return;   /* full-screen overlay (menu) owns the LCD */
   /* Cache guard — skip rebuild when nothing changed */
   if (s_sbl_cache.valid
       && s_sbl_cache.mode       == ui->mode
@@ -1118,6 +1133,7 @@ void SDR_UI_DrawSidebarLeft(const SDR_UI_State_t *ui)
  * ════════════════════════════════════════════════════════════════════════════ */
 void SDR_UI_DrawSidebarRight(const SDR_UI_State_t *ui)
 {
+  if (s_ui_overlay) return;   /* full-screen overlay (menu) owns the LCD */
 
   /* Cache guard — avoid rebuild when nothing changed */
   if (s_sbr_cache.valid
@@ -1244,6 +1260,7 @@ static void vfo_push_x_band(uint16_t x_lo, uint16_t x_hi,
  * ════════════════════════════════════════════════════════════════════════════ */
 void SDR_UI_DrawVFO(const SDR_UI_State_t *ui)
 {
+  if (s_ui_overlay) return;   /* full-screen overlay (menu) owns the LCD */
   uint32_t mhz  = ui->freq_hz / 1000000UL;
   uint32_t khz  = (ui->freq_hz % 1000000UL) / 1000UL;
   uint32_t hz_r = ui->freq_hz % 1000UL;
@@ -1595,6 +1612,7 @@ static void draw_smeter_rows(int32_t bars)
 
 void SDR_UI_DrawMeter(const SDR_UI_State_t *ui)
 {
+  if (s_ui_overlay) return;   /* full-screen overlay (menu) owns the LCD */
   int32_t bars = (int32_t)((ui->signal_db + 73.0f) / 3.0f);
   if (bars < 0) bars = 0;
   if (bars > (int32_t)SM_BARS) bars = (int32_t)SM_BARS;
@@ -1637,6 +1655,7 @@ void SDR_UI_UpdateSMeter_SetVoltage(int16_t v_x10) { s_smeter_voltage_x10 = v_x1
 
 void SDR_UI_UpdateSMeter(float signal_db)
 {
+  if (s_ui_overlay) return;   /* full-screen overlay (menu) owns the LCD */
   int32_t bars = (int32_t)((signal_db + 73.0f) / 3.0f);
   if (bars < 0) bars = 0;
   if (bars > (int32_t)SM_BARS) bars = (int32_t)SM_BARS;
@@ -1859,6 +1878,7 @@ static void tx_meter_push_rows(uint16_t row0, uint16_t row1)
  * ════════════════════════════════════════════════════════════════════════════ */
 void SDR_UI_UpdateTXMeters(int32_t alc_pct, int32_t swr_x10)
 {
+  if (s_ui_overlay) return;   /* full-screen overlay (menu) owns the LCD */
   int32_t alc_b = (alc_pct * (int32_t)SM_BARS + 50) / 100;
   if (alc_b < 0) alc_b = 0;
   if (alc_b > (int32_t)SM_BARS) alc_b = (int32_t)SM_BARS;
@@ -1915,6 +1935,7 @@ void SDR_UI_UpdateTXMeters(int32_t alc_pct, int32_t swr_x10)
  * ════════════════════════════════════════════════════════════════════════════ */
 void SDR_UI_UpdatePAWarn(PA_State_t state, PA_Fault_t fault)
 {
+  if (s_ui_overlay) return;   /* full-screen overlay (menu) owns the LCD */
 #if INFO_H > 0
   bool active     = (state != PA_STATE_NORMAL);
   bool was_active = (s_pa_warn_drawn != PA_STATE_NORMAL &&
@@ -2052,6 +2073,7 @@ void SDR_UI_DrawSpectrum(const float *fft_db, uint16_t bins,
                           float bw_lo_ratio, float bw_hi_ratio,
                           SDR_UI_State_t *ui)
 {
+  if (s_ui_overlay) return;   /* full-screen overlay (menu) owns the LCD */
   if (!bins) return;
   uint16_t b0, n_vis;
   spec_window(bins, &b0, &n_vis);
@@ -2316,6 +2338,7 @@ uint8_t SDR_UI_WaterfallPrecompute(const float *fft_db, uint16_t bins)
  * ════════════════════════════════════════════════════════════════════════════ */
 void SDR_UI_WaterfallPush(uint8_t buf_idx)
 {
+  if (s_ui_overlay) return;   /* full-screen overlay (menu) owns the LCD */
   if (s_wf_suppressed) return;
 
   RuntimeDiag_UiSectionBegin(RUNTIME_DIAG_UI_WF_SCROLL);
@@ -2427,6 +2450,7 @@ static bool s_cw_dec_active = false;
 
 static void cw_text_draw_rows(const char *text)
 {
+  if (s_ui_overlay) return;   /* full-screen overlay (menu) owns the LCD */
   uint16_t *ln    = LCD_GetLineBuf();
   uint16_t  txt_y = (uint16_t)((INFO_H - Font6x8.height) / 2U);
   /* Decode armed: persistent dim "[DEC] " prefix, decoded text follows in
@@ -2470,6 +2494,7 @@ void SDR_UI_SetCWDecActive(bool on)       { s_cw_dec_active = on; cw_text_draw_r
  * Writes only [SBR_X .. SBR_X+SBR_W-1] per row — CW text in the left portion is unaffected. */
 static void rssi_info_draw(void)
 {
+  if (s_ui_overlay) return;   /* full-screen overlay (menu) owns the LCD */
   /* number (Font8x10, uppercase-safe) + unit "dBm" (Font6x8, full lowercase) */
   char numstr[8];
   int rv = (int)s_rssi_db;
@@ -2504,3 +2529,42 @@ void SDR_UI_DrawCWText(const char *text)  { (void)text; }
 void SDR_UI_ClearCWText(void)             {}
 void SDR_UI_SetCWDecActive(bool on)       { (void)on; }
 #endif
+
+/* ════════════════════════════════════════════════════════════════════════════
+ *  SDR_UI_SetOverlayActive — full-screen overlay ownership (menu)
+ *
+ *  on=true : every zone renderer above returns early, so nothing (CW/RTTY/FT8
+ *            text, PA warning, TX meters, footer, TX/RX spectrum…) paints over
+ *            the overlay while the main loop keeps running.
+ *  on=false: repaint the zones that have no DIRTY_ALL path of their own
+ *            (footer, INFO strip, TX blanking) and drop every partial-redraw
+ *            cache; the caller then sets display_dirty |= DIRTY_ALL for
+ *            HDR/VFO/SBL/SBR/MTR.  SPEC redraws in full on its next frame
+ *            (s_spec_py_valid=false), WF is a full-zone push every frame.
+ *  No LCD_Clear: a 480×320 CPU fill would stall the audio loop for ~18 ms.
+ * ════════════════════════════════════════════════════════════════════════════ */
+void SDR_UI_SetOverlayActive(bool on)
+{
+  if (on == s_ui_overlay) return;
+  LCD_Wait();                       /* no zone DMA in flight across the switch */
+  s_ui_overlay = on;
+  if (on) return;
+
+  SDR_UI_InvalidateCaches();
+  s_tx_meter_active = false;        /* TX meter statics repaint on next tick */
+  s_tx_alc_bars = -1;
+  s_tx_alc_pct  = -1;
+  s_tx_swr_x10  = -1;
+  draw_footer_rows(spec_half_span_hz());
+#if INFO_H > 0
+  LCD_FillRect(0U, INFO_Y, (uint16_t)(LCD_W - 1U), (uint16_t)(INFO_Y2 - 1U), UI_BG);
+  cw_text_draw_rows(NULL);          /* "[DEC]" prefix when a decoder is armed */
+  if (s_pa_warn_drawn != PA_STATE_NORMAL) s_pa_warn_drawn = (PA_State_t)0xFFU;
+#endif
+  if (s_tx_zone_blanked) {          /* TX: SPEC+WF were covered → blank again */
+    s_tx_zone_blanked = false;
+    SDR_UI_SetTXMode(true);
+  }
+}
+
+bool SDR_UI_IsOverlayActive(void) { return s_ui_overlay; }

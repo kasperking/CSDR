@@ -32,6 +32,7 @@
 #include "pa_overcurrent.h"
 #include "pa_protect.h"
 #include "pa_bias.h"
+#include "pa_idq_view.h"   /* PA Current Monitor (chỉnh biến trở bias) */
 #include "tx_dc_trim.h"
 #include "atu.h"
 #include "usb_flash_proto.h"
@@ -2091,6 +2092,9 @@ void CSDR_Loop(void)
       g_sdr.display_dirty |= DIRTY_ALL;
     } }
 
+  /* PA Current Monitor: đo INA226 + vẽ lại một vùng mỗi nhịp (non-blocking) */
+  PA_IdqView_Tick();
+
   /* ATU solution recall on frequency change.  Watching freq_hz here catches
    * every source at once — encoder, CAT, band key, band overlay, VFO swap,
    * marker re-center — instead of sprinkling hooks through each of them.
@@ -2476,6 +2480,15 @@ static void csdr_fn_cycle_nr(void)
 
 static void csdr_handle_encoder(void)
 {
+  /* PA Current Monitor owns the encoder: rotate = DRIVER/ALL, push = re-zero */
+  if (PA_IdqView_IsOpen()) {
+    int32_t n = Encoder_GetSteps(&g_encoder);
+    if (n != 0) PA_IdqView_OnEncoder(n);
+    if (Encoder_GetButton(&g_encoder)) PA_IdqView_OnButton();
+    (void)Encoder_GetLongPress(&g_encoder);
+    return;
+  }
+
   /* FN layer: rotate = RIT (raw detents, no acceleration), push = RIT clear.
    * Long-press is drained so it can't fire a zoom change after FN drops. */
   if (s_fn_active && !BandSel_IsOpen() && !ModeSel_IsOpen() && !Menu_IsOpen(&g_menu)) {
@@ -2620,6 +2633,8 @@ static void csdr_handle_encoder(void)
           SWR_Scan_Run();
         } else if (strcmp(name, "FT8") == 0) {
           csdr_ft8_app_launch();
+        } else if (strcmp(name, "PA Current Monitor") == 0) {
+          PA_IdqView_Open();
         } else if (strcmp(name, "Bias Calibration") == 0) {
           if (PA_BiasCal_Start(g_sdr.pa_idq_ma))
             SDR_UI_DrawCWText("IDQ CAL RUNNING...");
@@ -2679,7 +2694,7 @@ static void csdr_handle_keys(void)
     static uint32_t s_ul_t0    = 0U;
     static bool     s_ul_fired = false;
     bool ul_chord = !Menu_IsOpen(&g_menu) && !BandSel_IsOpen() && !ModeSel_IsOpen()
-                    && !g_sdr.tx_mode
+                    && !PA_IdqView_IsOpen() && !g_sdr.tx_mode
                     && ((g_pca9555_raw & ((1U << PCA_BIT_F1) | (1U << PCA_BIT_F2))) == 0U);
     if (ul_chord) {
       if (s_ul_t0 == 0U) s_ul_t0 = HAL_GetTick();
@@ -2715,6 +2730,30 @@ static void csdr_handle_keys(void)
       s_pw_pending = false;
     }
     if (!fn_allowed) csdr_fn_set(false);   /* TX / menu / overlay drops FN */
+  }
+
+  /* PA Current Monitor (full-screen, keyed by itself): F3 = re-zero / TX
+   * again, F4 / MENU / PTT = exit.  Every other key is swallowed so nothing
+   * (volume, band, PTT release) acts behind the screen. */
+  if (PA_IdqView_IsOpen()) {
+    csdr_fn_set(false);
+    bool exit_req = Key_Press(&k_f4) | Key_Press(&k_menu) | Key_Press(&k_ptt);
+    if (Key_Press(&k_f3)) PA_IdqView_OnButton();
+    Key_t *const all[] = { &k_menu, &k_f1, &k_f2, &k_f3, &k_f4,
+                           &k_band, &k_mode, &k_ptt, &k_tune };
+    if (exit_req) {
+      PA_IdqView_Close();
+      /* Keys still held (PTT/F4) must not act on release or keep keying. */
+      for (uint8_t i = 0U; i < (uint8_t)(sizeof all / sizeof all[0]); i++)
+        Key_Sync(all[i]);
+    } else {
+      /* Drain events only — Key_Sync every loop would eat new presses. */
+      for (uint8_t i = 0U; i < (uint8_t)(sizeof all / sizeof all[0]); i++) {
+        (void)Key_Press(all[i]);  (void)Key_Hold(all[i]);
+        (void)Key_Repeat(all[i]); (void)Key_Release(all[i]);
+      }
+    }
+    return;
   }
 
   /* FN layer: consumes F1-F4/BAND/MODE events before the normal handlers
@@ -2892,6 +2931,8 @@ static void csdr_handle_keys(void)
             SWR_Scan_Run();
           } else if (strcmp(name, "FT8") == 0) {
             csdr_ft8_app_launch();
+          } else if (strcmp(name, "PA Current Monitor") == 0) {
+            PA_IdqView_Open();
           } else if (strcmp(name, "Bias Calibration") == 0) {
             if (PA_BiasCal_Start(g_sdr.pa_idq_ma))
               SDR_UI_DrawCWText("IDQ CAL RUNNING...");
@@ -3171,6 +3212,11 @@ static void csdr_refresh_display(void)
       }
       if (dirty & DIRTY_SBR) {
         SDR_UI_DrawSidebarRight(&ui);
+      }
+      /* SBL is cache-gated (no-op when unchanged); needed after the
+       * full-screen menu closes mid-TX, which invalidated that cache. */
+      if (dirty & DIRTY_SBL) {
+        SDR_UI_DrawSidebarLeft(&ui);
       }
     } else {
       /* RX: redraw only zones flagged dirty */
@@ -4277,7 +4323,8 @@ static void csdr_apply_tx(void)
     /* Ext-PA keying gate active: relays still settling — hold RF at zero.
      * CSDR_Loop re-enters this block via cat_tx_dirty when the gate expires.
      * Idq auto-cal: TX keyed nhưng RF phải bằng 0 tuyệt đối suốt phiên cal. */
-    if ((s_rf_gate_pending || PA_BiasCal_Active()) && g_sdr.tx_mode)
+    if ((s_rf_gate_pending || PA_BiasCal_Active() || PA_IdqView_HoldsTx())
+        && g_sdr.tx_mode)
       { g = 0.0f; drive = 0.0f; }
     g_dsp.tx.audio_gain = g;
     g_dsp.tx.drive_gain = drive;

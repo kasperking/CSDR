@@ -267,7 +267,8 @@ Menu (gốc)
 ├─ System  → Backlight · USB · USB Stream · PA (nhóm con) · Calibration (action)
 │            · Factory Reset (action) · Clock (nhóm con) · About (nhóm con)
 │   ├─ PA     → External PA · PA Key Delay · PA Drive Max · External ALC
-│   │           · Bias Source · Bias 1 · Bias 2 · Idq Target · Bias Calibration (action)
+│   │           · Bias Source · Bias 1 · Bias 2 · PA Current Monitor (action)
+│   │           · Idq Target · Bias Calibration (action)
 │   ├─ Clock  → Set Time (HH:MM:SS) · Time Zone (giờ UTC±)
 │   └─ About  → Version · Build Date · Terms & Disclaimer (action)
 ├─ SWR Scan   (action ở menu gốc)
@@ -296,6 +297,7 @@ Chi tiết nhóm con **PA** (System → PA):
 | External ALC | OFF/ON | Nhận điện áp ALC phản hồi từ ampli ngoài để tự hạ drive tránh quá kích |
 | Bias Source | FIXED/DAC | Phân cực PA: biến trở cố định hay DAC điều khiển được (MCP4822) |
 | Bias 1 / Bias 2 | 0–200 | Mức DAC phân cực hai nửa push-pull tầng cuối (Bias 1 = Q302, Bias 2 = Q301); driver chỉnh bằng biến trở RV300. Chỉ có tác dụng khi Bias Source = DAC |
+| PA Current Monitor | action | Màn hình đo dòng tĩnh PA sống (INA226) để chỉnh biến trở. Máy tự phát **không ra công suất** (drive = 0), đo dòng nền lúc kẹp mọi bias rồi hiện **Idq = dòng hiện tại − dòng nền** bằng số lớn + thanh, kèm dòng tổng, nhiệt độ, điện áp, thời gian phát còn lại. Xoay encoder: **DRIVER** (tắt bias tầng cuối, chỉ còn driver → vặn RV300) / **ALL** (cả PA). BTN/F3: đo lại nền; F4/MENU/PTT: thoát. Tự dừng phát khi dòng ≥ 80 % ngưỡng quá dòng, Idq driver ≥ 400 mA, INA226 lỗi hoặc sau 3 phút |
 | Idq Target | 50–2000 mA | Dòng tĩnh TỔNG của cặp sò cuối cho auto-cal vòng kín (mỗi sò được cân Idq/2; cần cảm biến INA226) |
 | Bias Calibration | action | Tự động cân Bias 1 rồi Bias 2 (mỗi sò Idq/2), sau đó đo Idq tổng và báo "IDQ OK …mA B1=… B2=…" |
 
@@ -428,6 +430,8 @@ NORMAL → FOLDBACK (còn 75% → 50%) → LIMIT (còn 25%) → TRIP (cắt 0%, 
 | Chỉnh RIT trong menu mà tần số nghe không đổi | Firmware cũ: RIT chỉ có tác dụng khi phần mềm CAT bật bằng lệnh RT1 | Cập nhật firmware — bản hiện hành áp dụng RIT ngay khi giá trị khác 0 |
 | Máy tắt ngay sau khi vừa bật | Firmware cũ: giữ PW lúc bật máy quá 3 giây bị hiểu là lệnh tắt | Cập nhật firmware, hoặc nhả PW ngay sau khi màn hình sáng |
 | Cảnh báo hổ phách trên HEADER lúc khởi động | Một hạng mục self-test lỗi (FLASH/CODEC/PLL/INA/SAI/KEYS) | Xem mục 17; nếu lặp lại, kiểm tra kết nối phần cứng tương ứng |
+
+Lỗi phần cứng (không lên nguồn, mất màn hình, thu điếc, không phát…): xem [Hướng dẫn sửa chữa](HUONG_DAN_SUA_CHUA.md). Lắp ráp và hiệu chuẩn sau lắp ráp: [Hướng dẫn lắp ráp](HUONG_DAN_LAP_RAP.md).
 
 ---
 

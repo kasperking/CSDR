@@ -22,6 +22,30 @@ static inline uint16_t sw16(uint16_t c)
 #define LN  LCD_GetLineBuf()
 #define MENU_EDIT_COLOR  UI_FREQ_MHZ
 
+/* ── Menu text: Font6x8 glyphs scaled 2× → 12×16 px cells ── */
+#define MCH_W  12U
+#define MCH_H  16U
+
+/* Draw one scanline (frow 0..MCH_H-1) of string s at x — same contract as
+ * LCD_LineStr but every glyph pixel is doubled horizontally and vertically. */
+static void menu_str(uint16_t *ln, uint16_t x, uint16_t frow,
+                     const char *s, uint16_t fg, uint16_t bg)
+{
+  if (frow >= MCH_H || Font6x8.data == NULL) return;
+  const uint16_t pfg = sw16(fg), pbg = sw16(bg);
+  const uint8_t  r   = (uint8_t)(frow >> 1U);
+  for (; *s && x + MCH_W <= LCD_W; s++, x = (uint16_t)(x + MCH_W)) {
+    char c = *s;
+    if ((uint8_t)c < 32U || (uint8_t)c > 122U) c = ' ';
+    const uint8_t *bmp = Font6x8.data + ((uint8_t)c - 32U) * 6U;
+    for (uint16_t col = 0U; col < 6U; col++) {
+      uint16_t px = ((bmp[col] >> r) & 1U) ? pfg : pbg;
+      ln[x + col * 2U]      = px;
+      ln[x + col * 2U + 1U] = px;
+    }
+  }
+}
+
 /* USER CODE BEGIN PV */
 Menu_Handle_t g_menu;
 
@@ -157,7 +181,7 @@ static const uint8_t s_view_order[] = {
   /* System: everyday → hardware → calibration → info → destructive last */
   55, 45, 46, 47, 48, 49, 50, 72, 51,     /* Clock Backlight USB USBStream PA ATU Calibration About FactoryReset */
   /* System → PA */
-  34, 57, 58, 59, 80, 67, 68, 69, 70, 71, /* ExtPA KeyDly DrvMax ExtALC ALCRange Bias... */
+  34, 57, 58, 59, 80, 67, 68, 69, 81, 70, 71, /* ExtPA KeyDly DrvMax ExtALC ALCRange BiasSrc B1 B2 CurMon IdqTgt BiasCal */
   /* System → ATU */
   52, 75, 76, 77, 78,
   /* System → Clock */
@@ -230,45 +254,41 @@ static void render_item(Menu_Handle_t *m, uint8_t vi, uint16_t abs_y)
     snprintf(val, sizeof(val), "%s", it->enum_strs[vi2]);
   }
 
-  /* Right-align value with 4px margin inside the menu right border */
-  uint16_t val_w = (uint16_t)(strlen(val) * (uint16_t)Font6x8.width);
-  uint16_t val_x = (uint16_t)(MENU_X + MENU_W - 4U - val_w);
-  if (val_x < (uint16_t)(MENU_X + 4U)) val_x = (uint16_t)(MENU_X + 4U);
+  /* Right-align value with MENU_PAD margin inside the right edge */
+  uint16_t val_w = (uint16_t)(strlen(val) * MCH_W);
+  uint16_t val_x = (uint16_t)(MENU_X + MENU_W - MENU_PAD - val_w);
+  if (val_x < (uint16_t)(MENU_X + MENU_PAD)) val_x = (uint16_t)(MENU_X + MENU_PAD);
 
-  /* Clip label so it does not overlap the value column (keep 4px gap) */
-  char lbl_buf[20];
+  /* Clip label so it does not overlap the value column (keep 8px gap) */
+  char lbl_buf[32];
   {
-    uint16_t lbl_end = (val_x > 8U) ? (uint16_t)(val_x - 4U) : 0U;
-    uint8_t  max_ch  = (lbl_end > (uint16_t)(MENU_X + 4U))
-                     ? (uint8_t)((lbl_end - (uint16_t)(MENU_X + 4U)) / Font6x8.width)
+    uint16_t lbl_end = (val_x > 8U) ? (uint16_t)(val_x - 8U) : 0U;
+    uint16_t max_ch  = (lbl_end > (uint16_t)(MENU_X + MENU_PAD))
+                     ? (uint16_t)((lbl_end - (uint16_t)(MENU_X + MENU_PAD)) / MCH_W)
                      : 0U;
-    uint8_t  n = (uint8_t)strlen(it->label);
-    if (n > max_ch && max_ch >= 1U) { memcpy(lbl_buf, it->label, max_ch); lbl_buf[max_ch] = '\0'; }
-    else                             { memcpy(lbl_buf, it->label, n + 1U); }
+    if (max_ch > sizeof(lbl_buf) - 1U) max_ch = sizeof(lbl_buf) - 1U;
+    size_t n = strlen(it->label);
+    if (n > max_ch && max_ch >= 1U) n = max_ch;
+    memcpy(lbl_buf, it->label, n);
+    lbl_buf[n] = '\0';
   }
 
   uint16_t lbl_clr = MENU_FG_COLOR;
+  const uint16_t txt_r0 = (uint16_t)((MENU_ITEM_H - 1U - MCH_H) / 2U);
 
   for (uint16_t fr = 0U; fr < (uint16_t)MENU_ITEM_H; fr++) {
     uint16_t *ln = LN;
-    bool top = (fr == 0U);
-    bool bot = (fr == (uint16_t)MENU_ITEM_H - 1U);
+    bool bot = (fr == (uint16_t)MENU_ITEM_H - 1U);   /* 1-px row separator */
 
-    LCD_LineFill(ln, 0U, LCD_W, UI_BG);
-    LCD_LineFill(ln, MENU_X, MENU_W, (top || bot) ? MENU_BORDER_COLOR : bg);
+    LCD_LineFill(ln, MENU_X, MENU_W, bot ? MENU_BORDER_COLOR : bg);
 
-    if (!top && !bot) {
-      ln[MENU_X]                = sw16(MENU_BORDER_COLOR);
-      ln[MENU_X + MENU_W - 1U] = sw16(MENU_BORDER_COLOR);
-    }
-
-    if (!top && !bot && fr >= 4U && fr < 4U + (uint16_t)Font6x8.height) {
-      uint16_t row = fr - 4U;
-      LCD_LineStr(ln, (uint16_t)(MENU_X + 4U), row, lbl_buf, &Font6x8, lbl_clr, bg);
+    if (!bot && fr >= txt_r0 && fr < txt_r0 + MCH_H) {
+      uint16_t row = fr - txt_r0;
+      menu_str(ln, (uint16_t)(MENU_X + MENU_PAD), row, lbl_buf, lbl_clr, bg);
       if (it->type == MENU_TYPE_TIME && sel && m->editing) {
         /* Draw HH:MM:SS with active field in edit colour, others dimmed */
         uint32_t ts = (uint32_t)*it->value_ptr;
-        uint16_t fw = (uint16_t)Font6x8.width;
+        uint16_t fw = MCH_W;
         char seg[3];
         static const uint8_t field_off[3] = {0U, 3U, 6U};  /* char offsets */
         static const uint8_t field_max[3] = {24U, 60U, 60U};
@@ -279,13 +299,13 @@ static void render_item(Menu_Handle_t *m, uint8_t vi, uint16_t abs_y)
                       :              ts % 60U;
           snprintf(seg, sizeof(seg), "%02u", (unsigned)fv);
           uint16_t col = (f == m->time_field) ? MENU_EDIT_COLOR : MENU_LBL_COLOR;
-          LCD_LineStr(ln, (uint16_t)(val_x + field_off[f] * fw), row, seg, &Font6x8, col, bg);
+          menu_str(ln, (uint16_t)(val_x + field_off[f] * fw), row, seg, col, bg);
           if (f < 2U)
-            LCD_LineStr(ln, (uint16_t)(val_x + (field_off[f] + 2U) * fw), row, ":", &Font6x8, MENU_LBL_COLOR, bg);
+            menu_str(ln, (uint16_t)(val_x + (field_off[f] + 2U) * fw), row, ":", MENU_LBL_COLOR, bg);
         }
       } else {
         uint16_t vcol = (sel && m->editing) ? MENU_EDIT_COLOR : MENU_VAL_COLOR;
-        LCD_LineStr(ln, val_x, row, val, &Font6x8, vcol, bg);
+        menu_str(ln, val_x, row, val, vcol, bg);
       }
     }
 
@@ -293,14 +313,41 @@ static void render_item(Menu_Handle_t *m, uint8_t vi, uint16_t abs_y)
   }
 }
 
-/* ── Render blank row (clear stale content) ── */
-static void render_blank_row(uint16_t abs_y)
+/* ── Render blank rows (clear stale content) ── */
+static void render_blank_rows(uint16_t abs_y, uint16_t rows)
 {
-  for (uint16_t fr = 0U; fr < (uint16_t)MENU_ITEM_H; fr++) {
+  for (uint16_t fr = 0U; fr < rows; fr++) {
     uint16_t *ln = LN;
-    LCD_LineFill(ln, 0U, LCD_W, UI_BG);
+    LCD_LineFill(ln, 0U, LCD_W, MENU_BG_COLOR);
     push_ln((uint16_t)(abs_y + fr));
   }
+}
+
+/* ── Partial-redraw state: what is currently on the LCD ── */
+static struct {
+  bool    valid;
+  int8_t  group;
+  uint8_t scroll;
+  uint8_t cursor;
+  uint8_t view_count;
+  bool    editing;
+} s_rc;
+
+/* Screen y of view row vi, or 0xFFFF when it is not on the current page */
+static uint16_t row_y(const Menu_Handle_t *m, uint8_t vi)
+{
+  if (vi < m->scroll || vi >= m->view_count ||
+      vi >= (uint8_t)(m->scroll + MENU_VISIBLE_ROWS)) return 0xFFFFU;
+  return (uint16_t)(MENU_Y + MENU_HDR_H + (uint16_t)(vi - m->scroll) * MENU_ITEM_H);
+}
+
+/* Open/close: the menu owns the whole LCD while open, so every other UI zone
+ * renderer is parked (SDR_UI_SetOverlayActive) and repainted on close. */
+static void menu_set_open(Menu_Handle_t *m, bool open)
+{
+  m->open    = open;
+  s_rc.valid = false;
+  SDR_UI_SetOverlayActive(open);
 }
 
 /* USER CODE END 0 */
@@ -412,6 +459,9 @@ void Menu_Init(Menu_Handle_t *m)
    * dispatch theo label trong csdr_handle_keys, giống SWR Scan/FT8 */
   m->items[70] = (MenuItem_t){ "Idq Target",  MENU_TYPE_INT,  50,2000,50,&_idqtgt_val,  NULL,      0U,NULL,"mA",48 };
   m->items[71] = (MenuItem_t){ "Bias Calibration",MENU_TYPE_ACTION,0,0,0,NULL,NULL,               0U,NULL,NULL,48 };
+  /* Màn hình đo dòng PA sống (INA226) để chỉnh biến trở RV300 / RV200-201 —
+   * pa_idq_view.c; dispatch theo label trong csdr_handle_keys. */
+  m->items[81] = (MenuItem_t){ "PA Current Monitor",MENU_TYPE_ACTION,0,0,0,NULL,NULL,             0U,NULL,NULL,48 };
 
   /* ── ATU sub-group (parent = 49, System → ATU) ──────────────
    * Slot 52 was freed by moving the About children up, so "Antenna Tuner"
@@ -445,7 +495,7 @@ void Menu_Init(Menu_Handle_t *m)
 /* ════ Navigation ════ */
 void Menu_Toggle(Menu_Handle_t *m)
 {
-  m->open = !m->open;
+  menu_set_open(m, !m->open);
   m->editing = false;
   m->current_group = -1;
   m->prev_group    = -1;
@@ -584,7 +634,7 @@ void Menu_Back(Menu_Handle_t *m)
     clamp_scroll(m);
     Menu_Render(m);
   } else {
-    m->open = false;
+    menu_set_open(m, false);
   }
 }
 
@@ -608,59 +658,98 @@ void Menu_Render(Menu_Handle_t *m)
   /* USER CODE BEGIN Menu_Render_0 */
   if (!m->open) return;
 
-  uint16_t y = (uint16_t)MENU_Y;
+  /* Full repaint only when the page itself changed; plain cursor moves and
+   * value edits repaint just the affected rows + hint (≈ 2–3 ms instead of a
+   * 480×320 push on every encoder detent). */
+  bool full = !s_rc.valid
+           || s_rc.group      != m->current_group
+           || s_rc.scroll     != m->scroll
+           || s_rc.view_count != m->view_count
+           || s_rc.editing    != m->editing;
 
-  /* Header (16px) */
-  for (uint16_t fr = 0U; fr < 16U; fr++) {
-    uint16_t *ln = LN;
-    LCD_LineFill(ln, 0U, LCD_W, UI_BG);
-    LCD_LineFill(ln, MENU_X, MENU_W,
-                 (fr == 0U || fr == 15U) ? MENU_BORDER_COLOR : MENU_HEADER_BG);
-    ln[MENU_X]                = sw16(MENU_BORDER_COLOR);
-    ln[MENU_X + MENU_W - 1U] = sw16(MENU_BORDER_COLOR);
+  const uint16_t txt_hdr  = (uint16_t)((MENU_HDR_H  - MCH_H) / 2U);
+  const uint16_t txt_hint = (uint16_t)((MENU_HINT_H - MCH_H) / 2U);
+  const uint16_t items_y  = (uint16_t)(MENU_Y + MENU_HDR_H);
+  const uint16_t items_h  = (uint16_t)(MENU_VISIBLE_ROWS * MENU_ITEM_H);
+  const uint16_t hint_y   = (uint16_t)(LCD_H - MENU_HINT_H);
 
-    if (fr >= 4U && fr < 4U + (uint16_t)Font6x8.height) {
-      const char *t;
-      if (m->editing)
-        t = " [ EDIT ] ";
-      else if (m->current_group >= 0)
-        t = m->items[(uint8_t)m->current_group].label;
+  if (full) {
+    /* Header: title bar (group path) */
+    char title[40];
+    if (m->current_group >= 0) {
+      const char *g = m->items[(uint8_t)m->current_group].label;
+      if (m->prev_group >= 0)
+        snprintf(title, sizeof(title), "%s > %s",
+                 m->items[(uint8_t)m->prev_group].label, g);
       else
-        t = " -= MENU =- ";
-      uint16_t tx = (uint16_t)(MENU_X + (MENU_W - (uint16_t)strlen(t) * Font6x8.width) / 2U);
-      LCD_LineStr(ln, tx, fr - 4U, t, &Font6x8, 0xFFFFU, MENU_HEADER_BG);
+        snprintf(title, sizeof(title), "%s", g);
+    } else {
+      snprintf(title, sizeof(title), "MENU");
     }
-    push_ln(y++);
-  }
+    for (uint16_t fr = 0U; fr < MENU_HDR_H; fr++) {
+      uint16_t *ln = LN;
+      bool bot = (fr == MENU_HDR_H - 1U);
+      LCD_LineFill(ln, MENU_X, MENU_W, bot ? MENU_BORDER_COLOR : MENU_HEADER_BG);
+      if (!bot && fr >= txt_hdr && fr < txt_hdr + MCH_H) {
+        uint16_t tw = (uint16_t)(strlen(title) * MCH_W);
+        uint16_t tx = (tw < MENU_W) ? (uint16_t)(MENU_X + (MENU_W - tw) / 2U) : MENU_X;
+        menu_str(ln, tx, fr - txt_hdr, title, 0xFFFFU, MENU_HEADER_BG);
+        if (m->editing)
+          menu_str(ln, (uint16_t)(MENU_X + MENU_W - MENU_PAD - 4U * MCH_W),
+                      fr - txt_hdr, "EDIT", 0xFFFFU, MENU_HEADER_BG);
+      }
+      push_ln((uint16_t)(MENU_Y + fr));
+    }
 
-  /* Items */
-  for (uint8_t r = 0U; r < MENU_VISIBLE_ROWS; r++) {
-    uint8_t vi = (uint8_t)(m->scroll + r);
-    if (vi < m->view_count)
-      render_item(m, vi, y);
-    else
-      render_blank_row(y);
-    y += (uint16_t)MENU_ITEM_H;
+    /* Items (+ blank filler for a short page / leftover pixels) */
+    uint16_t y = items_y;
+    for (uint8_t r = 0U; r < MENU_VISIBLE_ROWS; r++) {
+      uint8_t vi = (uint8_t)(m->scroll + r);
+      if (vi < m->view_count) render_item(m, vi, y);
+      else                    render_blank_rows(y, MENU_ITEM_H);
+      y += (uint16_t)MENU_ITEM_H;
+    }
+    if (items_y + items_h < hint_y)
+      render_blank_rows((uint16_t)(items_y + items_h),
+                        (uint16_t)(hint_y - items_y - items_h));
+  } else {
+    if (s_rc.cursor != m->cursor) {
+      uint16_t oy = row_y(m, s_rc.cursor);
+      if (oy != 0xFFFFU) render_item(m, s_rc.cursor, oy);
+    }
+    uint16_t ny = row_y(m, m->cursor);
+    if (ny != 0xFFFFU) render_item(m, m->cursor, ny);
   }
 
   /* Hint row — draw hint first, counter on top so it always wins on overlap */
   {
-    uint16_t *ln = LN;
-    LCD_LineFill(ln, 0U, LCD_W, UI_BG);
     const char *hint = m->editing
                      ? "ENC=CHANGE  BTN/F4=DONE"
                      : (m->current_group >= 0)
                      ? "ENC=MOVE BTN=EDIT F4=BACK"
                      : "ENC=MOVE BTN=SEL  F4=EXIT";
-    LCD_LineStr(ln, (uint16_t)(MENU_X + 4U), 0U, hint, &Font6x8, MENU_LBL_COLOR, UI_BG);
     char cnt[12];
     snprintf(cnt, sizeof(cnt), "%d/%d", m->cursor + 1, m->view_count);
-    uint16_t cnt_w = (uint16_t)(strlen(cnt) * (uint16_t)Font6x8.width);
-    LCD_LineStr(ln, (uint16_t)(MENU_X + MENU_W - 4U - cnt_w), 0U,
-                cnt, &Font6x8, MENU_LBL_COLOR, UI_BG);
-    for (uint8_t fr = 0U; fr < (uint8_t)Font6x8.height; fr++)
-      push_ln(y++);
+    uint16_t cnt_w = (uint16_t)(strlen(cnt) * MCH_W);
+    for (uint16_t fr = 0U; fr < MENU_HINT_H; fr++) {
+      uint16_t *ln = LN;
+      LCD_LineFill(ln, 0U, LCD_W, UI_BG);
+      if (fr >= txt_hint && fr < txt_hint + MCH_H) {
+        menu_str(ln, (uint16_t)(MENU_X + MENU_PAD), fr - txt_hint, hint,
+                    MENU_LBL_COLOR, UI_BG);
+        menu_str(ln, (uint16_t)(MENU_X + MENU_W - MENU_PAD - cnt_w), fr - txt_hint,
+                    cnt, MENU_LBL_COLOR, UI_BG);
+      }
+      push_ln((uint16_t)(hint_y + fr));
+    }
   }
+
+  s_rc.valid      = true;
+  s_rc.group      = m->current_group;
+  s_rc.scroll     = m->scroll;
+  s_rc.cursor     = m->cursor;
+  s_rc.view_count = m->view_count;
+  s_rc.editing    = m->editing;
   /* USER CODE END Menu_Render_0 */
 }
 

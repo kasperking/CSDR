@@ -237,6 +237,13 @@ void SDR_UI_Init(void);
  * instead of cache-skipping. */
 void SDR_UI_InvalidateCaches(void);
 
+/* Non-blocking full-screen overlay (menu) owns the LCD: true = every zone
+ * renderer (spectrum, WF, meters, INFO text, footer, TX panel…) stays off the
+ * screen; false = repaint footer/INFO/TX blanking + invalidate caches — the
+ * caller must then set display_dirty |= DIRTY_ALL. */
+void SDR_UI_SetOverlayActive(bool on);
+bool SDR_UI_IsOverlayActive(void);
+
 /* One-time skeleton + footer; call before any zone draws */
 void SDR_UI_DrawFrame(uint32_t sample_rate, uint16_t fft_bins);
 

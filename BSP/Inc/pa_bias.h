@@ -173,6 +173,14 @@ void PA_Bias_Tick(void);
   */
 bool PA_Bias_Settled(void);
 
+/**
+  * @brief  Giữ cả hai kênh DAC tầng cuối ở 0 dù đang armed (màn hình đo dòng
+  *         PA, chế độ DRIVER: chỉ còn Idq driver RV300 để chỉnh tay).  Tick
+  *         ramp về 0 / lên lại mức cấu hình khi đổi.  No-op khi FIXED (tầng
+  *         cuối theo biến trở RV200/RV201, firmware không chạm được).
+  */
+void PA_Bias_SetFinalsMute(bool mute);
+
 /* ─── Auto-cal Idq closed-loop (CẢ HAI nửa push-pull, kênh A rồi B) ───────
  * Máy trạng thái non-blocking chạy trong CSDR_Loop: key TX với drive = 0
  * (csdr_apply_tx ép RF zero khi PA_BiasCal_Active).  Idq Target là dòng

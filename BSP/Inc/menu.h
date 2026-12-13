@@ -30,12 +30,15 @@
   *                 / About / Factory Reset
   *                    ├─ [Clock] → Set Time / Time Zone
   *                    ├─ [PA]    → External PA / PA Key Delay / PA Drive Max / External ALC
-  *                    │            / ALC Input Range / Bias Source / Bias 1 / Bias 2 / Idq Target / Bias Calibration
+  *                    │            / ALC Input Range / Bias Source / Bias 1 / Bias 2 / PA Current Monitor
+  *                    │            / Idq Target / Bias Calibration
   *                    ├─ [ATU]   → Antenna Tuner / Auto on TUNE Key / Bypass / Tune Now / Clear ATU Memory
   *                    └─ [About] → Version / Build Date / Terms & Disclaimer
   *
-  *  Renderer: overlay trên vùng Spectrum (Y=ZONE_SPEC_Y)
-  *  Scanline-based: mỗi item = 16px cao, width MENU_W, x=MENU_X
+  *  Renderer: TOÀN MÀN HÌNH (0,0..LCD_W×LCD_H); khi mở gọi
+  *  SDR_UI_SetOverlayActive(true) để mọi zone UI khác ngừng vẽ đè.
+  *  Scanline-based: mỗi item = MENU_ITEM_H px cao; chỉ vẽ lại dòng đổi khi
+  *  cuộn con trỏ trong cùng trang (vẽ full khi đổi trang/group/edit).
   ******************************************************************************
   */
 /* USER CODE END Header */
@@ -55,12 +58,18 @@ extern "C" {
 
 /* Exported defines ----------------------------------------------------------*/
 
-#define MENU_ITEM_COUNT      81U   /* slots 0..80, ALL must be assigned in Menu_Init (a hole = ghost item, hard fault) */
-#define MENU_VISIBLE_ROWS     6U   /* Items shown at once; 6×16=96px  */
-#define MENU_ITEM_H          16U   /* Height per item (px)  */
-#define MENU_X               10U   /* Left edge             */
-#define MENU_W  (LCD_W - 2U * MENU_X)  /* 460 px on the 480-wide panel */
-#define MENU_Y               ZONE_SPEC_Y   /* Overlay on spectrum  */
+#define MENU_ITEM_COUNT      82U   /* slots 0..81, ALL must be assigned in Menu_Init (a hole = ghost item, hard fault) */
+/* Full-screen layout, text = Font6x8 scaled 2× (12×16 px, menu.c menu_str):
+ * header + MENU_VISIBLE_ROWS items + hint row = LCD_H
+ * (480×320: 30 + 10×27 + 20 = 320; 40 chars per line). */
+#define MENU_X                0U   /* Left edge             */
+#define MENU_W            LCD_W    /* Full panel width      */
+#define MENU_Y                0U   /* Top of screen         */
+#define MENU_HDR_H           30U   /* Title bar height (px) */
+#define MENU_HINT_H          20U   /* Bottom hint row (px)  */
+#define MENU_ITEM_H          27U   /* Height per item (px)  */
+#define MENU_PAD              8U   /* Text inset from the left/right edge */
+#define MENU_VISIBLE_ROWS  ((uint8_t)((LCD_H - MENU_HDR_H - MENU_HINT_H) / MENU_ITEM_H))
 #define MENU_HEADER_BG      0xF800U
 #define MENU_GROUP_COLOR    0x07FFU   /* (unused — groups render like items, all text white) */
 #define MENU_BG_COLOR       0x0843U   /* Dark blue-gray       */
