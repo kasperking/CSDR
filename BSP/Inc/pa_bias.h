@@ -87,6 +87,14 @@ static inline void PA_Bias_SetEnable(bool on)
 #define PA_BIAS_TC_REF_C10            250  /* 25.0 °C                            */
 #define PA_BIAS_TC_CLAMP_CODE         400  /* ±0.5 V gate max correction         */
 
+/* Ghi lại (refresh) cả 2 kênh khi armed và đã settle.  MCP4822 không đọc
+ * lại được, còn CTL_SCK trên PA_PCB nằm chồng khác lớp với các nút ATU
+ * (tệ nhất ~0.4 V gợn RF ở 10 m / 20 W, anten trở kháng cao — quét
+ * 2026-12-13).  Một sườn SCK bị đếm đôi lúc TX làm lệch khung → code / GA /
+ * SHDN sai, và trước đây giữ nguyên cho tới lần code đổi kế tiếp.  Refresh
+ * giới hạn lỗi đó trong ≤ 1 chu kỳ (bảo vệ OC 6 A vẫn là lớp nhanh). */
+#define PA_BIAS_REFRESH_MS            100U
+
 typedef enum {
   PA_BIAS_SRC_FIXED = 0,   /*!< trimmer phần cứng — firmware không chạm SPI */
   PA_BIAS_SRC_DAC   = 1,   /*!< MCP4822 điều khiển                          */
@@ -110,6 +118,8 @@ typedef struct {
   uint16_t target[2];      /*!< mã DAC đích — Tick ramp code→target         */
   uint32_t last_step_ms;   /*!< tick của bước ramp gần nhất                 */
   uint32_t write_count;    /*!< tổng số lần ghi SPI (debug)                 */
+  uint32_t last_write_ms;  /*!< tick của khung DAC gần nhất (mốc refresh)    */
+  uint32_t refresh_count;  /*!< số lần refresh khi đã settle (debug)        */
 } PA_Bias_State_t;
 
 extern PA_Bias_State_t g_pa_bias;

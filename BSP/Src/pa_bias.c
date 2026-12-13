@@ -45,6 +45,7 @@ static void bias_dac_write(uint8_t ch, uint16_t code)
 
   g_pa_bias.code[ch] = code;
   g_pa_bias.write_count++;
+  g_pa_bias.last_write_ms = HAL_GetTick();
 }
 
 static inline uint16_t bias_level_to_code(uint8_t level)
@@ -169,10 +170,22 @@ void PA_Bias_Tick(void)
     g_pa_bias.target[ch] = (uint16_t)des;
   }
 
-  if (g_pa_bias.code[0] == g_pa_bias.target[0] &&
-      g_pa_bias.code[1] == g_pa_bias.target[1]) return;
-
   uint32_t now = HAL_GetTick();
+
+  if (g_pa_bias.code[0] == g_pa_bias.target[0] &&
+      g_pa_bias.code[1] == g_pa_bias.target[1]) {
+    /* Settled.  Khi armed (đang TX, có RF), ghi lại shadow định kỳ để một
+     * khung bị RF làm hỏng không tồn tại quá PA_BIAS_REFRESH_MS — xem
+     * PA_BIAS_REFRESH_MS.  RX (không armed) không có RF, không cần. */
+    if (g_pa_bias.armed &&
+        (now - g_pa_bias.last_write_ms) >= PA_BIAS_REFRESH_MS) {
+      bias_dac_write(0U, g_pa_bias.code[0]);
+      bias_dac_write(1U, g_pa_bias.code[1]);
+      g_pa_bias.refresh_count++;
+    }
+    return;
+  }
+
   if ((now - g_pa_bias.last_step_ms) < PA_BIAS_STEP_MS) return;
   g_pa_bias.last_step_ms = now;
 
