@@ -28,6 +28,7 @@
 #include "input_scan.h"
 #include "lcd_dma.h"
 #include "boot_dfu.h"
+#include "fsdr_analog.h"   /* PWR_BootGuard */
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -1246,6 +1247,9 @@ static void MX_GPIO_Init(void)
   GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
   HAL_GPIO_WritePin(PW_HOLD_GPIO_Port, PW_HOLD_Pin, GPIO_PIN_SET);
   HAL_GPIO_Init(PW_HOLD_GPIO_Port, &GPIO_InitStruct);
+
+  /* Cắm nguồn DC nóng không tự bật máy: POR mà không giữ nút PW → nhả chốt. */
+  PWR_BootGuard();
   /* USER CODE END MX_GPIO_Init_2 */
 }
 

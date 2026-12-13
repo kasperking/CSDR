@@ -1302,7 +1302,7 @@ bool Cal_Run(Cal_Params_t *params, DSP_State_t *dsp)
   v_lo_offset  = (int32_t)params->lo_offset_hz;
   v_pa_idx     = pa_watts_to_idx(params->pa_watts);
   v_oc_idx     = (params->pa_oc_limit_idx >= 10U && params->pa_oc_limit_idx <= 200U)
-                 ? (int32_t)params->pa_oc_limit_idx : 100;
+                 ? (int32_t)params->pa_oc_limit_idx : (int32_t)PA_OC_LIMIT_DEFAULT_IDX;
   v_pwr_scale  = (params->pwr_scale >= 50U && params->pwr_scale <= 200U)
                  ? (int32_t)params->pwr_scale : 100;
 
@@ -1408,7 +1408,7 @@ bool Cal_Run(Cal_Params_t *params, DSP_State_t *dsp)
         v_lo_offset  = (int32_t)params->lo_offset_hz;
         v_pa_idx     = pa_watts_to_idx(params->pa_watts);
         v_oc_idx     = (params->pa_oc_limit_idx >= 10U && params->pa_oc_limit_idx <= 200U)
-                 ? (int32_t)params->pa_oc_limit_idx : 100;
+                 ? (int32_t)params->pa_oc_limit_idx : (int32_t)PA_OC_LIMIT_DEFAULT_IDX;
         v_pwr_scale  = (params->pwr_scale >= 50U && params->pwr_scale <= 200U)
                  ? (int32_t)params->pwr_scale : 100;
         render_toplevel(cursor, scroll);

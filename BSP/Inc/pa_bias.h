@@ -13,8 +13,13 @@
   *
   *    DAC (pa_bias_src=1):
   *      MCP4822 VOUTA/VOUTB (0-2.048V, GA=×1) → op-amp ×2.5 → 0-5.1V →
-  *      qua mạch cắt Q1 → gate PA.  Kênh A = BIAS_1 (final), B = BIAS_2
-  *      (driver).  Firmware ramp bias khi vào TX, về 0 khi ra RX, và ghi 0
+  *      qua mạch cắt Q201 → gate PA.  Hai kênh là HAI NỬA push-pull tầng
+  *      final (2×RD16HHF1) — PA board 2026-12 có jumper chéo:
+  *        kênh A → BIAS_1 → R221 0Ω → BIAS_2G → Q302
+  *        kênh B → BIAS_2 → R220 0Ω → BIAS_1G → Q301
+  *      Driver PD85004 KHÔNG do DAC điều khiển: trimmer RV300 từ 5V_PA,
+  *      bị BIAS_KILL kẹp qua Q303 cùng lúc với 2 kênh trên.
+  *      Firmware ramp bias khi vào TX, về 0 khi ra RX, và ghi 0
   *      trước khi xóa INA226 latch sau fault (chống slam-back).
   *
   *  Sơ đồ vai trò an toàn: DAC chỉ ĐẶT MỨC (chậm, main-loop); đường CẮT
@@ -87,9 +92,18 @@ typedef enum {
   PA_BIAS_SRC_DAC   = 1,   /*!< MCP4822 điều khiển                          */
 } PA_Bias_Src_t;
 
+/* PA_PCB production: trimmer path (RV200/RV201/R204–R207) is DNP, U28 fitted
+ * (review GĐ7 2026-12-13) → DAC is the only working source; FIXED would leave
+ * the gates at DAC = 0.  Fresh settings and pre-encoding blobs get this. */
+#define PA_BIAS_SRC_DEFAULT   PA_BIAS_SRC_DAC
+/* EEPROM encoding of Flash_Settings_t.pa_bias_src: 1 = DAC, 2 = FIXED,
+ * 0 = old blob → PA_BIAS_SRC_DEFAULT.  (Older firmware reads 2 as FIXED.) */
+#define PA_BIAS_SRC_EE_DAC    1U
+#define PA_BIAS_SRC_EE_FIXED  2U
+
 typedef struct {
   uint8_t  src;            /*!< PA_Bias_Src_t                               */
-  uint8_t  level[2];       /*!< mức cấu hình 0..200 (A=final, B=driver)     */
+  uint8_t  level[2];       /*!< mức cấu hình 0..200 (A=Q302, B=Q301)        */
   bool     armed;          /*!< TX active — Tick tính target từ level+comp  */
   int16_t  comp_codes;     /*!< bù nhiệt NTC hiện tại, đơn vị code (debug)  */
   uint16_t code[2];        /*!< mã DAC 12-bit đã ghi lần cuối (shadow)      */
@@ -149,14 +163,18 @@ void PA_Bias_Tick(void);
   */
 bool PA_Bias_Settled(void);
 
-/* ─── Auto-cal Idq closed-loop (kênh A / Bias 1 — tầng final) ─────────────
+/* ─── Auto-cal Idq closed-loop (CẢ HAI nửa push-pull, kênh A rồi B) ───────
  * Máy trạng thái non-blocking chạy trong CSDR_Loop: key TX với drive = 0
- * (csdr_apply_tx ép RF zero khi PA_BiasCal_Active), đo dòng nền INA226,
- * nâng DAC A coarse (25 mV gate/30 ms) tới khi Idq vượt đích, lùi 3 bước,
- * dò fine (6 mV/25 ms), lưu mức quy về 25 °C.  Bias 2 (driver) giữ nguyên
- * mức cấu hình trong suốt cal — dòng của nó nằm trong baseline.
+ * (csdr_apply_tx ép RF zero khi PA_BiasCal_Active).  Idq Target là dòng
+ * tĩnh TỔNG của cặp; mỗi nửa được cân riêng tới Idq/2 khi nửa kia = 0:
+ *   A=B=0 → đo dòng nền INA226 (gồm Idq driver trimmer + mạch phụ) →
+ *   nâng DAC A coarse (25 mV gate/30 ms) tới khi vượt Idq/2, lùi 3 bước,
+ *   dò fine (6 mV/25 ms) → ghi A=0, đo nền lại → lặp cho DAC B →
+ *   VERIFY: bật cả hai, đo Idq tổng (báo ra UI) → lưu 2 mức quy về 25 °C.
+ * Cân riêng từng nửa giữ cặp cân bằng (dòng DC trong T302 triệt tiêu) dù
+ * Vgs(th) hai con lệch nhau.
  * Abort: quá dòng (2×đích hoặc 80% ngưỡng OC), INA fault/offline, mất TX,
- * timeout 10 s, hết thang DAC.  Kết quả đổ về qua PA_BiasCal_Poll. */
+ * timeout 20 s, hết thang DAC.  Kết quả đổ về qua PA_BiasCal_Poll. */
 
 /** @brief  Bắt đầu cal.  false nếu thiếu điều kiện: src≠DAC, pa_watts=0,
   *         INA226 offline, đang TX, hoặc fault đang treo. */
@@ -168,9 +186,12 @@ bool PA_BiasCal_Active(void);
 /** @brief  Bơm máy cal — gọi mỗi vòng CSDR_Loop, no-op khi IDLE. */
 void PA_BiasCal_Tick(void);
 
-/** @brief  Lấy kết quả (một lần): 0 = chưa có gì, 1 = OK (*level_out = mức
-  *         Bias 1 mới, caller commit vào g_sdr + arm save), 2 = FAIL. */
-uint8_t PA_BiasCal_Poll(uint8_t *level_out);
+/** @brief  Lấy kết quả (một lần): 0 = chưa có gì, 1 = OK (*level_a, *level_b
+  *         = mức Bias 1/Bias 2 mới, caller commit vào g_sdr + arm save;
+  *         *idq_total_ma = Idq tổng đo ở bước VERIFY), 2 = FAIL.
+  *         Con trỏ nào NULL thì bỏ qua. */
+uint8_t PA_BiasCal_Poll(uint8_t *level_a, uint8_t *level_b,
+                        uint16_t *idq_total_ma);
 
 #ifdef __cplusplus
 }

@@ -85,8 +85,8 @@ PA_Protect_Config_t g_pa_cfg = {
     .temp_warn_c10    = 750,     /* 75.0°C */
     .temp_trip_c10    = 900,     /* 90.0°C */
     .temp_recover_c10 = 700,     /* 70.0°C */
-    .current_warn_a   = 7.5f,   /* 75% of default OC limit (10A, idx=3) */
-    .current_trip_a   = 9.0f,   /* 90% of default OC limit (10A, idx=3) */
+    .current_warn_a   = 4.5f,   /* 75% of default OC limit (6A); csdr_app re-derives from pa_oc_limit_idx */
+    .current_trip_a   = 5.4f,   /* 90% of default OC limit (6A) */
     .cooldown_ms      = 30000U,  /* 30 s absolute timeout */
 };
 
@@ -395,6 +395,9 @@ void PA_Protect_Update(void)
     bool oc_trip  = (s_filt_curr >= g_pa_cfg.current_trip_a);
     bool tmp_warn = (s_filt_temp >= (float)g_pa_cfg.temp_warn_c10);
     bool tmp_trip = (s_filt_temp >= (float)g_pa_cfg.temp_trip_c10);
+    /* NTC hở/chập giữa lúc TX: nhiệt độ đọc được vô nghĩa → coi như quá nhiệt
+     * (TX mới đã bị chặn ở csdr_apply_tx). */
+    if (g_sdr.pa_watts > 0U && g_sdr.tx_mode && g_analog.ntc_fault) tmp_trip = true;
     /* SWR mismatch is the expected, intentional condition while TUNE is
      * active (the whole point is adjusting the ATU into a bad match) — so
      * SWR alone must not foldback/trip during TUNE.  OC and thermal limits

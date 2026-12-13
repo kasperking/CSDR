@@ -99,7 +99,9 @@ SDR_State_t g_sdr = {
   .digi_gain     = 70,
   .tx_power      = 100,
   .pa_watts      = 0,
-  .pa_oc_limit_idx = 100U,     /* 10.0A default (stored ×10) */
+  .pa_bias_src   = PA_BIAS_SRC_DEFAULT,   /* DAC: trimmer path DNP on PA_PCB */
+  .pa_oc_limit_idx = PA_OC_LIMIT_DEFAULT_IDX, /* 6.0A default (stored ×10): 2×RD16HHF1 20 W ≈ 3–3.5 A,
+                                  Id max 5 A/con — 10 A cũ = đúng giới hạn tuyệt đối */
   .pwr_scale     = 100U,       /* FWD power cal ×1.00 (no scaling) */
   .tx_audio_low_hz  = 200U,
   .tx_audio_high_hz = 2800U,
@@ -244,6 +246,11 @@ static void csdr_tune_stop(void);
 /* G6K-2F operate time ≤ 3 ms (+ bounce): head start for an LPF relay that
  * changed on key-down (split across LPF groups) before T/R closes. */
 #define LPF_SWITCH_SETTLE_MS 5U
+/* K300 T/R relay (G6K-2F-Y: operate ≤ 3 ms + bounce).  Every RX→TX key-down
+ * holds drive at zero this long so RF never reaches K300 while its contacts
+ * fly (PA would see an open load and the contacts would hot-switch).
+ * Review PA_PCB GĐ7 2026-12-13. */
+#define TR_RELAY_SETTLE_MS   6U
 static bool     s_rf_gate_pending  = false;
 static uint32_t s_rf_gate_tick     = 0U;
 /* Keying-gate length for the current key-down: ext_pa_delay_ms, stretched to
@@ -439,7 +446,8 @@ static void csdr_save_settings(void)
   fs.ext_pa_on      = g_sdr.ext_pa_on ? 1U : 0U;
   fs.ext_pa_delay_p1 = (uint8_t)(g_sdr.ext_pa_delay_ms + 1U); /* ms+1: 0 = old blob */
   fs.ext_pa_drv      = g_sdr.ext_pa_max_drive;
-  fs.pa_bias_src     = g_sdr.pa_bias_src;
+  fs.pa_bias_src     = (g_sdr.pa_bias_src == PA_BIAS_SRC_DAC) ? PA_BIAS_SRC_EE_DAC
+                                                             : PA_BIAS_SRC_EE_FIXED;
   fs.pa_bias1_p1     = (uint8_t)(g_sdr.pa_bias1 + 1U);  /* level+1: 0 = old blob */
   fs.pa_bias2_p1     = (uint8_t)(g_sdr.pa_bias2 + 1U);
   fs.pa_idq_t10      = (uint8_t)(g_sdr.pa_idq_ma / 10U);
@@ -590,8 +598,11 @@ void CSDR_Init(void)
                                ? (uint8_t)(fs.ext_pa_delay_p1 - 1U) : 25U;
       g_sdr.ext_pa_max_drive = (fs.ext_pa_drv >= 5U && fs.ext_pa_drv <= 100U)
                                ? fs.ext_pa_drv : 50U;
-      /* PA bias: carved từ si5351_cal tail — 0 = blob cũ → FIXED/level 0 */
-      g_sdr.pa_bias_src = (fs.pa_bias_src == 1U) ? 1U : 0U;
+      /* PA bias: carved từ si5351_cal tail — 1 = DAC, 2 = FIXED, 0 = blob cũ
+       * → PA_BIAS_SRC_DEFAULT (DAC: trimmer DNP trên PA_PCB), level 0 */
+      g_sdr.pa_bias_src = (fs.pa_bias_src == PA_BIAS_SRC_EE_DAC)   ? (uint8_t)PA_BIAS_SRC_DAC
+                        : (fs.pa_bias_src == PA_BIAS_SRC_EE_FIXED) ? (uint8_t)PA_BIAS_SRC_FIXED
+                        : (uint8_t)PA_BIAS_SRC_DEFAULT;
       g_sdr.pa_bias1    = (fs.pa_bias1_p1 >= 1U && fs.pa_bias1_p1 <= 201U)
                           ? (uint8_t)(fs.pa_bias1_p1 - 1U) : 0U;
       g_sdr.pa_bias2    = (fs.pa_bias2_p1 >= 1U && fs.pa_bias2_p1 <= 201U)
@@ -607,7 +618,7 @@ void CSDR_Init(void)
       g_sdr.tx_power        = fs.tx_power ? fs.tx_power : 100U; /* default 100 for old EEPROM */
       g_sdr.pa_watts        = fs.pa_watts;
       g_sdr.pa_oc_limit_idx = (fs.pa_oc_limit_idx >= 10U && fs.pa_oc_limit_idx <= 200U)
-                               ? fs.pa_oc_limit_idx : 100U;
+                               ? fs.pa_oc_limit_idx : PA_OC_LIMIT_DEFAULT_IDX;
       /* 0 = blob saved by pre-pwr_scale firmware (field was zeroed padding) */
       g_sdr.pwr_scale       = (fs.pwr_scale >= 50U && fs.pwr_scale <= 200U)
                                ? fs.pwr_scale : 100U;
@@ -1273,6 +1284,10 @@ void CSDR_PrepareShutdown(void)
   /* SWR scan keys T/R directly without touching tx_mode — drop it regardless
    * (a no-op when already in RX). */
   HAL_GPIO_WritePin(T_R_SW_GPIO_Port, T_R_SW_Pin, GPIO_PIN_RESET);
+  /* The deferred csdr_finish_rx_hw never runs during this blocking sequence,
+   * so kill PA bias here: Q6 turns off slowly (R123 30k × C61 1 µF ≈ 30 ms
+   * through its linear region) — keep the PA drawing no idle current then. */
+  PA_Bias_SetEnable(false);
 
   csdr_save_settings();
   /* Save is asynchronous (Flash_SaveSettingsAsync) and the animation below
@@ -2058,14 +2073,17 @@ void CSDR_Loop(void)
   /* Auto-cal Idq: bơm máy trạng thái; khi xong commit mức mới + arm save.
    * Kết quả in ra dòng INFO (CW text) — decoder sẽ ghi đè sau. */
   PA_BiasCal_Tick();
-  { uint8_t _lvl;
-    uint8_t _st = PA_BiasCal_Poll(&_lvl);
+  { uint8_t _lvl_a, _lvl_b; uint16_t _ma;
+    uint8_t _st = PA_BiasCal_Poll(&_lvl_a, &_lvl_b, &_ma);
     if (_st == 1U) {
-      g_sdr.pa_bias1 = _lvl;
+      /* Cả hai nửa push-pull (A=Q302, B=Q301) — xem pa_bias.h */
+      g_sdr.pa_bias1 = _lvl_a;
+      g_sdr.pa_bias2 = _lvl_b;
       PA_Bias_Configure(g_sdr.pa_bias_src, g_sdr.pa_bias1, g_sdr.pa_bias2);
       s_freq_save_tick = HAL_GetTick();  /* arm debounced save */
-      char _msg[28];
-      snprintf(_msg, sizeof(_msg), "IDQ CAL OK: BIAS1=%u", (unsigned)_lvl);
+      char _msg[40];
+      snprintf(_msg, sizeof(_msg), "IDQ OK %umA B1=%u B2=%u",
+               (unsigned)_ma, (unsigned)_lvl_a, (unsigned)_lvl_b);
       SDR_UI_DrawCWText(_msg);
       g_sdr.display_dirty |= DIRTY_ALL;
     } else if (_st == 2U) {
@@ -4064,6 +4082,14 @@ static void csdr_apply_tx(void)
     if (s_tx_freq_override == 0U) SDR_UI_DrawCWText("TX BLOCKED: INA226 FAULT");
     g_sdr.display_dirty |= DIRTY_ALL;
   }
+  /* NTC hở/chập → bảo vệ nhiệt mù (hở đọc ~−40 °C, chập → fallback 25 °C).
+   * Cùng chính sách chặn TX MỚI như INA226; TX đang chạy do pa_protect trip. */
+  if (g_sdr.tx_mode && !s_tx_applied && pa_fitted && g_analog.ntc_fault) {
+    g_sdr.tx_mode = false;
+    csdr_clear_tune_flags();
+    if (s_tx_freq_override == 0U) SDR_UI_DrawCWText("TX BLOCKED: NTC FAULT");
+    g_sdr.display_dirty |= DIRTY_ALL;
+  }
 
   /* Out-of-band TX limit (MARS/CAP-style).  TX carrier = split→VFO-B else the
    * operating frequency (marker-track/AM both hop the LO to freq_hz on TX).
@@ -4169,6 +4195,9 @@ static void csdr_apply_tx(void)
        * zero until the moved relay has closed, so no RF reaches it in flight. */
       if (atu_moved || atu_pre_moved) relay_settle_ms = ATU_SETTLE_MS;
       else if (lpf_moved)             relay_settle_ms = LPF_SWITCH_SETTLE_MS;
+      /* T/R itself closes on every key-down from RX (a re-key inside the
+       * release drain takes the branch above and never gets here). */
+      if (relay_settle_ms < TR_RELAY_SETTLE_MS) relay_settle_ms = TR_RELAY_SETTLE_MS;
       /* Retune LO to the TX frequency before gating RF:
        * split → TX VFO (inactive slot); marker-track → freq_hz (RX had the
        * LO parked at freq_hz − marker_offset; marker/view stay untouched);

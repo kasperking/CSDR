@@ -332,8 +332,8 @@ Keeps QSD/QSE off the exact receive frequency → suppresses LO self-reception a
 
 ### Band-Pass Filter (BPF) — 4× SN74CBT3253 dual 4:1 FET mux via 74AHC595
 
-Two banks of chip pairs bracket the seven LC filters (bank A: U8 QSD-side +
-U10 ant-side; bank B: U9 QSD-side + U11 ant-side).  Side 1 (1A/1B1..1B4) is
+Two banks of chip pairs bracket the seven LC filters (bank A: U12 QSD-side +
+U14 ant-side; bank B: U13 QSD-side + U15 ant-side).  Side 1 (1A/1B1..1B4) is
 the RX path, side 2 (2A/2B1..2B4) is the TX path; S0/S1 select the filter
 within the enabled bank for both sides at once.
 
@@ -360,16 +360,31 @@ Exactly one OE bit LOW at any time (two at once would join TX/RX paths or
 bank A/B).  `BPF_Set()` shifts an all-off word, then the target word
 (break-before-make).
 
-| ch | Bank | S1:S0 | Passband | Bands |
-|----|------|-------|----------|-------|
-| 0 | A | 00 | 1.5–2.5 MHz | 160 m |
-| 1 | A | 01 | 2.4–4.5 MHz | 80 m |
-| 2 | A | 10 | 4.6–7.5 MHz | 60/40 m |
-| 3 | A | 11 | 7.5–12.3 MHz | 30 m |
-| 4 | B | 00 | 11–14.8 MHz | 20 m |
-| 5 | B | 01 | 13.8–22.1 MHz | 17 m |
-| 6 | B | 10 | 19–32 MHz | 15/12/10 m |
-| 7 | B | 11 | *(not populated)* | — |
+FST3253 selects B1 for S1:S0 = 00 … B4 for 11, but the PCB wires the band
+nets in reverse (U12/U14: 1B4 = IN_B1 … 1B1 = IN_B4; U13/U15: 1B4 = IN_B7,
+1B2 = IN_B5, 1B1 open), so the `bpf_filter_t` codes are not sequential
+(remapped 2026-12-10; before that 20 m selected the open pin).
+
+Each filter (BPF schematic page) is the same 8-element ladder, symmetric:
+`port – Ls – [Ca] – Cs – [Lm ∥ Cm] – Cs – [Ca] – Ls – port` ([x] = shunt to
+GND).  L = TDK NLV32T-xxxJ-EF (1210, ±5 %), C = C0G 0603 ±5 %.  Values
+computed 2026-12-10 by numeric optimisation with 50 Ω ports, 5 Ω 3253 Ron
+and 12 pF switch capacitance per port, inductor Q 30 and self-resonance;
+the passband is the firmware switch range of `BPF_FilterForFreq()`.
+
+| Net | Code | Bank S1:S0 | Passband | Bands | Ls | Ca | Cs | Lm | Cm | IL in band | 3·f_lo rej. |
+|-----|------|-----------|----------|-------|----|----|----|----|----|-----------|-------------|
+| B1 | 3 | A 11 | 1.5–2.45 MHz | 160 m | 6.8 µH | 39 p | 1000 p | 2.2 µH | 3300 p | 1.6 dB | 27 dB |
+| B2 | 2 | A 10 | 2.45–4.55 MHz | 80 m | 3.3 µH | 12 p | 680 p | 1.5 µH | 1500 p | 1.5 dB | 19 dB |
+| B3 | 1 | A 01 | 4.55–7.5 MHz | 60/40 m | 2.2 µH | 180 p | 150 p | 3.9 µH | 22 p | 1.6 dB | 24 dB |
+| B4 | 0 | A 00 | 7.5–11.6 MHz | 30 m | 1.5 µH | 82 p | 120 p | 1.2 µH | 150 p | 1.7 dB | 30 dB |
+| B5 | 5 | B 01 | 11.6–14.8 MHz | 20 m | 1.2 µH | 82 p | 39 p | 1.8 µH | 27 p | 2.0 dB | 40 dB |
+| B6 | 6 | B 10 | 14.8–20.5 MHz | 17 m | 0.82 µH | 39 p | 56 p | 0.47 µH | 120 p | 1.8 dB | 36 dB |
+| B7 | 7 | B 11 | 20.5–32 MHz | 15/12/10 m | 0.56 µH | 15 p | 56 p | 0.22 µH | 150 p | 1.7–1.9 dB | 34 dB |
+| — | 4 | B 00 | *(B1 pins open)* | — | | | | | | | |
+
+IL includes ~0.8 dB from the two 3253 switches.  3·f_lo = third harmonic of
+the lowest frequency in the range (QSD 3rd-order response / QSE harmonics).
 
 ### Low-Pass Filter (LPF) — 74HC238 3-to-8 decoder
 
@@ -489,6 +504,14 @@ Frame must be **37 data characters** before `;` (38 total). Hamlib 4.7.1 `kenwoo
 | SWR ADC | PA1 → ADC1_INP17 (fwd), PA2 → ADC2_INP14 (ref) |
 
 **SWR formula:** `SWR = (Vfor + Vref) / |Vfor − Vref|`, floor 1.0. Alarm: SWR >2.0.
+
+**PA_PCB review GĐ7 (2026-12-13):**
+- `PWR_BootGuard()` (end of MX_GPIO_Init_2): on POR/BOR, if PW is not held within 40 ms the latch is released — a DC hot-plug glitch (C61 holds Q6 gate at drain → Q6 conducts briefly) no longer powers the radio on. Reset flags are cleared there; a board without the latch stays up after 500 ms. `PWR_BOOT_REQUIRE_BUTTON 0` restores auto-on.
+- NTC sensor fault: ADC outside 650…63500 for 3 reads → `g_analog.ntc_fault` → new TX blocked ("TX BLOCKED: NTC FAULT"), live TX trips as over-temp, fan 100 %.
+- T/R relay settle: every RX→TX key-down holds drive at 0 for `TR_RELAY_SETTLE_MS` (6 ms, G6K operate ≤ 3 ms) via the keying gate.
+- OC default `PA_OC_LIMIT_DEFAULT_IDX` 60 = 6.0 A (warn 4.5 / trip 5.4); stored settings keep their value.
+- Bias source default DAC (`PA_BIAS_SRC_DEFAULT`; trimmer path DNP). EEPROM `pa_bias_src`: 1 = DAC, 2 = FIXED, 0 = old blob → default.
+- `CSDR_PrepareShutdown` drops PA_BIAS_EN before the power-off animation (Q6 turns off slowly, ~30 ms).
 
 ---
 

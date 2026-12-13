@@ -145,6 +145,28 @@ void PWR_Init(void)
   /* USER CODE END PWR_Init_0 */
 }
 
+void PWR_BootGuard(void)
+{
+  /* USER CODE BEGIN PWR_BootGuard_0 */
+#if PWR_BOOT_REQUIRE_BUTTON
+  bool por = (__HAL_RCC_GET_FLAG(RCC_FLAG_PORRST) != 0U) ||
+             (__HAL_RCC_GET_FLAG(RCC_FLAG_BORRST) != 0U);
+  __HAL_RCC_CLEAR_RESET_FLAGS();   /* reset mềm sau này không còn cờ POR */
+  if (!por) return;
+
+  uint32_t t0 = HAL_GetTick();
+  while ((HAL_GetTick() - t0) < PWR_BOOT_BTN_WINDOW_MS) {
+    if (HAL_GPIO_ReadPin(PW_GPIO_Port, PW_Pin) == GPIO_PIN_RESET) return;  /* bật bằng nút */
+  }
+  /* Không ai giữ nút: nhịp VIN do cắm nguồn nóng → nhả chốt, nguồn tắt. */
+  HAL_GPIO_WritePin(PW_HOLD_GPIO_Port, PW_HOLD_Pin, GPIO_PIN_RESET);
+  HAL_Delay(PWR_BOOT_RELEASE_WAIT_MS);
+  /* Vẫn còn sống → board không có mạch chốt (dev board / nguồn USB): chạy tiếp. */
+  HAL_GPIO_WritePin(PW_HOLD_GPIO_Port, PW_HOLD_Pin, GPIO_PIN_SET);
+#endif
+  /* USER CODE END PWR_BootGuard_0 */
+}
+
 void PWR_Hold(void)
 {
   /* USER CODE BEGIN PWR_Hold_0 */
@@ -360,6 +382,14 @@ void Analog_Update(void)
   g_analog.adc_ntc   = Analog_ReadNTC_Raw();
   g_analog.temp_c    = Analog_NTC_to_Temp_C10(g_analog.adc_ntc);
   g_analog.temp_alarm = (g_analog.temp_c >= 700);  /* 70.0°C */
+  { /* NTC hở/chập: hở đọc ~−40 °C, chập đọc 0 → fallback 25 °C — cả hai
+     * làm bảo vệ nhiệt mù.  Debounce để một mẫu nhiễu không chặn TX. */
+    static uint8_t s_ntc_bad = 0U;
+    bool bad = (g_analog.adc_ntc < NTC_ADC_FAULT_LO) || (g_analog.adc_ntc > NTC_ADC_FAULT_HI);
+    if (bad) { if (s_ntc_bad < NTC_FAULT_DEBOUNCE) s_ntc_bad++; }
+    else     { s_ntc_bad = 0U; }
+    g_analog.ntc_fault = (s_ntc_bad >= NTC_FAULT_DEBOUNCE);
+  }
 
   /* Supply voltage (qua voltage divider 1:4) */
   g_analog.adc_voltage  = Analog_ReadVoltage_Raw();
@@ -454,7 +484,9 @@ void Fan_Update(int16_t temp_c10)
   int16_t t_start = (int16_t)(FAN_TEMP_START_C * 10);
   int16_t t_full  = (int16_t)(FAN_TEMP_FULL_C  * 10);
 
-  if (temp_c10 < t_start) {
+  if (g_analog.ntc_fault) {
+    Fan_SetPercent(100U);   /* không biết nhiệt độ → làm mát tối đa */
+  } else if (temp_c10 < t_start) {
     Fan_SetPercent(0U);
   } else if (temp_c10 >= t_full) {
     Fan_SetPercent(100U);

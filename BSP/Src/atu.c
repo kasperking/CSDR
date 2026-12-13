@@ -169,16 +169,18 @@ static bool     s_word_valid;
  * so word bit n<8 lands on U500 DRAINn and bits 8..15 on U501 DRAIN(n-8).
  *   U500: D0 RL2  D1 RL0  D2 RL1  D3 RL3  D4 RL4  D5 RL6  D6 RL5  D7 RL7
  *   U501: D0 RL11 D1 RL8  D2 RL9  D3 RL10 D4 RL12 D5 RL13 D6 RL14 D7 RL15
- * Relay per RL net:
- *   RL0 K516  RL1 K514  RL2 K509  RL3 K515  RL4 K510  RL5 K511  RL6 K513
- *   RL7 K512  RL8 K502  RL9 K501  RL10 K503 RL11 K508 RL12 K507 RL13 K505
- *   RL14 K504 RL15 K506
+ * Relay per RL net (U501 side re-mapped 2026-12-12 so every U501 coil
+ * trace is planar: 1 via each, K503 3 vias; U500 side K510/K512/K513
+ * re-labelled on the PA board 2026-12-12):
+ *   RL0 K516  RL1 K514  RL2 K509  RL3 K515  RL4 K513  RL5 K511  RL6 K512
+ *   RL7 K510  RL8 K508  RL9 K502  RL10 K507 RL11 K501 RL12 K506 RL13 K505
+ *   RL14 K504 RL15 K503
  * Index = logical bit (atu.h map: K501..K516 = bit0..bit15), value = bit
  * position in the 16-bit word handed to CtlBus_Shift.  s_word_shadow stays
  * LOGICAL; only the wire format is permuted. */
 static const uint8_t k_atu_phys_bit[16] = {
-  10U,  9U, 11U, 14U, 13U, 15U, 12U,  8U,   /* K501..K508 (L1..L7, C-side) */
-   0U,  4U,  6U,  7U,  5U,  2U,  3U,  1U    /* K509..K516 (C1..C7, BYPASS) */
+   8U, 10U, 15U, 14U, 13U, 12U, 11U,  9U,   /* K501..K508 (L1..L7, C-side) */
+   0U,  7U,  6U,  5U,  4U,  2U,  3U,  1U    /* K509..K516 (C1..C7, BYPASS) */
 };
 
 static uint16_t atu_to_phys(uint16_t logical)

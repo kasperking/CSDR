@@ -41,6 +41,22 @@ void PWR_Shutdown(void);                 /* Tắt nguồn mềm                 
 bool PWR_IsHeld(void);                   /* Kiểm tra PW đang HIGH              */
 void PWR_Poll(void);                     /* Gọi mỗi 100ms: kiểm tra nút tắt   */
 
+/* Chống tự bật khi cắm nguồn DC (review PA_PCB GĐ7, 2026-12-13).
+ * Lúc cắm XT30, C61 (G–D của Q6 trên PA board) giữ gate theo drain = 0 V nên
+ * Q6 tự dẫn một nhịp, VIN lên ~10 V vài chục ms → MCU kịp boot và MX_GPIO_Init
+ * chốt PW_HOLD.  PWR_BootGuard() (gọi ngay sau khi chốt PW_HOLD) : nếu là
+ * power-on reset (POR/BOR) mà nút PW KHÔNG được giữ trong cửa sổ
+ * PWR_BOOT_BTN_WINDOW_MS → nhả PW_HOLD.  Reset mềm/IWDG/NRST/DFU không bị ảnh
+ * hưởng (cờ reset được xoá sau khi đọc).  Board không có mạch chốt (dev/USB)
+ * vẫn sống sau PWR_BOOT_RELEASE_WAIT_MS → chốt lại và chạy tiếp.
+ * Đặt PWR_BOOT_REQUIRE_BUTTON = 0 nếu MUỐN máy tự bật khi cắm nguồn. */
+#ifndef PWR_BOOT_REQUIRE_BUTTON
+#define PWR_BOOT_REQUIRE_BUTTON   1
+#endif
+#define PWR_BOOT_BTN_WINDOW_MS    40U
+#define PWR_BOOT_RELEASE_WAIT_MS  500U
+void PWR_BootGuard(void);
+
 /* ══════════════════════════════════════════════════════════
  *  SWR / ALC / VOLTAGE MEASUREMENT
  *
@@ -82,6 +98,7 @@ typedef struct {
   /* Flags */
   bool swr_alarm;            /* SWR > threshold       */
   bool temp_alarm;           /* Temp > 70°C           */
+  bool ntc_fault;            /* NTC hở/chập (ADC ngoài dải hợp lệ, đã debounce) */
   bool voltage_low;          /* Voltage < 11.5V       */
 } FSDR_Analog_t;
 
@@ -101,6 +118,14 @@ void Analog_Update(void);
 /* Peak-hold sampler for SWR FWD/REF (SSB): call every ~2 ms while TX;
  * Analog_Update uses the max-FWD pair of the window, else a single read. */
 void Analog_SwrPeakTick(void);
+
+/* NTC sensor-fault window (16-bit ADC, R_series 10k kéo lên, NTC 10k B3950 xuống
+ * GND).  −30 °C ≈ 62400, 150 °C ≈ 1280.  Ngoài [LO, HI] = hở (> ~−40 °C) hoặc
+ * chập (< ~100 Ω, > ~180 °C) → bảo vệ nhiệt mù → chặn TX + quạt 100 %.
+ * Debounce NTC_FAULT_DEBOUNCE lần đọc liên tiếp (Analog_Update 100 ms). */
+#define NTC_ADC_FAULT_LO      650U
+#define NTC_ADC_FAULT_HI      63500U
+#define NTC_FAULT_DEBOUNCE    3U
 
 /* Individual reads */
 uint16_t Analog_ReadNTC_Raw(void);

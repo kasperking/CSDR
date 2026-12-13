@@ -199,35 +199,44 @@ bool PA_Bias_Settled(void)
 }
 
 /* ═══════════════════════════════════════════════════════════════════════════
- *  Auto-cal Idq closed-loop — kênh A (Bias 1, tầng final)
+ *  Auto-cal Idq closed-loop — cả hai nửa push-pull (kênh A rồi kênh B)
  *
  *  Chạy toàn bộ trong main-loop (CSDR_Loop → PA_BiasCal_Tick).  TX được key
  *  qua CSDR_RequestTX với drive=0 (csdr_apply_tx ép RF zero khi Active).
  *  Trong lúc cal máy này ghi DAC trực tiếp — PA_Bias_Tick/OnTxStart đứng
  *  ngoài (armed không set), nên bù nhiệt không can thiệp giữa chừng; mức
  *  lưu cuối được quy về 25 °C bằng cách trừ comp tại nhiệt lúc cal.
+ *
+ *  Mỗi kênh được dò khi kênh kia = 0, tới Idq/2 trên dòng nền đo ngay
+ *  trước đó (nền đo lại trước kênh B để bám nhiệt/driver trôi).  Cuối cùng
+ *  VERIFY bật cả hai và đo Idq tổng — chỉ để báo + chặn quá dòng, không
+ *  hiệu chỉnh thêm (hai nửa cùng tản nhiệt, tổng ≈ tổng hai nửa).
  * ═══════════════════════════════════════════════════════════════════════════ */
 
 #define BCAL_SETTLE_TX_MS    200U   /* relay + keying gate + INA ổn định     */
-#define BCAL_BASE_PERIOD_MS   20U   /* nhịp lấy mẫu baseline                 */
+#define BCAL_BASE_PERIOD_MS   20U   /* nhịp lấy mẫu baseline / verify        */
 #define BCAL_BASE_SAMPLES      4U
 #define BCAL_COARSE_MS        30U   /* nhịp bước thô                         */
 #define BCAL_COARSE_CODE      20U   /* ≈25 mV gate/bước                      */
 #define BCAL_FINE_MS          25U
 #define BCAL_FINE_CODE         5U   /* ≈6 mV gate/bước                       */
-#define BCAL_TIMEOUT_MS    10000U
+#define BCAL_VERIFY_SETTLE_MS 100U  /* cả hai kênh lên → chờ trước khi đo    */
+#define BCAL_TIMEOUT_MS    20000U   /* 2 lượt quét (mỗi lượt ≤ ~6 s thang đủ) */
 
 enum { BCAL_IDLE = 0, BCAL_KEYING, BCAL_BASELINE, BCAL_COARSE,
-       BCAL_FINE, BCAL_RESULT_OK, BCAL_RESULT_FAIL };
+       BCAL_FINE, BCAL_VERIFY, BCAL_RESULT_OK, BCAL_RESULT_FAIL };
 
 static struct {
   uint8_t  state;
-  uint16_t code;         /* mã DAC A hiện tại của máy cal            */
-  uint16_t idq_ma;       /* đích                                     */
-  float    i_base;       /* dòng nền (A) — gồm Idq driver (kênh B)   */
+  uint8_t  ch;           /* kênh đang dò: 0 = A, 1 = B               */
+  uint16_t code;         /* mã DAC hiện tại của kênh đang dò         */
+  uint16_t res_code[2];  /* mã đạt Idq/2 của từng kênh               */
+  uint16_t idq_ma;       /* đích TỔNG của cặp                        */
+  float    i_base;       /* dòng nền (A) — Idq driver + mạch phụ     */
   float    i_acc;
   uint8_t  n_acc;
-  uint8_t  result_lvl;
+  uint8_t  result_lvl[2];
+  uint16_t result_ma;    /* Idq tổng đo ở VERIFY                     */
   uint32_t t_start, t_step;
 } s_cal;
 
@@ -236,6 +245,26 @@ static void bcal_abort(void)
   bias_force_zero();
   CSDR_RequestTX(false);
   s_cal.state = BCAL_RESULT_FAIL;
+}
+
+/* Bắt đầu một lượt đo nền: kênh đang dò phải đã về 0 trước khi gọi. */
+static void bcal_begin_baseline(uint32_t now)
+{
+  s_cal.i_acc  = 0.0f;
+  s_cal.n_acc  = 0U;
+  s_cal.code   = 0U;
+  s_cal.state  = BCAL_BASELINE;
+  s_cal.t_step = now;
+}
+
+/* Quy mã DAC lúc cal về mức 0..200 tại 25 °C (Tick cộng lại comp(T)). */
+static uint8_t bcal_code_to_level(uint16_t code)
+{
+  int32_t base_code = (int32_t)code - (int32_t)bias_temp_comp_codes();
+  if (base_code < 0) base_code = 0;
+  int32_t lvl = (base_code * (int32_t)PA_BIAS_LEVEL_MAX + 2047) / 4095;
+  if (lvl > (int32_t)PA_BIAS_LEVEL_MAX) lvl = (int32_t)PA_BIAS_LEVEL_MAX;
+  return (uint8_t)lvl;
 }
 
 bool PA_BiasCal_Active(void)
@@ -252,14 +281,17 @@ bool PA_BiasCal_Start(uint16_t idq_target_ma)
   if (!g_pa_oc.ina_ok || g_pa_oc.fault_pending) return false;
   if (g_sdr.tx_mode)                        return false;
 
-  s_cal.idq_ma  = (idq_target_ma >= 50U) ? idq_target_ma : 500U;
-  s_cal.code    = 0U;
-  s_cal.i_acc   = 0.0f;
-  s_cal.n_acc   = 0U;
-  s_cal.t_start = HAL_GetTick();
-  s_cal.t_step  = s_cal.t_start;
-  s_cal.state   = BCAL_KEYING;    /* Active TRƯỚC RequestTX: OnTxStart bỏ qua,
-                                     csdr_apply_tx ép drive=0 ngay từ frame đầu */
+  s_cal.idq_ma      = (idq_target_ma >= 50U) ? idq_target_ma : 500U;
+  s_cal.ch          = 0U;
+  s_cal.code        = 0U;
+  s_cal.res_code[0] = 0U;
+  s_cal.res_code[1] = 0U;
+  s_cal.i_acc       = 0.0f;
+  s_cal.n_acc       = 0U;
+  s_cal.t_start     = HAL_GetTick();
+  s_cal.t_step      = s_cal.t_start;
+  s_cal.state       = BCAL_KEYING; /* Active TRƯỚC RequestTX: OnTxStart bỏ qua,
+                                      csdr_apply_tx ép drive=0 ngay từ frame đầu */
   CSDR_RequestTX(true);
   return true;
 }
@@ -278,19 +310,19 @@ void PA_BiasCal_Tick(void)
     return;
   }
 
-  float tgt_a  = (float)s_cal.idq_ma * 0.001f;
+  float tot_a  = (float)s_cal.idq_ma * 0.001f;   /* đích tổng của cặp   */
+  float tgt_a  = 0.5f * tot_a;                   /* đích mỗi nửa        */
   float oc_cap = g_pa_oc.limit_a * 0.8f;
+  uint8_t ch   = s_cal.ch;
 
   switch (s_cal.state) {
 
   case BCAL_KEYING:
     if ((now - s_cal.t_step) < BCAL_SETTLE_TX_MS) return;
-    /* Driver (kênh B) lên mức cấu hình — dòng của nó nằm trong baseline;
-     * final (kênh A) giữ 0. */
-    bias_dac_write(1U, bias_level_to_code(g_pa_bias.level[1]));
+    /* Cả hai nửa về 0 — nền chỉ còn driver (trimmer) + mạch phụ. */
     bias_dac_write(0U, 0U);
-    s_cal.state  = BCAL_BASELINE;
-    s_cal.t_step = now;
+    bias_dac_write(1U, 0U);
+    bcal_begin_baseline(now);
     return;
 
   case BCAL_BASELINE:
@@ -299,6 +331,7 @@ void PA_BiasCal_Tick(void)
     s_cal.i_acc += PA_OC_ReadCurrent();
     if (++s_cal.n_acc < BCAL_BASE_SAMPLES) return;
     s_cal.i_base = s_cal.i_acc / (float)BCAL_BASE_SAMPLES;
+    if (s_cal.i_base >= oc_cap) { bcal_abort(); return; }  /* nền đã quá cao */
     s_cal.state  = BCAL_COARSE;
     return;
 
@@ -313,14 +346,14 @@ void PA_BiasCal_Tick(void)
       /* Vượt đích bằng bước thô — lùi 3 bước rồi dò mịn lên lại */
       uint16_t back = 3U * BCAL_COARSE_CODE;
       s_cal.code   = (s_cal.code > back) ? (uint16_t)(s_cal.code - back) : 0U;
-      bias_dac_write(0U, s_cal.code);
+      bias_dac_write(ch, s_cal.code);
       s_cal.state  = BCAL_FINE;
       return;
     }
     if (s_cal.code >= 4095U) { bcal_abort(); return; }  /* hết thang — PA vắng? */
     s_cal.code = (uint16_t)((s_cal.code + BCAL_COARSE_CODE > 4095U)
                             ? 4095U : s_cal.code + BCAL_COARSE_CODE);
-    bias_dac_write(0U, s_cal.code);
+    bias_dac_write(ch, s_cal.code);
     return;
   }
 
@@ -330,21 +363,48 @@ void PA_BiasCal_Tick(void)
     float idq = PA_OC_ReadCurrent() - s_cal.i_base;
     if (idq >= 2.0f * tgt_a || (s_cal.i_base + idq) >= oc_cap) { bcal_abort(); return; }
     if (idq >= tgt_a) {
-      /* Đạt đích — quy mức về 25 °C: code lưu = code hiện tại − comp(T_cal),
-       * để Tick cộng lại comp(T) ở mọi nhiệt vẫn ra đúng Idq này. */
-      int32_t base_code = (int32_t)s_cal.code - (int32_t)bias_temp_comp_codes();
-      if (base_code < 0) base_code = 0;
-      int32_t lvl = (base_code * (int32_t)PA_BIAS_LEVEL_MAX + 2047) / 4095;
-      if (lvl > (int32_t)PA_BIAS_LEVEL_MAX) lvl = (int32_t)PA_BIAS_LEVEL_MAX;
-      s_cal.result_lvl = (uint8_t)lvl;
-      CSDR_RequestTX(false);   /* finish_rx_hw → OnRxFinish hạ DAC về 0 */
-      s_cal.state = BCAL_RESULT_OK;
+      s_cal.res_code[ch] = s_cal.code;
+      bias_dac_write(ch, 0U);          /* nửa này về 0 trước khi dò nửa kia */
+      if (ch == 0U) {
+        s_cal.ch = 1U;
+        bcal_begin_baseline(now);      /* nền đo lại: bám nhiệt/driver trôi */
+        return;
+      }
+      /* Cả hai nửa xong → bật cả hai, đo Idq tổng. */
+      bias_dac_write(0U, s_cal.res_code[0]);
+      bias_dac_write(1U, s_cal.res_code[1]);
+      s_cal.i_acc  = 0.0f;
+      s_cal.n_acc  = 0U;
+      s_cal.state  = BCAL_VERIFY;
+      s_cal.t_step = now + BCAL_VERIFY_SETTLE_MS - BCAL_BASE_PERIOD_MS;
       return;
     }
     if (s_cal.code >= 4095U) { bcal_abort(); return; }
     s_cal.code = (uint16_t)((s_cal.code + BCAL_FINE_CODE > 4095U)
                             ? 4095U : s_cal.code + BCAL_FINE_CODE);
-    bias_dac_write(0U, s_cal.code);
+    bias_dac_write(ch, s_cal.code);
+    return;
+  }
+
+  case BCAL_VERIFY: {
+    if ((int32_t)(now - s_cal.t_step) < (int32_t)BCAL_BASE_PERIOD_MS) return;
+    s_cal.t_step = now;
+    float i_now = PA_OC_ReadCurrent();
+    if ((i_now - s_cal.i_base) >= 2.0f * tot_a || i_now >= oc_cap) {
+      bcal_abort();
+      return;
+    }
+    s_cal.i_acc += i_now;
+    if (++s_cal.n_acc < BCAL_BASE_SAMPLES) return;
+    float idq_tot = s_cal.i_acc / (float)BCAL_BASE_SAMPLES - s_cal.i_base;
+    if (idq_tot < 0.0f) idq_tot = 0.0f;
+    s_cal.result_ma     = (uint16_t)(idq_tot * 1000.0f + 0.5f);
+    /* Quy mức về 25 °C: code lưu = code hiện tại − comp(T_cal), để Tick
+     * cộng lại comp(T) ở mọi nhiệt vẫn ra đúng Idq này. */
+    s_cal.result_lvl[0] = bcal_code_to_level(s_cal.res_code[0]);
+    s_cal.result_lvl[1] = bcal_code_to_level(s_cal.res_code[1]);
+    CSDR_RequestTX(false);   /* finish_rx_hw → OnRxFinish hạ DAC về 0 */
+    s_cal.state = BCAL_RESULT_OK;
     return;
   }
 
@@ -353,11 +413,14 @@ void PA_BiasCal_Tick(void)
   }
 }
 
-uint8_t PA_BiasCal_Poll(uint8_t *level_out)
+uint8_t PA_BiasCal_Poll(uint8_t *level_a, uint8_t *level_b,
+                        uint16_t *idq_total_ma)
 {
   if (s_cal.state == BCAL_RESULT_OK) {
     s_cal.state = BCAL_IDLE;
-    if (level_out) *level_out = s_cal.result_lvl;
+    if (level_a)      *level_a      = s_cal.result_lvl[0];
+    if (level_b)      *level_b      = s_cal.result_lvl[1];
+    if (idq_total_ma) *idq_total_ma = s_cal.result_ma;
     return 1U;
   }
   if (s_cal.state == BCAL_RESULT_FAIL) {

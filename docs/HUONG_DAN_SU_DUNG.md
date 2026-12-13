@@ -113,7 +113,7 @@ Ghi chú chung:
 
 ## 3. Bật / tắt máy
 
-- **Bật máy**: nhấn phím PW — nguồn tự giữ (latch), máy chạy tự-kiểm tra phần cứng (self-test) khi khởi động rồi vào màn hình chính. Lần nhấn bật máy này **không** làm bật ô F và **không** làm máy tắt lại dù bạn giữ PW lâu — máy chỉ bắt đầu theo dõi phím PW sau khi bạn đã nhả nó ra lần đầu.
+- **Bật máy**: nhấn phím PW — nguồn tự giữ (latch), máy chạy tự-kiểm tra phần cứng (self-test) khi khởi động rồi vào màn hình chính. Lần nhấn bật máy này **không** làm bật ô F và **không** làm máy tắt lại dù bạn giữ PW lâu — máy chỉ bắt đầu theo dõi phím PW sau khi bạn đã nhả nó ra lần đầu. Cắm dây nguồn DC vào máy **không** tự bật máy — phải nhấn PW (giữ tới khi màn hình sáng).
 - **Tắt máy**: **giữ phím PW hơn 3 giây**. Màn hình hiện "POWERING OFF…", máy tự lưu toàn bộ cài đặt rồi cắt nguồn an toàn. **Không rút nguồn đột ngột** khi máy đang ghi cài đặt (xem mục 18).
 - Giữ PW để tắt máy dùng được ở **mọi màn hình**, kể cả các màn hình toàn màn hình (Calibration, FT8, SWR Scan, Terms, mở khóa TX). Nếu máy đang phát (FT8 đang TX, SWR Scan đang quét, TUNE…), máy **ngắt phát trước** rồi mới lưu cài đặt và tắt nguồn.
 - Nhấn nhanh PW (không giữ) **không** tắt máy — đó là thao tác bật/tắt lớp chức năng F (mục 1.1).
@@ -295,9 +295,9 @@ Chi tiết nhóm con **PA** (System → PA):
 | PA Drive Max | 5–100% | Giới hạn trần drive khi dùng ampli ngoài |
 | External ALC | OFF/ON | Nhận điện áp ALC phản hồi từ ampli ngoài để tự hạ drive tránh quá kích |
 | Bias Source | FIXED/DAC | Phân cực PA: biến trở cố định hay DAC điều khiển được (MCP4822) |
-| Bias 1 / Bias 2 | 0–200 | Mức DAC phân cực từng sò/tầng (chỉ có tác dụng khi Bias Source = DAC) |
-| Idq Target | 50–2000 mA | Dòng tĩnh mục tiêu cho auto-cal vòng kín (cần cảm biến INA226) |
-| Bias Calibration | action | Chạy tự động cân dòng tĩnh Idq theo Idq Target |
+| Bias 1 / Bias 2 | 0–200 | Mức DAC phân cực hai nửa push-pull tầng cuối (Bias 1 = Q302, Bias 2 = Q301); driver chỉnh bằng biến trở RV300. Chỉ có tác dụng khi Bias Source = DAC |
+| Idq Target | 50–2000 mA | Dòng tĩnh TỔNG của cặp sò cuối cho auto-cal vòng kín (mỗi sò được cân Idq/2; cần cảm biến INA226) |
+| Bias Calibration | action | Tự động cân Bias 1 rồi Bias 2 (mỗi sò Idq/2), sau đó đo Idq tổng và báo "IDQ OK …mA B1=… B2=…" |
 
 ---
 
@@ -396,7 +396,8 @@ Máy giám sát liên tục dòng điện, nhiệt độ, SWR khi TX và tự đ
 NORMAL → FOLDBACK (còn 75% → 50%) → LIMIT (còn 25%) → TRIP (cắt 0%, ngừng TX) → COOLDOWN → NORMAL
 ```
 
-- Ngưỡng mặc định: SWR cảnh báo 2.0 / cắt 4.0; nhiệt độ cảnh báo 75°C / cắt 90°C; dòng điện cảnh báo và cắt theo **OC Limit** đã hiệu chuẩn (Calibration → PA Hardware).
+- Ngưỡng mặc định: SWR cảnh báo 2.0 / cắt 4.0; nhiệt độ cảnh báo 75°C / cắt 90°C; dòng điện cảnh báo và cắt theo **OC Limit** đã hiệu chuẩn (Calibration → PA Hardware). OC Limit mặc định **6.0 A** (cảnh báo 75% = 4.5 A, cắt 90% = 5.4 A, ngắt cứng INA226 tại đúng 6.0 A) cho PA 20 W 2×RD16HHF1; máy đã lưu giá trị cũ (10.0 A) thì giữ nguyên — nên chỉnh tay về 6.0 A.
+- **TX BLOCKED: NTC FAULT** — cảm biến nhiệt PA hở hoặc chập (đọc ngoài dải −40…180 °C): máy chặn phát, quạt chạy 100%. Kiểm tra cáp PA và NTC RT200.
 - Khi vào **TRIP**, máy tự chuyển **COOLDOWN** và giữ TX khóa đến khi các thông số về dưới ngưỡng an toàn (~90% mức cảnh báo) rồi mới cho phát lại bình thường.
 - **External ALC** (nếu bật) giảm dần drive khi điện áp phản hồi từ ampli ngoài vượt 70%, không phụ thuộc state machine trên.
 - **Power ALC** (luôn chạy khi đã khai báo PA Power khác None) tự bù để công suất ra ăng-ten đúng bằng giá trị đặt ở RF Power, bù cả khi sụt áp nguồn hay đổi băng tần.

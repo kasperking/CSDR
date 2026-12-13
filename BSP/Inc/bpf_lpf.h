@@ -38,16 +38,22 @@
   *  two at once (would join TX/RX paths, or join bank A/B, through the
   *  filters). BPF_Set() enforces this with a break-before-make shift+latch.
   *
-  *  channel = (bank << 2) | (S1 << 1) | S0 — 7 of 8 populated, redesigned
-  *  2026-08-05 to give each band its own (or near-own) filter:
-  *   ch0  bank A S1=0 S0=0 — 1.5-2.5 MHz   (160m)
-  *   ch1  bank A S1=0 S0=1 — 2.4-4.5 MHz   (80m)
-  *   ch2  bank A S1=1 S0=0 — 4.6-7.5 MHz   (60m, 40m)
-  *   ch3  bank A S1=1 S0=1 — 7.5-12.3 MHz  (30m)
-  *   ch4  bank B S1=0 S0=0 — 11-14.8 MHz   (20m)
-  *   ch5  bank B S1=0 S0=1 — 13.8-22.1 MHz (17m)
-  *   ch6  bank B S1=1 S0=0 — 19-32 MHz     (15m, 12m, 10m)
-  *   ch7  bank B S1=1 S0=1 — not populated (spare)
+  *  code = (bank << 2) | (S1 << 1) | S0 — 7 of 8 populated.
+  *  FST3253 truth table: S1S0 = 00 → B1 (pin 6/10), 01 → B2, 10 → B3,
+  *  11 → B4 (pin 3/13).  On the PCB the filter nets run the OTHER way
+  *  (U12/U14: 1B4 = IN_B1 … 1B1 = IN_B4; U13/U15: 1B4 = IN_B7, 1B2 = IN_B5,
+  *  1B1 left open), so the codes are NOT sequential — 2026-12-10 remap,
+  *  before that 20m selected the open bank-B B1 pin and bank A ran reversed.
+  *  Filter values: BPF page, computed 2026-12-10 (passband = firmware
+  *  crossover range of BPF_FilterForFreq()):
+  *   IN_B1  code 3  bank A S1S0=11 — 1.5-2.45 MHz  (160m)
+  *   IN_B2  code 2  bank A S1S0=10 — 2.45-4.55 MHz (80m)
+  *   IN_B3  code 1  bank A S1S0=01 — 4.55-7.5 MHz  (60m, 40m)
+  *   IN_B4  code 0  bank A S1S0=00 — 7.5-11.6 MHz  (30m)
+  *   IN_B5  code 5  bank B S1S0=01 — 11.6-14.8 MHz (20m)
+  *   IN_B6  code 6  bank B S1S0=10 — 14.8-20.5 MHz (17m)
+  *   IN_B7  code 7  bank B S1S0=11 — 20.5-32 MHz   (15m, 12m, 10m)
+  *   —      code 4  bank B S1S0=00 — B1 pins open (spare, never selected)
   *
   *  ── LPF (74HC238 3-to-8 Decoder) ────────────────────────
   *  PC0 LPF_A0, PC1 LPF_A1, PB5 LPF_A2 – decoder address (A2:A1:A0)
@@ -112,16 +118,17 @@ static const uint32_t BAND_FREQ_MAX[BAND_COUNT] = {
 
 /* ── RF mode / filter enums ─────────────────────────────── */
 
-/* bpf_filter_t value = (bank << 2) | (S1 << 1) | S0 — see header comment
- * above for the full ch0-ch7 frequency table. ch7 not populated. */
+/* bpf_filter_t value = (bank << 2) | (S1 << 1) | S0 — NOT sequential, the
+ * PCB wires the mux B pins in reverse; see the header table above. Code 4
+ * (bank B, B1) is an open pin. */
 typedef enum {
-  BPF_160M   = 0U,   /* bankA ch0: S1=0 S0=0 — 1.5-2.5 MHz   (160m) */
-  BPF_80M    = 1U,   /* bankA ch1: S1=0 S0=1 — 2.4-4.5 MHz   (80m)  */
-  BPF_40M    = 2U,   /* bankA ch2: S1=1 S0=0 — 4.6-7.5 MHz   (60m, 40m) */
-  BPF_30M    = 3U,   /* bankA ch3: S1=1 S0=1 — 7.5-12.3 MHz  (30m)  */
-  BPF_20M    = 4U,   /* bankB ch0: S1=0 S0=0 — 11-14.8 MHz   (20m)  */
-  BPF_17M    = 5U,   /* bankB ch1: S1=0 S0=1 — 13.8-22.1 MHz (17m)  */
-  BPF_15_10M = 6U,   /* bankB ch2: S1=1 S0=0 — 19-32 MHz (15m, 12m, 10m) */
+  BPF_160M   = 3U,   /* IN_B1 bankA S1=1 S0=1 — 1.5-2.45 MHz  (160m) */
+  BPF_80M    = 2U,   /* IN_B2 bankA S1=1 S0=0 — 2.45-4.55 MHz (80m)  */
+  BPF_40M    = 1U,   /* IN_B3 bankA S1=0 S0=1 — 4.55-7.5 MHz  (60m, 40m) */
+  BPF_30M    = 0U,   /* IN_B4 bankA S1=0 S0=0 — 7.5-11.6 MHz  (30m)  */
+  BPF_20M    = 5U,   /* IN_B5 bankB S1=0 S0=1 — 11.6-14.8 MHz (20m)  */
+  BPF_17M    = 6U,   /* IN_B6 bankB S1=1 S0=0 — 14.8-20.5 MHz (17m)  */
+  BPF_15_10M = 7U,   /* IN_B7 bankB S1=1 S0=1 — 20.5-32 MHz (15m, 12m, 10m) */
 } bpf_filter_t;
 
 typedef enum {

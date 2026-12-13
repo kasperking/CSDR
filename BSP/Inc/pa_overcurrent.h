@@ -42,7 +42,8 @@ extern "C" {
 
 /* ─── Default và giới hạn ngưỡng bảo vệ ────────────────────────────────────
  * Giới hạn vật lý = 0x7FFF × 2.5µV / 0.005Ω ≈ 16.38 A */
-#define PA_OC_LIMIT_DEFAULT_A   10.0f
+#define PA_OC_LIMIT_DEFAULT_A   6.0f        /*!< 2×RD16HHF1 20 W ≈ 3–3.5 A; Id max 5 A/con */
+#define PA_OC_LIMIT_DEFAULT_IDX 60U         /*!< = PA_OC_LIMIT_DEFAULT_A ×10 (g_sdr.pa_oc_limit_idx) */
 #define PA_OC_LIMIT_MAX_A       16.38f
 
 /* ─── ALERT GPIO ─────────────────────────────────────────────────────────────

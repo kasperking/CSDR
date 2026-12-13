@@ -403,7 +403,7 @@ void Menu_Init(Menu_Handle_t *m)
   /* Amp ALC full-scale voltage (front-end R108 fixed at 51k → ADC FS −12.9 V);
    * pa_protect rescales threshold/max-cut to the selected range. */
   m->items[80] = (MenuItem_t){ "ALC Input Range",MENU_TYPE_ENUM,0,0,0,   &_alcrange_val,alc_range_strs,3U,NULL,NULL,48 };
-  /* PA bias block (pa_bias.h): Bias 1/2 là mức DAC 0..200 (0.5% FS/bước
+  /* PA bias block (pa_bias.h): Bias 1/2 = 2 nửa push-pull (Q302/Q301), mức DAC 0..200 (0.5% FS/bước
    * ≈ 26 mV tại gate) — chỉnh sống giữa TX để cân Idq theo INA226. */
   m->items[67] = (MenuItem_t){ "Bias Source", MENU_TYPE_ENUM, 0,0,0,     &_biassrc_val, bias_src_strs,2U,NULL,NULL,48 };
   m->items[68] = (MenuItem_t){ "Bias 1",      MENU_TYPE_INT,  0,200,1,   &_bias1_val,   NULL,      0U,NULL,NULL,48 };

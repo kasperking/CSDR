@@ -241,8 +241,11 @@ void LPF_SetBand(uint8_t band_idx)
 /* BPF channel upper switch points (Hz) — picked inside the overlap of
  * neighbouring passbands (see header table), with every ham band landing on
  * the same channel as bpf_map[]:
- *   ch0 1.5-2.5 | ch1 2.4-4.5 | ch2 4.6-7.5 | ch3 7.5-12.3 | ch4 11-14.8 |
- *   ch5 13.8-22.1 | ch6 19-32.  Below 1.5 MHz / above 32 MHz → end channel. */
+ *   160m 1.5-2.45 | 80m 2.45-4.55 | 40m 4.55-7.5 | 30m 7.5-11.6 |
+ *   20m 11.6-14.8 | 17m 14.8-20.5 | 15-10m 20.5-32.  The 2026-12-10 L/C values
+ *   were computed for exactly these ranges (±4 % margin), so move a switch
+ *   point and the filter edges no longer line up.  Below 1.5 MHz / above
+ *   32 MHz → end channel. */
 bpf_filter_t BPF_FilterForFreq(uint32_t freq_hz)
 {
   if (freq_hz <  2450000UL) return BPF_160M;
