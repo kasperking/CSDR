@@ -50,11 +50,23 @@ static DSP_State_t *s_dsp;
 /* ── Scanline helpers ───────────────────────────────────────────────────── */
 #define LN   LCD_GetLineBuf()
 
-#define CAL_X        10U
-#define CAL_W       (LCD_W - 2U * CAL_X)  /* full width minus side margins */
-#define CAL_Y        ZONE_SPEC_Y      /* overlay on spectrum zone */
-#define CAL_ITEM_H   15U              /* px per row               */
-#define CAL_VISIBLE   7U              /* rows visible: 16hdr+7*15=121px <= 130px avail */
+/* Full-screen layout, same geometry as the main menu (menu.h): text =
+ * Font6x8 scaled 2× (LCD_LineStr2x, 12×16 px).  480×320: 30 + 10×27 + 20. */
+#define CAL_X         0U
+#define CAL_W        LCD_W
+#define CAL_Y         0U
+#define CAL_HDR_H    30U              /* title bar                */
+#define CAL_HINT_H   20U              /* bottom hint row          */
+#define CAL_ITEM_H   27U              /* px per row               */
+#define CAL_PAD       8U              /* text inset               */
+#define CAL_VISIBLE  ((uint8_t)((LCD_H - CAL_HDR_H - CAL_HINT_H) / CAL_ITEM_H))
+#define CAL_CH_W     LCD_CH2X_W
+#define CAL_CH_H     LCD_CH2X_H
+/* Toast box (progress / result / live status): 2 text lines, centred */
+#define CAL_TOAST_X   8U
+#define CAL_TOAST_W  (LCD_W - 2U * CAL_TOAST_X)
+#define CAL_TOAST_H  52U
+#define CAL_TOAST_Y  ((uint16_t)((LCD_H - CAL_TOAST_H) / 2U))
 
 #define CAL_BG        0x0843U   /* Dark blue-gray     */
 #define CAL_SEL_BG    0xF800   /* Teal highlight     */
@@ -273,21 +285,48 @@ static const TopItem_t s_top[] = {
 
 /* ── Rendering ──────────────────────────────────────────────────────────── */
 
-static void render_header(const char *title, uint16_t *y)
+/* Text row of a CAL_ITEM_H row (last pixel row = separator) */
+#define CAL_TXT_R0  ((uint16_t)((CAL_ITEM_H - 1U - CAL_CH_H) / 2U))
+
+static void render_header(const char *title)
 {
-  for (uint16_t fr = 0U; fr < 16U; fr++) {
+  const uint16_t t0 = (uint16_t)((CAL_HDR_H - CAL_CH_H) / 2U);
+  uint16_t tw = (uint16_t)(strlen(title) * CAL_CH_W);
+  uint16_t tx = (tw < CAL_W) ? (uint16_t)(CAL_X + (CAL_W - tw) / 2U) : CAL_X;
+  for (uint16_t fr = 0U; fr < CAL_HDR_H; fr++) {
+    uint16_t *ln = LN;
+    bool bot = (fr == CAL_HDR_H - 1U);
+    LCD_LineFill(ln, CAL_X, CAL_W, bot ? CAL_BORDER : CAL_HDR_BG);
+    if (!bot && fr >= t0 && fr < t0 + CAL_CH_H)
+      LCD_LineStr2x(ln, tx, fr - t0, title, 0xFFFFU, CAL_HDR_BG);
+    push_ln((uint16_t)(CAL_Y + fr));
+  }
+}
+
+static void render_blank_rows(uint16_t y, uint16_t rows)
+{
+  for (uint16_t fr = 0U; fr < rows; fr++) {
+    uint16_t *ln = LN;
+    LCD_LineFill(ln, 0U, LCD_W, CAL_BG);
+    push_ln((uint16_t)(y + fr));
+  }
+}
+
+static void render_hint(const char *hint, uint8_t pos, uint8_t count)
+{
+  const uint16_t t0 = (uint16_t)((CAL_HINT_H - CAL_CH_H) / 2U);
+  const uint16_t y  = (uint16_t)(LCD_H - CAL_HINT_H);
+  char cnt[12];
+  snprintf(cnt, sizeof(cnt), "%u/%u", (unsigned)pos, (unsigned)count);
+  uint16_t cnt_x = (uint16_t)(CAL_X + CAL_W - CAL_PAD - strlen(cnt) * CAL_CH_W);
+  for (uint16_t fr = 0U; fr < CAL_HINT_H; fr++) {
     uint16_t *ln = LN;
     LCD_LineFill(ln, 0U, LCD_W, UI_BG);
-    LCD_LineFill(ln, CAL_X, CAL_W,
-                 (fr == 0U || fr == 15U) ? CAL_BORDER : CAL_HDR_BG);
-    ln[CAL_X]            = sw16(CAL_BORDER);
-    ln[CAL_X + CAL_W - 1U] = sw16(CAL_BORDER);
-    if (fr >= 4U && fr < 4U + (uint16_t)Font6x8.height) {
-      uint16_t tx = (uint16_t)(CAL_X + (CAL_W - (uint16_t)strlen(title) *
-                                Font6x8.width) / 2U);
-      LCD_LineStr(ln, tx, fr - 4U, title, &Font6x8, 0xFFFFU, CAL_HDR_BG);
+    if (fr >= t0 && fr < t0 + CAL_CH_H) {
+      LCD_LineStr2x(ln, (uint16_t)(CAL_X + CAL_PAD), fr - t0, hint, CAL_LBL, UI_BG);
+      LCD_LineStr2x(ln, cnt_x, fr - t0, cnt, CAL_LBL, UI_BG);
     }
-    push_ln((*y)++);
+    push_ln((uint16_t)(y + fr));
   }
 }
 
@@ -305,24 +344,19 @@ static void render_top_item(uint8_t idx, uint8_t cursor, uint16_t abs_y)
 
   for (uint16_t fr = 0U; fr < CAL_ITEM_H; fr++) {
     uint16_t *ln = LN;
-    bool top = (fr == 0U), bot = (fr == CAL_ITEM_H - 1U);
-    LCD_LineFill(ln, 0U, LCD_W, UI_BG);
-    LCD_LineFill(ln, CAL_X, CAL_W, (top || bot) ? CAL_BORDER : bg);
-    if (!top && !bot) {
-      ln[CAL_X]              = sw16(CAL_BORDER);
-      ln[CAL_X + CAL_W - 1U] = sw16(CAL_BORDER);
-    }
-    if (!top && !bot && fr >= 4U && fr < 4U + (uint16_t)Font6x8.height) {
-      uint16_t row = fr - 4U;
-      /* Indent section items */
-      uint16_t lx = (uint16_t)(CAL_X + (it->kind == TOP_SECT ? 4U : 8U));
-      LCD_LineStr(ln, lx, row, it->label, &Font6x8, fg, bg);
+    bool bot = (fr == CAL_ITEM_H - 1U);   /* 1-px row separator */
+    LCD_LineFill(ln, CAL_X, CAL_W, bot ? CAL_BORDER : bg);
+    if (!bot && fr >= CAL_TXT_R0 && fr < CAL_TXT_R0 + CAL_CH_H) {
+      uint16_t row = fr - CAL_TXT_R0;
+      /* Indent non-section items */
+      uint16_t lx = (uint16_t)(CAL_X + CAL_PAD + (it->kind == TOP_SECT ? 0U : CAL_CH_W));
+      LCD_LineStr2x(ln, lx, row, it->label, fg, bg);
       if (it->kind == TOP_SECT) {
-        LCD_LineStr(ln, (uint16_t)(CAL_X + CAL_W - 16U), row,
-                    "->", &Font6x8, CAL_BORDER, bg);
+        LCD_LineStr2x(ln, (uint16_t)(CAL_X + CAL_W - CAL_PAD - 2U * CAL_CH_W), row,
+                      "->", sel ? 0xFFFFU : CAL_LBL, bg);
       }
     }
-    push_ln(abs_y + fr);
+    push_ln((uint16_t)(abs_y + fr));
   }
 }
 
@@ -349,38 +383,77 @@ static void render_sub_item(const CalItem_t *it, uint8_t idx,
   else if (it->type == CAL_T_BACK)
     snprintf(val_s, sizeof(val_s), "< Back");
 
+  /* Value column right-aligned inside the right padding */
+  uint16_t val_w = (uint16_t)(strlen(val_s) * CAL_CH_W);
+  uint16_t val_x = (val_w + 2U * CAL_PAD < CAL_W)
+                 ? (uint16_t)(CAL_X + CAL_W - CAL_PAD - val_w) : (uint16_t)(CAL_X + CAL_PAD);
+  /* Selected row: label in white so it stays readable on the red/blue bar */
+  uint16_t lc = sel ? 0xFFFFU : CAL_LBL;
+
   for (uint16_t fr = 0U; fr < CAL_ITEM_H; fr++) {
     uint16_t *ln = LN;
-    bool top = (fr == 0U), bot = (fr == CAL_ITEM_H - 1U);
-    LCD_LineFill(ln, 0U, LCD_W, UI_BG);
-    LCD_LineFill(ln, CAL_X, CAL_W, (top || bot) ? CAL_BORDER : bg);
-    if (!top && !bot) {
-      ln[CAL_X]              = sw16(CAL_BORDER);
-      ln[CAL_X + CAL_W - 1U] = sw16(CAL_BORDER);
-    }
-    if (!top && !bot && fr >= 4U && fr < 4U + (uint16_t)Font6x8.height) {
-      uint16_t row = fr - 4U;
+    bool bot = (fr == CAL_ITEM_H - 1U);   /* 1-px row separator */
+    LCD_LineFill(ln, CAL_X, CAL_W, bot ? CAL_BORDER : bg);
+    if (!bot && fr >= CAL_TXT_R0 && fr < CAL_TXT_R0 + CAL_CH_H) {
+      uint16_t row = fr - CAL_TXT_R0;
       if (it->type == CAL_T_INT || it->type == CAL_T_FLOAT10 || it->type == CAL_T_ENUM ||
           it->type == CAL_T_ACTION) {
         /* Action cũng vẽ label + ">> <verb>" bên phải (RUN/APPLY/MEAS/SAVE
          * theo it->act) — nhiều action liền nhau phải phân biệt được. */
-        LCD_LineStr(ln, (uint16_t)(CAL_X + 4U), row,
-                    it->label, &Font6x8, CAL_LBL, bg);
+        LCD_LineStr2x(ln, (uint16_t)(CAL_X + CAL_PAD), row, it->label, lc, bg);
         uint16_t vc = (it->type == CAL_T_ACTION) ? CAL_ACTION
                       : (edit ? CAL_EDIT_VAL : CAL_VAL);
-        LCD_LineStr(ln, (uint16_t)(CAL_X + CAL_W - 56U), row,
-                    val_s, &Font6x8, vc, bg);
+        LCD_LineStr2x(ln, val_x, row, val_s, vc, bg);
       } else {
-        uint16_t tx = (uint16_t)(CAL_X + (CAL_W -
-                       (uint16_t)strlen(val_s) * Font6x8.width) / 2U);
-        LCD_LineStr(ln, tx, row, val_s, &Font6x8, 0xFFFFU, bg);
+        uint16_t tx = (val_w < CAL_W) ? (uint16_t)(CAL_X + (CAL_W - val_w) / 2U) : CAL_X;
+        LCD_LineStr2x(ln, tx, row, val_s, 0xFFFFU, bg);
       }
     }
-    push_ln(abs_y + fr);
+    push_ln((uint16_t)(abs_y + fr));
   }
 }
 
+/* ── Partial-redraw state of the list on screen (sect -1 = top level) ── */
+static struct {
+  bool    valid;
+  int8_t  sect;
+  uint8_t scroll;
+  uint8_t cursor;
+  bool    editing;
+} s_crc;
+
 /* ── Auto-calibration helpers ───────────────────────────────────────────── */
+
+/* Toast box: CAL_TOAST_H rows, centred, only the box columns are pushed so
+ * the list around it stays.  bar_w = 0xFFFF → no progress bar.  Any toast
+ * dirties the list (s_crc) so the next list render repaints in full. */
+#define CAL_TOAST_L1  6U    /* line 1 top row */
+#define CAL_TOAST_L2  28U   /* line 2 / progress bar top row */
+static void render_toast(uint16_t bg, const char *l1, uint16_t c1,
+                         const char *l2, uint16_t c2, uint16_t bar_w)
+{
+  s_crc.valid = false;
+  const uint16_t x0 = CAL_TOAST_X, x1 = (uint16_t)(CAL_TOAST_X + CAL_TOAST_W - 1U);
+  for (uint16_t fr = 0U; fr < CAL_TOAST_H; fr++) {
+    uint16_t *ln = LN;
+    bool edge = (fr == 0U || fr == CAL_TOAST_H - 1U);
+    LCD_LineFill(ln, x0, CAL_TOAST_W, edge ? CAL_BORDER : bg);
+    if (!edge) {
+      ln[x0] = sw16(CAL_BORDER);
+      ln[x1] = sw16(CAL_BORDER);
+      if (l1 && fr >= CAL_TOAST_L1 && fr < CAL_TOAST_L1 + CAL_CH_H)
+        LCD_LineStr2x(ln, (uint16_t)(x0 + CAL_PAD), fr - CAL_TOAST_L1, l1, c1, bg);
+      if (bar_w != 0xFFFFU) {
+        if (fr >= CAL_TOAST_L2 + 4U && fr < CAL_TOAST_L2 + 14U)   /* green bar */
+          LCD_LineFill(ln, (uint16_t)(x0 + CAL_PAD), bar_w, 0x07E0U);
+      } else if (l2 && fr >= CAL_TOAST_L2 && fr < CAL_TOAST_L2 + CAL_CH_H) {
+        LCD_LineStr2x(ln, (uint16_t)(x0 + CAL_PAD), fr - CAL_TOAST_L2, l2, c2, bg);
+      }
+    }
+    uint16_t y = (uint16_t)(CAL_TOAST_Y + fr);
+    LCD_PushWindow(x0, y, x1, y, ln + x0, CAL_TOAST_W);
+  }
+}
 
 /* Progress bar toast: fill bar grows left-to-right over total_ms.
  * Call in a polling loop; re-renders at most every ~50 ms. */
@@ -394,47 +467,14 @@ static void render_cal_progress(const char *msg,
 
   uint8_t pct = (uint8_t)(elapsed_ms >= total_ms ? 100U
                            : elapsed_ms * 100U / total_ms);
-  uint16_t bar_w = (uint16_t)((uint32_t)pct * (uint32_t)(CAL_W - 20U) / 100U);
-  uint16_t y = (uint16_t)(CAL_Y + 60U);
-  for (uint16_t fr = 0U; fr < 28U; fr++) {
-    uint16_t *ln = LN;
-    LCD_LineFill(ln, 0U, LCD_W, UI_BG);
-    bool edge = (fr == 0U || fr == 27U);
-    LCD_LineFill(ln, CAL_X, CAL_W, edge ? CAL_BORDER : CAL_SEL_BG);
-    if (!edge) {
-      ln[CAL_X]              = sw16(CAL_BORDER);
-      ln[CAL_X + CAL_W - 1U] = sw16(CAL_BORDER);
-    }
-    if (!edge && fr >= 4U && fr < 4U + (uint16_t)Font6x8.height)
-      LCD_LineStr(ln, (uint16_t)(CAL_X + 8U), fr - 4U,
-                  msg, &Font6x8, 0xFFFFU, CAL_SEL_BG);
-    if (fr >= 17U && fr < 23U)   /* green progress bar */
-      LCD_LineFill(ln, (uint16_t)(CAL_X + 10U), bar_w, 0x07E0U);
-    push_ln(y + fr);
-  }
+  uint16_t bar_w = (uint16_t)((uint32_t)pct * (uint32_t)(CAL_TOAST_W - 2U * CAL_PAD) / 100U);
+  render_toast(CAL_SEL_BG, msg, 0xFFFFU, NULL, 0U, bar_w);
 }
 
 /* Result toast: two text lines + 1.4 s pause. */
 static void render_cal_result(const char *line1, const char *line2)
 {
-  uint16_t y = (uint16_t)(CAL_Y + 60U);
-  for (uint16_t fr = 0U; fr < 28U; fr++) {
-    uint16_t *ln = LN;
-    LCD_LineFill(ln, 0U, LCD_W, UI_BG);
-    bool edge = (fr == 0U || fr == 27U);
-    LCD_LineFill(ln, CAL_X, CAL_W, edge ? CAL_BORDER : CAL_SAVE_BG);
-    if (!edge) {
-      ln[CAL_X]              = sw16(CAL_BORDER);
-      ln[CAL_X + CAL_W - 1U] = sw16(CAL_BORDER);
-    }
-    if (!edge && fr >= 4U && fr < 4U + (uint16_t)Font6x8.height)
-      LCD_LineStr(ln, (uint16_t)(CAL_X + 8U), fr - 4U,
-                  line1, &Font6x8, CAL_SAVE_FG, CAL_SAVE_BG);
-    if (!edge && fr >= 15U && fr < 15U + (uint16_t)Font6x8.height)
-      LCD_LineStr(ln, (uint16_t)(CAL_X + 8U), fr - 15U,
-                  line2, &Font6x8, 0xFFFFU, CAL_SAVE_BG);
-    push_ln(y + fr);
-  }
+  render_toast(CAL_SAVE_BG, line1, CAL_SAVE_FG, line2, 0xFFFFU, 0xFFFFU);
   cal_wait_ms(1400U);
 }
 
@@ -486,24 +526,7 @@ static void apply_xtal(void)
 /* Status box 2 dòng, không delay — vẽ lại tối đa 10 Hz từ vòng đo */
 static void render_gps_status(const char *line1, const char *line2)
 {
-  uint16_t y = (uint16_t)(CAL_Y + 60U);
-  for (uint16_t fr = 0U; fr < 28U; fr++) {
-    uint16_t *ln = LN;
-    LCD_LineFill(ln, 0U, LCD_W, UI_BG);
-    bool edge = (fr == 0U || fr == 27U);
-    LCD_LineFill(ln, CAL_X, CAL_W, edge ? CAL_BORDER : CAL_SEL_BG);
-    if (!edge) {
-      ln[CAL_X]              = sw16(CAL_BORDER);
-      ln[CAL_X + CAL_W - 1U] = sw16(CAL_BORDER);
-    }
-    if (!edge && fr >= 4U && fr < 4U + (uint16_t)Font6x8.height)
-      LCD_LineStr(ln, (uint16_t)(CAL_X + 8U), fr - 4U,
-                  line1, &Font6x8, 0xFFFFU, CAL_SEL_BG);
-    if (!edge && fr >= 15U && fr < 15U + (uint16_t)Font6x8.height)
-      LCD_LineStr(ln, (uint16_t)(CAL_X + 8U), fr - 15U,
-                  line2, &Font6x8, 0xFFE0U, CAL_SEL_BG);
-    push_ln(y + fr);
-  }
+  render_toast(CAL_SEL_BG, line1, 0xFFFFU, line2, 0xFFE0U, 0xFFFFU);
 }
 
 /* GPS 1PPS cal: CLK2 = XTAL passthrough → PA7, 1PPS → PB4.
@@ -1133,18 +1156,56 @@ static void save_swr_band(void)
 }
 
 /* ── Sub-level loop ─────────────────────────────────────────────────────── */
+/* Draw one list row: top level (sect < 0) or a section item */
+static void render_row(int8_t sect, uint8_t idx, uint8_t cursor, bool editing, uint16_t y)
+{
+  if (sect < 0) render_top_item(idx, cursor, y);
+  else          render_sub_item(&s_sections[(uint8_t)sect].items[idx], idx, cursor, editing, y);
+}
+
+/* Full-screen list: header + CAL_VISIBLE rows + hint.  A plain cursor move or
+ * value change on the same page repaints only the affected rows + hint;
+ * page/section/edit changes (and any toast, via s_crc.valid) repaint all. */
+static void render_list(int8_t sect, const char *title, uint8_t count,
+                        uint8_t cursor, bool editing, uint8_t scroll, const char *hint)
+{
+  bool full = !s_crc.valid || s_crc.sect != sect || s_crc.scroll != scroll
+           || s_crc.editing != editing;
+  const uint16_t items_y = (uint16_t)(CAL_Y + CAL_HDR_H);
+  if (full) {
+    render_header(title);
+    for (uint8_t r = 0U; r < CAL_VISIBLE; r++) {
+      uint8_t  idx = (uint8_t)(scroll + r);
+      uint16_t y   = (uint16_t)(items_y + (uint16_t)r * CAL_ITEM_H);
+      if (idx < count) render_row(sect, idx, cursor, editing, y);
+      else             render_blank_rows(y, CAL_ITEM_H);
+    }
+    uint16_t end_y = (uint16_t)(items_y + (uint16_t)CAL_VISIBLE * CAL_ITEM_H);
+    uint16_t hint_y = (uint16_t)(LCD_H - CAL_HINT_H);
+    if (end_y < hint_y) render_blank_rows(end_y, (uint16_t)(hint_y - end_y));
+  } else {
+    uint8_t rows[2] = { s_crc.cursor, cursor };
+    for (uint8_t k = (s_crc.cursor != cursor) ? 0U : 1U; k < 2U; k++) {
+      uint8_t idx = rows[k];
+      if (idx >= scroll && idx < count && idx < (uint8_t)(scroll + CAL_VISIBLE))
+        render_row(sect, idx, cursor, editing,
+                   (uint16_t)(items_y + (uint16_t)(idx - scroll) * CAL_ITEM_H));
+    }
+  }
+  render_hint(hint, (uint8_t)(cursor + 1U), count);
+  s_crc.valid   = true;
+  s_crc.sect    = sect;
+  s_crc.scroll  = scroll;
+  s_crc.cursor  = cursor;
+  s_crc.editing = editing;
+}
+
 static void render_sublevel(uint8_t sect_idx, uint8_t cursor,
                              bool editing, uint8_t scroll)
 {
   const CalSection_t *sec = &s_sections[sect_idx];
-  uint16_t y = (uint16_t)CAL_Y;
-  render_header(sec->title, &y);
-  for (uint8_t r = 0U; r < CAL_VISIBLE; r++) {
-    uint8_t idx = scroll + r;
-    if (idx >= sec->count) break;
-    render_sub_item(&sec->items[idx], idx, cursor, editing, y);
-    y += CAL_ITEM_H;
-  }
+  render_list((int8_t)sect_idx, sec->title, sec->count, cursor, editing, scroll,
+              editing ? "ENC/F1/F2=CHANGE F4=DONE" : "ENC=MOVE BTN=SEL F4=BACK");
 }
 
 static void run_section(uint8_t sect_idx)
@@ -1274,18 +1335,12 @@ static void run_section(uint8_t sect_idx)
 /* ── Top-level loop ─────────────────────────────────────────────────────── */
 static void render_toplevel(uint8_t cursor, uint8_t scroll)
 {
-  uint16_t y = (uint16_t)CAL_Y;
-  render_header(" -= CALIBRATION =- ", &y);
-  for (uint8_t r = 0U; r < CAL_VISIBLE; r++) {
-    uint8_t idx = scroll + r;
-    if (idx >= TOP_COUNT) break;
-    render_top_item(idx, cursor, y);
-    y += CAL_ITEM_H;
-  }
+  render_list(-1, "CALIBRATION", (uint8_t)TOP_COUNT, cursor, false, scroll,
+              "ENC=MOVE BTN=SEL F4=EXIT");
 }
 
 /* ── Cal_Run ────────────────────────────────────────────────────────────── */
-bool Cal_Run(Cal_Params_t *params, DSP_State_t *dsp)
+static bool cal_run_inner(Cal_Params_t *params, DSP_State_t *dsp)
 {
   s_dsp = dsp;   /* expose to all auto-cal routines */
 
@@ -1469,4 +1524,16 @@ bool Cal_Run(Cal_Params_t *params, DSP_State_t *dsp)
       return false;
     }
   }
+}
+
+/* Full-screen: park every main-UI zone renderer (TX keyed by Test Carrier /
+ * coupler cal would otherwise blank SPEC/WF and push TX meters over the Cal
+ * screen) and repaint footer/INFO/caches on exit — caller sets DIRTY_ALL. */
+bool Cal_Run(Cal_Params_t *params, DSP_State_t *dsp)
+{
+  s_crc.valid = false;
+  SDR_UI_SetOverlayActive(true);
+  bool saved = cal_run_inner(params, dsp);
+  SDR_UI_SetOverlayActive(false);
+  return saved;
 }

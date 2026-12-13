@@ -17,8 +17,8 @@
 #define BS_ROWS_G    3U                                 /* 4×3 = 12 ≥ 10 bands */
 #define BS_W         ((uint16_t)(LCD_W - 2U * BS_MARGIN))
 #define BS_COL_W     ((uint16_t)(BS_W / BS_COLS))
-#define BS_TITLE_H   16U
-#define BS_ITEM_H    26U                                /* cell height          */
+#define BS_TITLE_H   24U   /* 2× text (LCD_LineStr2x, 12×16) */
+#define BS_ITEM_H    30U                                /* cell height          */
 
 /* ── Colour palette ───────────────────────────────────────────────────────── */
 #define BS_TITLE_BG  0x10A2U
@@ -43,12 +43,6 @@ static inline uint16_t sw16(uint16_t c)
 { return (uint16_t)((c >> 8U) | (c << 8U)); }
 
 /* ── Helpers ──────────────────────────────────────────────────────────────── */
-
-/* Band name char count (avoids string.h in inner loop) */
-static inline uint16_t band_name_chars(uint8_t idx)
-{
-  return (idx == 0U) ? 4U : 3U;
-}
 
 /* ════ Public API ════════════════════════════════════════════════════════════ */
 
@@ -83,8 +77,8 @@ void BandSel_Render(void)
    * Each cell has a 1px gap at top and bottom (bg shows through as separator).
    * Text is vertically centred within the inner area (BS_ITEM_H - 2px). */
   uint16_t eff_cell_h = (uint16_t)(BS_ITEM_H - 2U);
-  uint16_t txt_vstart = 1U + (eff_cell_h - (uint16_t)Font8x10.height) / 2U;
-  uint16_t txt_vend   = txt_vstart + (uint16_t)Font8x10.height;
+  uint16_t txt_vstart = 1U + (eff_cell_h - LCD_CH2X_H) / 2U;
+  uint16_t txt_vend   = txt_vstart + LCD_CH2X_H;
 
   /* ── Title bar ─────────────────────────────────────────────────────────── */
   for (uint16_t fr = 0U; fr < BS_TITLE_H; fr++) {
@@ -101,13 +95,13 @@ void BandSel_Render(void)
       ln[(uint16_t)(BS_MARGIN + BS_W - 1U)] = sw16(0x2965U);
     }
 
-    if (!top && !bot && fr >= 4U && fr < 4U + (uint16_t)Font5x8.height) {
+    if (!top && !bot && fr >= 4U && fr < 4U + LCD_CH2X_H) {
       uint16_t tr = fr - 4U;
-      LCD_LineStr(ln, (uint16_t)(BS_MARGIN + 4U), tr,
-                  "SELECT BAND", &Font5x8, BS_TITLE_FG, BS_TITLE_BG);
+      LCD_LineStr2x(ln, (uint16_t)(BS_MARGIN + 4U), tr,
+                  "SELECT BAND", BS_TITLE_FG, BS_TITLE_BG);
 #if LCD_W >= 400
-      LCD_LineStr(ln, (uint16_t)(BS_MARGIN + BS_W - 72U), tr,
-                  "F3=OK  F4=ESC", &Font5x8, BS_HINT_FG, BS_TITLE_BG);
+      LCD_LineStr2x(ln, (uint16_t)(BS_MARGIN + BS_W - 4U - 13U * LCD_CH2X_W), tr,
+                  "F3=OK  F4=ESC", BS_HINT_FG, BS_TITLE_BG);
 #endif
     }
 
@@ -142,14 +136,16 @@ void BandSel_Render(void)
 
         if (!gap) LCD_LineFill(ln, inner_x, inner_w, bg);
 
-        /* Band name centred with Font8x10 */
+        /* Band name centred, 2× Font6x8 */
         if (!gap && fr >= txt_vstart && fr < txt_vend) {
           uint16_t tr     = fr - txt_vstart;
-          uint16_t nchars = band_name_chars(band_idx);
-          uint16_t name_w = nchars * (uint16_t)Font8x10.width;
+          const char *nm  = BPF_BandName(band_idx);
+          uint16_t nchars = 0U;
+          for (const char *p = nm; *p; p++) nchars++;
+          uint16_t name_w = nchars * LCD_CH2X_W;
           uint16_t text_x = inner_x + (inner_w - name_w) / 2U;
           uint16_t clr    = is_sel ? BS_NAME_SEL : is_act ? BS_NAME_ACT : BS_NAME_FG;
-          LCD_LineStrW(ln, text_x, tr, BPF_BandName(band_idx), &Font8x10, clr, bg);
+          LCD_LineStr2x(ln, text_x, tr, nm, clr, bg);
         }
       }
 

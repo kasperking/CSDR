@@ -61,6 +61,12 @@ void LCD_LineCharW(uint16_t *ln, uint16_t x, uint16_t frow,
                    char c, const Font16_t *f, uint16_t fg, uint16_t bg);
 void LCD_LineStrW(uint16_t *ln, uint16_t x, uint16_t frow,
                   const char *s, const Font16_t *f, uint16_t fg, uint16_t bg);
+
+/* Font6x8 scaled 2× — 12×16 px cells (full-screen menu / calibration text) */
+#define LCD_CH2X_W  12U
+#define LCD_CH2X_H  16U
+void LCD_LineStr2x(uint16_t *ln, uint16_t x, uint16_t frow,
+                   const char *s, uint16_t fg, uint16_t bg);
 void LCD_LineRect(uint16_t *ln, uint16_t x0, uint16_t w,
                   uint16_t row, uint16_t total_h, uint16_t border,
                   uint16_t fill, uint16_t border_color);

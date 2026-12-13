@@ -291,6 +291,29 @@ void LCD_LineStrW(uint16_t *ln, uint16_t x, uint16_t frow,
   while(*s&&x<LCD_W){ LCD_LineCharW(ln,x,frow,*s++,f,fg,bg); x+=(uint16_t)f->width; }
   RuntimeDiag_UiSectionEnd(RUNTIME_DIAG_UI_TEXT); }
 
+/* Font6x8 scaled 2× (LCD_CH2X_W × LCD_CH2X_H cells) — full-screen menu / cal
+ * text.  Same scanline contract as LCD_LineStr: frow 0..LCD_CH2X_H-1; glyphs
+ * that would cross the right edge are not drawn. */
+void LCD_LineStr2x(uint16_t *ln, uint16_t x, uint16_t frow,
+                   const char *s, uint16_t fg, uint16_t bg)
+{
+  if (frow >= LCD_CH2X_H || Font6x8.data == NULL) return;
+  RuntimeDiag_UiSectionBegin(RUNTIME_DIAG_UI_TEXT);
+  const uint16_t pfg = SWAP16(fg), pbg = SWAP16(bg);
+  const uint8_t  r   = (uint8_t)(frow >> 1U);
+  for (; *s && x + LCD_CH2X_W <= LCD_W; s++, x = (uint16_t)(x + LCD_CH2X_W)) {
+    char c = *s;
+    if ((uint8_t)c < 32U || (uint8_t)c > 122U) c = ' ';
+    const uint8_t *bmp = Font6x8.data + ((uint8_t)c - 32U) * Font6x8.width;
+    for (uint16_t col = 0U; col < Font6x8.width; col++) {
+      uint16_t px = ((bmp[col] >> r) & 1U) ? pfg : pbg;
+      ln[x + col * 2U]      = px;
+      ln[x + col * 2U + 1U] = px;
+    }
+  }
+  RuntimeDiag_UiSectionEnd(RUNTIME_DIAG_UI_TEXT);
+}
+
 /* USER CODE END 0 */
 
 /* ── Asset init ── */

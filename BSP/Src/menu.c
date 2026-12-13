@@ -22,29 +22,9 @@ static inline uint16_t sw16(uint16_t c)
 #define LN  LCD_GetLineBuf()
 #define MENU_EDIT_COLOR  UI_FREQ_MHZ
 
-/* ── Menu text: Font6x8 glyphs scaled 2× → 12×16 px cells ── */
-#define MCH_W  12U
-#define MCH_H  16U
-
-/* Draw one scanline (frow 0..MCH_H-1) of string s at x — same contract as
- * LCD_LineStr but every glyph pixel is doubled horizontally and vertically. */
-static void menu_str(uint16_t *ln, uint16_t x, uint16_t frow,
-                     const char *s, uint16_t fg, uint16_t bg)
-{
-  if (frow >= MCH_H || Font6x8.data == NULL) return;
-  const uint16_t pfg = sw16(fg), pbg = sw16(bg);
-  const uint8_t  r   = (uint8_t)(frow >> 1U);
-  for (; *s && x + MCH_W <= LCD_W; s++, x = (uint16_t)(x + MCH_W)) {
-    char c = *s;
-    if ((uint8_t)c < 32U || (uint8_t)c > 122U) c = ' ';
-    const uint8_t *bmp = Font6x8.data + ((uint8_t)c - 32U) * 6U;
-    for (uint16_t col = 0U; col < 6U; col++) {
-      uint16_t px = ((bmp[col] >> r) & 1U) ? pfg : pbg;
-      ln[x + col * 2U]      = px;
-      ln[x + col * 2U + 1U] = px;
-    }
-  }
-}
+/* ── Menu text: Font6x8 scaled 2× (LCD_LineStr2x) → 12×16 px cells ── */
+#define MCH_W  LCD_CH2X_W
+#define MCH_H  LCD_CH2X_H
 
 /* USER CODE BEGIN PV */
 Menu_Handle_t g_menu;
@@ -284,7 +264,7 @@ static void render_item(Menu_Handle_t *m, uint8_t vi, uint16_t abs_y)
 
     if (!bot && fr >= txt_r0 && fr < txt_r0 + MCH_H) {
       uint16_t row = fr - txt_r0;
-      menu_str(ln, (uint16_t)(MENU_X + MENU_PAD), row, lbl_buf, lbl_clr, bg);
+      LCD_LineStr2x(ln, (uint16_t)(MENU_X + MENU_PAD), row, lbl_buf, lbl_clr, bg);
       if (it->type == MENU_TYPE_TIME && sel && m->editing) {
         /* Draw HH:MM:SS with active field in edit colour, others dimmed */
         uint32_t ts = (uint32_t)*it->value_ptr;
@@ -299,13 +279,13 @@ static void render_item(Menu_Handle_t *m, uint8_t vi, uint16_t abs_y)
                       :              ts % 60U;
           snprintf(seg, sizeof(seg), "%02u", (unsigned)fv);
           uint16_t col = (f == m->time_field) ? MENU_EDIT_COLOR : MENU_LBL_COLOR;
-          menu_str(ln, (uint16_t)(val_x + field_off[f] * fw), row, seg, col, bg);
+          LCD_LineStr2x(ln, (uint16_t)(val_x + field_off[f] * fw), row, seg, col, bg);
           if (f < 2U)
-            menu_str(ln, (uint16_t)(val_x + (field_off[f] + 2U) * fw), row, ":", MENU_LBL_COLOR, bg);
+            LCD_LineStr2x(ln, (uint16_t)(val_x + (field_off[f] + 2U) * fw), row, ":", MENU_LBL_COLOR, bg);
         }
       } else {
         uint16_t vcol = (sel && m->editing) ? MENU_EDIT_COLOR : MENU_VAL_COLOR;
-        menu_str(ln, val_x, row, val, vcol, bg);
+        LCD_LineStr2x(ln, val_x, row, val, vcol, bg);
       }
     }
 
@@ -693,9 +673,9 @@ void Menu_Render(Menu_Handle_t *m)
       if (!bot && fr >= txt_hdr && fr < txt_hdr + MCH_H) {
         uint16_t tw = (uint16_t)(strlen(title) * MCH_W);
         uint16_t tx = (tw < MENU_W) ? (uint16_t)(MENU_X + (MENU_W - tw) / 2U) : MENU_X;
-        menu_str(ln, tx, fr - txt_hdr, title, 0xFFFFU, MENU_HEADER_BG);
+        LCD_LineStr2x(ln, tx, fr - txt_hdr, title, 0xFFFFU, MENU_HEADER_BG);
         if (m->editing)
-          menu_str(ln, (uint16_t)(MENU_X + MENU_W - MENU_PAD - 4U * MCH_W),
+          LCD_LineStr2x(ln, (uint16_t)(MENU_X + MENU_W - MENU_PAD - 4U * MCH_W),
                       fr - txt_hdr, "EDIT", 0xFFFFU, MENU_HEADER_BG);
       }
       push_ln((uint16_t)(MENU_Y + fr));
@@ -735,9 +715,9 @@ void Menu_Render(Menu_Handle_t *m)
       uint16_t *ln = LN;
       LCD_LineFill(ln, 0U, LCD_W, UI_BG);
       if (fr >= txt_hint && fr < txt_hint + MCH_H) {
-        menu_str(ln, (uint16_t)(MENU_X + MENU_PAD), fr - txt_hint, hint,
+        LCD_LineStr2x(ln, (uint16_t)(MENU_X + MENU_PAD), fr - txt_hint, hint,
                     MENU_LBL_COLOR, UI_BG);
-        menu_str(ln, (uint16_t)(MENU_X + MENU_W - MENU_PAD - cnt_w), fr - txt_hint,
+        LCD_LineStr2x(ln, (uint16_t)(MENU_X + MENU_W - MENU_PAD - cnt_w), fr - txt_hint,
                     cnt, MENU_LBL_COLOR, UI_BG);
       }
       push_ln((uint16_t)(hint_y + fr));

@@ -36,11 +36,12 @@
 #include <stdio.h>
 
 /* ── Layout ───────────────────────────────────────────────────────────────
- * Header (14 px) / decode list (10 px per row, Font6x8) / footer (12 px).
- * Sized from LCD_W/LCD_H (480×320). */
-#define APP_HDR_H   14U
-#define APP_FTR_H   12U
-#define APP_ROW_H   10U
+ * Header (22 px) / decode list (18 px per row) / footer (20 px); text is the
+ * 6x8 font scaled 2× (LCD_LineStr2x, 12×16 px → 39 cols at x=2).
+ * Sized from LCD_W/LCD_H (480×320: 1 column-header + 14 decode rows). */
+#define APP_HDR_H   22U
+#define APP_FTR_H   20U
+#define APP_ROW_H   18U
 #define APP_LIST_Y  (APP_HDR_H + 2U)
 #define APP_ROWS    ((uint16_t)((LCD_H - APP_LIST_Y - APP_FTR_H) / APP_ROW_H))
 #define APP_FTR_Y   ((uint16_t)(LCD_H - APP_FTR_H))
@@ -127,8 +128,8 @@ static void app_row_render(uint16_t y, const char *text, uint16_t fg, uint16_t b
   uint16_t *ln = LCD_GetLineBuf();
   for (uint16_t fr = 0U; fr < APP_ROW_H; fr++) {
     LCD_LineFill(ln, 0U, LCD_W, bg);
-    if (fr >= 1U && (fr - 1U) < Font6x8.height && text[0] != '\0')
-      LCD_LineStr(ln, 2U, (uint16_t)(fr - 1U), text, &Font6x8, fg, bg);
+    if (fr >= 1U && (fr - 1U) < LCD_CH2X_H && text[0] != '\0')
+      LCD_LineStr2x(ln, 2U, (uint16_t)(fr - 1U), text, fg, bg);
     LCD_PushWindow(0U, (uint16_t)(y + fr), (uint16_t)(LCD_W - 1U),
                    (uint16_t)(y + fr), ln, LCD_W);
   }
@@ -159,8 +160,8 @@ static void app_draw_header(const FT8_Status_t *st)
   uint16_t *ln = LCD_GetLineBuf();
   for (uint16_t fr = 0U; fr < APP_HDR_H; fr++) {
     LCD_LineFill(ln, 0U, LCD_W, bg);
-    if (fr >= 3U && (fr - 3U) < Font6x8.height)
-      LCD_LineStr(ln, 2U, (uint16_t)(fr - 3U), line, &Font6x8, fg, bg);
+    if (fr >= 3U && (fr - 3U) < LCD_CH2X_H)
+      LCD_LineStr2x(ln, 2U, (uint16_t)(fr - 3U), line, fg, bg);
     LCD_PushWindow(0U, fr, (uint16_t)(LCD_W - 1U), fr, ln, LCD_W);
   }
 }
@@ -176,13 +177,14 @@ static void app_draw_footer(const FT8_Status_t *st)
      * dec → LDPC+CRC · dt → slot-phase correction */
     int dt = (int)st->dt_offset_ms;
     int dta = (dt < 0) ? -dt : dt;
-    snprintf(line, sizeof(line), "F1:CALL F2:CQ blk:%u cand:%u top:%d dec:%u/%lu dt%c%d.%02u",
-             (unsigned)st->num_blocks, (unsigned)st->num_cand, (int)st->best_score,
+    /* 39-column budget at 2× text: blk/top dropped, cand kept short */
+    snprintf(line, sizeof(line), "F1:CALL F2:CQ c%u d%u/%lu dt%c%d.%02u",
+             (unsigned)st->num_cand,
              (unsigned)st->num_dec, (unsigned long)s_total_dec,
              (dt < 0) ? '-' : '+', dta / 1000, (unsigned)((dta % 1000) / 10));
   }
   app_row_render(APP_FTR_Y, line, APP_DIM, APP_BG);
-  /* fill the leftover rows below the 10-px text row, if any */
+  /* fill the leftover rows below the text row, if any */
   uint16_t *ln = LCD_GetLineBuf();
   for (uint16_t y = (uint16_t)(APP_FTR_Y + APP_ROW_H); y < LCD_H; y++) {
     LCD_LineFill(ln, 0U, LCD_W, APP_BG);
@@ -203,9 +205,10 @@ static void app_notice(const char *text)
 
 static void app_draw_list(void)
 {
-  /* Column marker — aligned with the "%02u%02u%02u %+03d %c0.%u %4u  %s"
-   * data format below (TIME cols 0-5, dB 7-9, DT 11-14, FREQ 16-19, MSG 22+) */
-  app_row_render(APP_LIST_Y, "TIME    dB  DT  FREQ  MESSAGE", APP_HDR_FG, APP_BG);
+  /* Column marker — aligned with the "%02u%02u%02u %+03d %4u %s" data
+   * format below (TIME cols 0-5, dB 7-9, FREQ 11-14, MSG 16+).  The DT column
+   * was dropped for the 2× font (39 cols); the slot dt is in the footer. */
+  app_row_render(APP_LIST_Y, "TIME    dB FREQ MESSAGE", APP_HDR_FG, APP_BG);
   CSDR_ProcessAudioPending();
 
   uint16_t n = (s_hist_len < APP_DATA_ROWS) ? s_hist_len : APP_DATA_ROWS;
@@ -219,11 +222,9 @@ static void app_draw_list(void)
       uint16_t k   = (uint16_t)(r - (APP_DATA_ROWS - n));       /* 0..n-1   */
       uint16_t idx = (uint16_t)((s_hist_wr + APP_HIST - n + k) % APP_HIST);
       const ft8_hist_t *h = &s_hist[idx];
-      int dta = (h->d.dt_ms < 0) ? -h->d.dt_ms : h->d.dt_ms;
-      snprintf(line, sizeof(line), "%02u%02u%02u %+03d %c0.%u %4u  %s",
+      snprintf(line, sizeof(line), "%02u%02u%02u %+03d %4u %s",
                (unsigned)h->hh, (unsigned)h->mm, (unsigned)h->ss,
                (int)h->d.snr_db,
-               (h->d.dt_ms < 0) ? '-' : '+', (unsigned)((dta + 50) / 100),
                (unsigned)h->d.freq_hz, h->d.text);
       if (strncmp(h->d.text, "CQ ", 3U) == 0) fg = APP_CQ;
       /* selection bar: inverse video (bright cyan bg, black text) so it
@@ -509,6 +510,8 @@ void FT8_App_Run(void)
   uint32_t last_seq = st.slot_seq;
   int32_t  prev_cyc = FT8_GetCycleMs();
 
+  SDR_UI_SetOverlayActive(true);   /* full screen: park main-UI renderers
+                                    * (TX keying would blank SPEC/WF here) */
   app_clear_screen();
   app_draw_header(&st);
   app_draw_list();
@@ -675,6 +678,5 @@ void FT8_App_Run(void)
   /* Full-screen overlay exit rule: invalidate UI caches + clear INFO strip */
   FT8_SetStripUI(true);
   FT8_SetEnabled(false);   /* decode runs only inside this app */
-  SDR_UI_InvalidateCaches();
-  SDR_UI_ClearCWText();
+  SDR_UI_SetOverlayActive(false);   /* caches + footer + INFO strip */
 }

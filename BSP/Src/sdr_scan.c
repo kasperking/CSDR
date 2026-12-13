@@ -42,19 +42,20 @@ static void push_ln(uint16_t y)
 /* ════════════════════════════════════════════════
  *  Layout constants
  * ════════════════════════════════════════════════ */
-#define SC_Y0         62U          /* top of scan zone (below topbar)    */
-#define SC_TITLE_H    14U          /* title bar rows                     */
-#define SC_FREQ_H     10U          /* frequency axis rows below plot     */
-#define SC_HINT_H     10U          /* hint / result bar rows at bottom   */
-/* Total zone ends at FTR_Y-1 (Y=62..229) so the footer is never overwritten */
-#define SC_PLT_Y      (SC_Y0 + SC_TITLE_H)                                    /* 76  */
-#define SC_PLT_H      (FTR_Y - SC_PLT_Y - SC_FREQ_H - SC_HINT_H)             /* 134 */
-#define SC_PLT_Y2     (SC_PLT_Y + SC_PLT_H)                                   /* 210 */
-#define SC_FREQ_Y     SC_PLT_Y2                                                /* 210 */
-#define SC_HINT_Y     (SC_FREQ_Y + SC_FREQ_H)                                 /* 220 */
-#define SC_LBL_W      26U          /* left margin for Y-axis labels      */
+/* Full screen (overlay owns the LCD), text = 2x-scaled 6x8 font
+ * (LCD_LineStr2x, LCD_CH2X_W × LCD_CH2X_H = 12×16 px). */
+#define SC_Y0          0U          /* top of scan screen                 */
+#define SC_TITLE_H    24U          /* title bar rows                     */
+#define SC_FREQ_H     20U          /* frequency axis rows below plot     */
+#define SC_HINT_H     20U          /* hint / result bar rows at bottom   */
+#define SC_PLT_Y      (SC_Y0 + SC_TITLE_H)                                    /* 24  */
+#define SC_PLT_H      (LCD_H - SC_PLT_Y - SC_FREQ_H - SC_HINT_H)             /* 256 */
+#define SC_PLT_Y2     (SC_PLT_Y + SC_PLT_H)                                   /* 280 */
+#define SC_FREQ_Y     SC_PLT_Y2                                                /* 280 */
+#define SC_HINT_Y     (SC_FREQ_Y + SC_FREQ_H)                                 /* 300 */
+#define SC_LBL_W      40U          /* left margin for Y-axis labels ("5.0") */
 #define SC_PLT_X      SC_LBL_W    /* plot left edge (px)                */
-#define SC_PLT_W      (LCD_W - SC_LBL_W)   /* plot width = 294px        */
+#define SC_PLT_W      (LCD_W - SC_LBL_W)   /* plot width = 440px        */
 
 /* ── SWR axis: 1.0 (top=good) → 5.0 (bottom=bad) ── */
 #define SC_SWR_MIN    1.0f
@@ -237,10 +238,10 @@ static void scan_draw_zone(uint32_t start_hz, uint32_t stop_hz,
     uint16_t    lbl_gy[6]  = {SC_PLT_Y2 - 1U, grid_y[0], grid_y[1],
                                grid_y[2], grid_y[3], SC_PLT_Y};
     for (int l = 0; l < 6; l++) {
-        int16_t y0 = (int16_t)lbl_gy[l] - (int16_t)(Font6x8.height / 2U);
+        int16_t y0 = (int16_t)lbl_gy[l] - (int16_t)(LCD_CH2X_H / 2U);
         if (y0 < (int16_t)SC_PLT_Y)                         y0 = (int16_t)SC_PLT_Y;
-        if (y0 + (int16_t)Font6x8.height > (int16_t)SC_PLT_Y2)
-            y0 = (int16_t)SC_PLT_Y2 - (int16_t)Font6x8.height;
+        if (y0 + (int16_t)LCD_CH2X_H > (int16_t)SC_PLT_Y2)
+            y0 = (int16_t)SC_PLT_Y2 - (int16_t)LCD_CH2X_H;
         lbl_y0[l] = (uint16_t)y0;
     }
 
@@ -258,8 +259,8 @@ static void scan_draw_zone(uint32_t start_hz, uint32_t stop_hz,
             uint16_t *ln = LN;
             bool edge = (fr == 0U || fr == SC_TITLE_H - 1U);
             LCD_LineFill(ln, 0U, LCD_W, edge ? UI_BORDER : SC_TITLE_BG);
-            if (!edge && fr >= 3U && fr < 3U + Font6x8.height) {
-                LCD_LineStr(ln, 0U, fr - 3U, buf, &Font6x8, SC_TITLE_FG, SC_TITLE_BG);
+            if (!edge && fr >= 4U && fr < 4U + LCD_CH2X_H) {
+                LCD_LineStr2x(ln, 0U, fr - 4U, buf, SC_TITLE_FG, SC_TITLE_BG);
             }
             push_ln((uint16_t)(SC_Y0 + fr));
         }
@@ -270,11 +271,11 @@ static void scan_draw_zone(uint32_t start_hz, uint32_t stop_hz,
         uint16_t *ln = LN;
         LCD_LineFill(ln, 0U, LCD_W, SC_BG);
 
-        /* Y-axis labels in left margin (one label occupies Font6x8.height rows) */
+        /* Y-axis labels in left margin (one label occupies LCD_CH2X_H rows) */
         for (int l = 0; l < 6; l++) {
-            if (y >= lbl_y0[l] && y < lbl_y0[l] + Font6x8.height) {
-                LCD_LineStr(ln, 1U, y - lbl_y0[l],
-                            lbl_str[l], &Font6x8, lbl_col[l], SC_BG);
+            if (y >= lbl_y0[l] && y < lbl_y0[l] + LCD_CH2X_H) {
+                LCD_LineStr2x(ln, 1U, y - lbl_y0[l],
+                            lbl_str[l], lbl_col[l], SC_BG);
                 break;
             }
         }
@@ -320,20 +321,20 @@ static void scan_draw_zone(uint32_t start_hz, uint32_t stop_hz,
                  (unsigned long)(ek / 1000U), (unsigned long)(ek % 1000U));
         snprintf(c_str, sizeof(c_str), "%lu.%03lu",
                  (unsigned long)(ck / 1000U), (unsigned long)(ck % 1000U));
-        uint16_t e_x = (uint16_t)(LCD_W - (uint16_t)(strlen(e_str)) * Font6x8.width - 2U);
+        uint16_t e_x = (uint16_t)(LCD_W - (uint16_t)(strlen(e_str)) * LCD_CH2X_W - 2U);
         uint16_t c_x = (uint16_t)(SC_PLT_X + SC_PLT_W / 2U
-                        - (uint16_t)(strlen(c_str)) * Font6x8.width / 2U);
+                        - (uint16_t)(strlen(c_str)) * LCD_CH2X_W / 2U);
 
         for (uint16_t fr = 0U; fr < SC_FREQ_H; fr++) {
             uint16_t *ln = LN;
             LCD_LineFill(ln, 0U, LCD_W, SC_BG);
             if (fr == 0U) {
                 LCD_LineFill(ln, SC_PLT_X, SC_PLT_W, SC_GRID);
-            } else if (fr >= 1U && fr < 1U + Font6x8.height) {
-                uint16_t frow = fr - 1U;
-                LCD_LineStr(ln, SC_PLT_X, frow, s_str, &Font6x8, SC_AXIS_FG, SC_BG);
-                LCD_LineStr(ln, e_x,      frow, e_str, &Font6x8, SC_AXIS_FG, SC_BG);
-                LCD_LineStr(ln, c_x,      frow, c_str, &Font6x8, SC_AXIS_FG, SC_BG);
+            } else if (fr >= 3U && fr < 3U + LCD_CH2X_H) {
+                uint16_t frow = fr - 3U;
+                LCD_LineStr2x(ln, SC_PLT_X, frow, s_str, SC_AXIS_FG, SC_BG);
+                LCD_LineStr2x(ln, e_x,      frow, e_str, SC_AXIS_FG, SC_BG);
+                LCD_LineStr2x(ln, c_x,      frow, c_str, SC_AXIS_FG, SC_BG);
             }
             push_ln((uint16_t)(SC_FREQ_Y + fr));
         }
@@ -344,7 +345,8 @@ static void scan_draw_zone(uint32_t start_hz, uint32_t stop_hz,
         uint16_t *ln = LN;
         LCD_LineFill(ln, 0U, LCD_W, SC_BG);
 
-        if (fr < Font6x8.height) {
+        if (fr >= 2U && fr < 2U + LCD_CH2X_H) {
+            uint16_t frow = (uint16_t)(fr - 2U);
             if (done) {
                 if (min_swr != 0xFFFFU) {
                     uint32_t min_hz  = start_hz + min_idx * SCAN_STEP_HZ;
@@ -357,11 +359,11 @@ static void scan_draw_zone(uint32_t start_hz, uint32_t stop_hz,
                 } else {
                     snprintf(buf, sizeof(buf), " No data  [F4=EXIT]");
                 }
-                LCD_LineStr(ln, 0U, fr, buf, &Font6x8, SC_MIN_MRK, SC_BG);
+                LCD_LineStr2x(ln, 0U, frow, buf, SC_MIN_MRK, SC_BG);
             } else {
                 snprintf(buf, sizeof(buf), " %lu/%lu  [F4=ABORT]",
                          (unsigned long)cur_pt, (unsigned long)npts);
-                LCD_LineStr(ln, 0U, fr, buf, &Font6x8, SC_AXIS_FG, SC_BG);
+                LCD_LineStr2x(ln, 0U, frow, buf, SC_AXIS_FG, SC_BG);
                 /* Progress bar on the right */
                 if (npts > 0U) {
                     uint16_t bar_x = (uint16_t)(LCD_W - 152U);
@@ -398,6 +400,11 @@ void SWR_Scan_Run(void)
 
     memset(s_swr, 0, sizeof(s_swr));
 
+    /* Full screen: park the main-UI zone renderers (each point keys TX, which
+     * would otherwise blank SPEC/WF and draw TX meters over the plot). */
+    SDR_UI_SetOverlayActive(true);
+    bool ina_fault = false;
+
     /* Initial display (empty plot, 0/N progress) */
     scan_draw_zone(start_hz, stop_hz, 0U, npts, false);
 
@@ -412,7 +419,7 @@ void SWR_Scan_Run(void)
         /* Protection tripped / OC latched: stop the sweep */
         if (!PA_Protect_IsTxAllowed() || g_pa_oc.fault_latched) break;
         /* INA226 offline: csdr_apply_tx refuses every key-down — stop */
-        if (!g_pa_oc.ina_ok) { SDR_UI_DrawCWText("TX BLOCKED: INA226 FAULT"); break; }
+        if (!g_pa_oc.ina_ok) { ina_fault = true; break; }
 
         /* Out of the ham bands while locked: leave a gap, no RF */
         if (TxUnlock_FreqAllowed(freq))
@@ -447,12 +454,11 @@ void SWR_Scan_Run(void)
     (void)Encoder_GetButton(&g_encoder);
     (void)Encoder_GetLongPress(&g_encoder);
 
-    /* The scan painted over VFO/sidebar/INFO/spectrum zones whose redraw
-     * paths are cache-gated: without invalidation the DIRTY_ALL refresh
-     * skips them and scan pixels stay on screen.  INFO strip has no
-     * DIRTY_ALL redraw path at all — clear it explicitly here. */
-    SDR_UI_InvalidateCaches();
-    SDR_UI_ClearCWText();
+    /* The scan painted the whole screen: overlay exit drops every
+     * partial-redraw cache and repaints footer + INFO strip; DIRTY_ALL below
+     * repaints the rest. */
+    SDR_UI_SetOverlayActive(false);
+    if (ina_fault) SDR_UI_DrawCWText("TX BLOCKED: INA226 FAULT");
 
     /* Signal main loop to redraw everything */
     g_sdr.display_dirty = DIRTY_ALL;

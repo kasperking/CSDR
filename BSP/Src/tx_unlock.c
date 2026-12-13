@@ -148,7 +148,7 @@ void TxUnlock_PersistCounters(void) { txul_flash_write(); }
 /* ════ Full-screen unlock/status UI ════════════════════════════════════════ */
 
 #define LN  LCD_GetLineBuf()
-#define UL_X          10U
+#define UL_X           8U
 
 #define UL_BG         0x0843U   /* dark blue-gray background      */
 #define UL_BORDER     0x10A2U
@@ -179,32 +179,37 @@ static int32_t enc_read_delta(void)
 }
 static void enc_flush(void) { s_enc_last = __HAL_TIM_GET_COUNTER(&htim4); }
 
-/* ── Render helpers ───────────────────────────────────────────────────────── */
+/* ── Render helpers ───────────────────────────────────────────────────────
+ * Full screen, 2x-scaled Font6x8 text (LCD_LineStr2x, 12×16 px, 39 cols). */
+#define UL_HDR_H    30U
+#define UL_ROW_H    24U
+#define UL_HINT_H   20U
+#define UL_TOAST_H  52U
+#define UL_TOAST_Y  ((uint16_t)((LCD_H - UL_TOAST_H) / 2U))
+
 static void row_header(const char *title, uint16_t *y)
 {
-  for (uint16_t fr = 0U; fr < 16U; fr++) {
+  const uint16_t t0 = (uint16_t)((UL_HDR_H - LCD_CH2X_H) / 2U);
+  uint16_t tw = (uint16_t)(strlen(title) * LCD_CH2X_W);
+  uint16_t tx = (tw < LCD_W) ? (uint16_t)((LCD_W - tw) / 2U) : 0U;
+  for (uint16_t fr = 0U; fr < UL_HDR_H; fr++) {
     uint16_t *ln = LN;
-    LCD_LineFill(ln, 0U, LCD_W, UI_BG);
-    LCD_LineFill(ln, UL_X, (uint16_t)(LCD_W - 2U * UL_X),
-                 (fr == 0U || fr == 15U) ? UL_BORDER : UL_HDR_BG);
-    ln[UL_X]                 = sw16(UL_BORDER);
-    ln[LCD_W - UL_X - 1U]    = sw16(UL_BORDER);
-    if (fr >= 4U && fr < 4U + (uint16_t)Font6x8.height) {
-      uint16_t tx = (uint16_t)(UL_X + ((LCD_W - 2U * UL_X) -
-                    (uint16_t)strlen(title) * Font6x8.width) / 2U);
-      LCD_LineStr(ln, tx, fr - 4U, title, &Font6x8, 0xFFFFU, UL_HDR_BG);
-    }
+    LCD_LineFill(ln, 0U, LCD_W, (fr == UL_HDR_H - 1U) ? UL_BORDER : UL_HDR_BG);
+    if (fr >= t0 && fr < t0 + LCD_CH2X_H)
+      LCD_LineStr2x(ln, tx, fr - t0, title, 0xFFFFU, UL_HDR_BG);
     push_ln((*y)++);
   }
 }
 
-static void row_text(uint16_t y, uint8_t h, const char *s, uint16_t fg)
+/* One text row of height h (text vertically centred); s may be NULL = blank */
+static void row_text(uint16_t y, uint16_t h, const char *s, uint16_t fg)
 {
+  const uint16_t t0 = (h > LCD_CH2X_H) ? (uint16_t)((h - LCD_CH2X_H) / 2U) : 0U;
   for (uint16_t fr = 0U; fr < h; fr++) {
     uint16_t *ln = LN;
     LCD_LineFill(ln, 0U, LCD_W, UL_BG);
-    if (s != NULL && s[0] != '\0' && fr < (uint16_t)Font6x8.height)
-      LCD_LineStr(ln, UL_X, fr, s, &Font6x8, fg, UL_BG);
+    if (s != NULL && s[0] != '\0' && fr >= t0 && fr < t0 + LCD_CH2X_H)
+      LCD_LineStr2x(ln, UL_X, fr - t0, s, fg, UL_BG);
     push_ln((uint16_t)(y + fr));
   }
 }
@@ -222,23 +227,23 @@ static void fmt_device_id(char *out, size_t n)
 static void render_screen(void)
 {
   char buf[48];
-  uint16_t y = (uint16_t)ZONE_SPEC_Y;
+  uint16_t y = 0U;
   bool unl = (g_txul.unlocked != 0U);
 
   row_header("TX BAND UNLOCK", &y);
 
   snprintf(buf, sizeof buf, "STATUS: %s",
-           unl ? "UNLOCKED (OOB TX ON)" : "LOCKED (HAM BANDS ONLY)");
-  row_text(y, 12U, buf, unl ? UL_WARN : UL_OK); y += 12U;
+           unl ? "UNLOCKED (OOB TX ON)" : "LOCKED (HAM ONLY)");
+  row_text(y, UL_ROW_H, buf, unl ? UL_WARN : UL_OK); y += UL_ROW_H;
 
-  snprintf(buf, sizeof buf, "Unlocks:%lu  Refused:%lu  Tamper:%u",
+  snprintf(buf, sizeof buf, "Unlocks:%lu Refused:%lu Tamper:%u",
            (unsigned long)g_txul.unlock_count, (unsigned long)g_txul.fail_count,
            (unsigned)g_txul.tamper_count);
-  row_text(y, 12U, buf, UL_LBL); y += 12U;
+  row_text(y, UL_ROW_H, buf, UL_LBL); y += UL_ROW_H;
 
   snprintf(buf, sizeof buf, "Out-of-band TX keys: %lu",
            (unsigned long)g_txul.oob_tx_count);
-  row_text(y, 12U, buf, UL_LBL); y += 12U;
+  row_text(y, UL_ROW_H, buf, UL_LBL); y += UL_ROW_H;
 
   if (g_txul.unlock_count == 0U)
     snprintf(buf, sizeof buf, "Last unlock: never");
@@ -247,41 +252,53 @@ static void render_screen(void)
              g_txul.last_hh, g_txul.last_mm, g_txul.last_ss);
   else
     snprintf(buf, sizeof buf, "Last unlock: (clock not set)");
-  row_text(y, 14U, buf, UL_LBL); y += 14U;
+  row_text(y, UL_ROW_H, buf, UL_LBL); y += UL_ROW_H;
 
+  row_text(y, UL_ROW_H / 2U, NULL, UL_FG); y += UL_ROW_H / 2U;   /* spacer */
+
+  const char *hint;
   if (!unl) {
     char id[32];
+    row_text(y, UL_ROW_H, "DEVICE ID:", UL_LBL); y += UL_ROW_H;
     fmt_device_id(id, sizeof id);
-    snprintf(buf, sizeof buf, "DEVICE ID: %s", id);
-    row_text(y, 13U, buf, UL_FG); y += 13U;
+    row_text(y, UL_ROW_H, id, UL_FG); y += UL_ROW_H;
     snprintf(buf, sizeof buf, "SEQ: %lu", (unsigned long)(g_txul.unlock_count + 1U));
-    row_text(y, 13U, buf, UL_DIGIT_FG); y += 13U;
-    row_text(y, 10U, "ENC=APPLY LICENSE   F4=EXIT", UL_HINT); y += 11U;
+    row_text(y, UL_ROW_H, buf, UL_DIGIT_FG); y += UL_ROW_H;
+    hint = "ENC=APPLY LICENSE   F4=EXIT";
   } else {
-    row_text(y, 13U, "RE-LOCK OUT-OF-BAND TX?", UL_FG); y += 13U;
-    row_text(y, 10U, "ENC=RE-LOCK   F4=KEEP UNLOCKED", UL_HINT); y += 11U;
+    row_text(y, UL_ROW_H, "RE-LOCK OUT-OF-BAND TX?", UL_FG); y += UL_ROW_H;
+    hint = "ENC=RE-LOCK  F4=KEEP UNLOCKED";
+  }
+  uint16_t hint_y = (uint16_t)(LCD_H - UL_HINT_H);
+  if (y < hint_y) row_text(y, (uint16_t)(hint_y - y), NULL, UL_FG);
+  row_text(hint_y, UL_HINT_H, hint, UL_HINT);
+}
+
+/* Centred 2-line box over the screen (no wait) */
+static void toast_box(const char *l1, const char *l2)
+{
+  const uint16_t x0 = 8U, w = (uint16_t)(LCD_W - 16U), x1 = (uint16_t)(x0 + w - 1U);
+  for (uint16_t fr = 0U; fr < UL_TOAST_H; fr++) {
+    uint16_t *ln = LN;
+    bool edge = (fr == 0U || fr == UL_TOAST_H - 1U);
+    LCD_LineFill(ln, x0, w, edge ? UL_BORDER : UL_TOAST_BG);
+    if (!edge) {
+      ln[x0] = sw16(UL_BORDER);
+      ln[x1] = sw16(UL_BORDER);
+      if (fr >= 6U && fr < 6U + LCD_CH2X_H && l1 && l1[0])
+        LCD_LineStr2x(ln, (uint16_t)(x0 + 8U), fr - 6U, l1, 0xFFFFU, UL_TOAST_BG);
+      if (fr >= 28U && fr < 28U + LCD_CH2X_H && l2 && l2[0])
+        LCD_LineStr2x(ln, (uint16_t)(x0 + 8U), fr - 28U, l2, UL_DIGIT_FG, UL_TOAST_BG);
+    }
+    uint16_t y = (uint16_t)(UL_TOAST_Y + fr);
+    LCD_PushWindow(x0, y, x1, y, ln + x0, w);
   }
 }
 
-/* Toast: two centred lines, ~1.3 s, audio pumped throughout (no dead stall). */
+/* Toast: two lines, ~1.3 s, audio pumped throughout (no dead stall). */
 static void toast(const char *l1, const char *l2)
 {
-  uint16_t y = (uint16_t)(ZONE_SPEC_Y + 44U);
-  for (uint16_t fr = 0U; fr < 30U; fr++) {
-    uint16_t *ln = LN;
-    LCD_LineFill(ln, 0U, LCD_W, UI_BG);
-    bool edge = (fr == 0U || fr == 29U);
-    LCD_LineFill(ln, UL_X, (uint16_t)(LCD_W - 2U * UL_X), edge ? UL_BORDER : UL_TOAST_BG);
-    if (!edge) {
-      ln[UL_X]              = sw16(UL_BORDER);
-      ln[LCD_W - UL_X - 1U] = sw16(UL_BORDER);
-      if (fr >= 4U && fr < 4U + (uint16_t)Font6x8.height && l1 && l1[0])
-        LCD_LineStr(ln, (uint16_t)(UL_X + 8U), fr - 4U, l1, &Font6x8, 0xFFFFU, UL_TOAST_BG);
-      if (fr >= 16U && fr < 16U + (uint16_t)Font6x8.height && l2 && l2[0])
-        LCD_LineStr(ln, (uint16_t)(UL_X + 8U), fr - 16U, l2, &Font6x8, UL_DIGIT_FG, UL_TOAST_BG);
-    }
-    push_ln((uint16_t)(y + fr));
-  }
+  toast_box(l1, l2);
   uint32_t t0 = HAL_GetTick();
   while ((HAL_GetTick() - t0) < 1300U) CSDR_ProcessAudioPending();
 }
@@ -338,6 +355,7 @@ void TxUnlock_Run(void)
   Key_Sync(&k_enc); Key_Sync(&k_f1); Key_Sync(&k_f2); Key_Sync(&k_f4);
   enc_flush();
 
+  SDR_UI_SetOverlayActive(true);   /* full screen: park main-UI renderers */
   render_screen();
 
   for (;;) {
@@ -361,7 +379,7 @@ void TxUnlock_Run(void)
     /* Locked → apply the signed license from FLASH_ADDR_TX_LICENSE. */
     (void)enc_read_delta();                   /* rotation has no meaning here */
     if (Key_Press(&k_enc)) {
-      row_text((uint16_t)(ZONE_SPEC_Y + 44U), 12U, "VERIFYING...", UL_FG);
+      toast_box("VERIFYING...", NULL);
       lic_result_t r = license_check(g_txul.unlock_count + 1U, txul_yield);
       if (r == LIC_OK) {
         g_txul.unlocked = 1U;
@@ -388,7 +406,7 @@ void TxUnlock_Run(void)
     if (Key_Press(&k_f4)) break;              /* cancel */
   }
 
-  /* Full-screen overlay exit rule: drop partial-redraw caches + any CW text. */
-  SDR_UI_InvalidateCaches();
-  SDR_UI_ClearCWText();
+  /* Full-screen overlay exit: caches dropped, footer + INFO/CW strip
+   * repainted (caller sets DIRTY_ALL for the rest). */
+  SDR_UI_SetOverlayActive(false);
 }
