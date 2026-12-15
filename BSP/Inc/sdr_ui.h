@@ -100,33 +100,26 @@ extern "C" {
 #define FTR_H   32U
 #define FTR_Y2 320U
 
-/* S-meter ruler (ST7796 32-row MTR zone):
- *   rows  1– 8: scale labels + inline S-value (Font5x8)
- *   rows 10–13: major ticks (4 px), rows 12–13: minor ticks (2 px)
- *   row  14:    top rail (1-px horizontal line)
- *   rows 17–18: 2-px continuous signal line (SM_LINE_R0, SM_LINE_H)
- *   row  22:    bottom rail; rows 23+: TX meter / unused           */
-
 /* No compact STATUS zone on ST7796 */
 
 
 /* ── Zoom levels: 0=±24k  1=±12k  2=±6k  3=±3k ─────────────────────────── */
 #define SPEC_ZOOM_COUNT  4U
 
-/* ── S-meter ruler geometry ─────────────────────────────────────────────── *
- *  SM_UNIT_W  : tick pitch (18 px); 12 × 18 = 216 px ruler
- *  SM_RULER_W : derived — total ruler span in pixels
- *  SM_START_X : left margin before first tick
- *
- *  Fit check (MTR_W=312):
- *    ruler_end = SM_START_X + SM_RULER_W = 218
- *    val_x     = ruler_end + 4 = 222
- *    max label "+40" = 3 × 6 px = 18 px → ends at 240 ≤ MTR_W  ✓
+/* ── S-meter bar geometry (MTR zone 312×32; layout in sdr_ui.c) ─────────── *
+ *  IARU Region 1 scale: S9 = −73 dBm, 6 dB per S-unit.
+ *    S0..S9      : SM_SUNIT_W px per unit           (9 × 16 = 144 px)
+ *    S9..S9+60 dB: SM_OVER_W px                     (72 px, 1.2 px/dB)
+ *  Ruler x = SM_START_X .. SM_START_X+SM_RULER_W (4..220); the 2× readout
+ *  (S-value / SWR) sits right-aligned at x ≤ 308.
  * ─────────────────────────────────────────────────────────────────────────── */
-#define SM_BARS      12U
-#define SM_UNIT_W    18U
-#define SM_START_X    2U
-#define SM_RULER_W   (SM_BARS * SM_UNIT_W)   /* 216 px */
+#define SM_START_X    4U
+#define SM_SUNIT_W   16U
+#define SM_OVER_W    72U
+#define SM_RULER_W   (9U * SM_SUNIT_W + SM_OVER_W)   /* 216 px */
+#define SM_S9_X      (SM_START_X + 9U * SM_SUNIT_W)  /* 148    */
+#define SM_DBM_S0    (-127)                          /* S0 edge */
+#define SM_DBM_S9    (-73)
 
 /* ── Legacy aliases (used by menu.c / sdr_scan.c) ──── */
 #define ZONE_SPEC_Y   SPEC_Y
@@ -171,9 +164,10 @@ extern "C" {
 #define UI_S1_6           0x07E0U
 #define UI_S7_9           0xFFE0U
 #define UI_S9P            0xF800U
-#define UI_SMETER_BG      0x1082U
-#define UI_SMETER_TICK    0xC618U   /* scale labels, ticks, rails — bright gray  */
-#define UI_SMETER_ACT     0x0720U   /* active signal line — RF green (≈231/255 G, classic meter) */
+#define UI_SMETER_BG      0x18C3U   /* empty bar track — dark gray */
+#define UI_SMETER_TICK    0xC618U   /* scale labels, ticks — bright gray  */
+#define UI_SMETER_ACT     0x0720U   /* bar fill up to S9 — RF green (≈231/255 G, classic meter) */
+#define UI_SMETER_PEAK    0xFFFFU   /* peak-hold mark */
 
 #define UI_STATUS_LBL     0x3433U   /* dimmed label — note: has slight blue tint (B>R) */
 #define UI_STATUS_VAL     0xFFFFU
