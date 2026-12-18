@@ -1117,7 +1117,7 @@ static void MX_GPIO_Init(void)
 
   /*Configure GPIO pin Output Level — shared control bus idles LOW (595 SRCLK,
     PE4312 CLK and MCP4822 SCK all shift on the rising edge), BPF RCLK LOW. */
-  HAL_GPIO_WritePin(GPIOA, CTL_SCK_Pin|CTL_SDO_Pin|FLASH_CS_Pin, GPIO_PIN_RESET);
+  HAL_GPIO_WritePin(GPIOA, CTL_SCK_Pin|CTL_SDO_Pin|PA_BIAS_EN_Pin|FLASH_CS_Pin, GPIO_PIN_RESET);
 
   /*Configure GPIO pin Output Level — 74AHC595 OE is active-LOW and tri-states
     Q0-Q7 when HIGH: park HIGH at boot so the 3253 OE pull-ups hold every mux
@@ -1143,8 +1143,10 @@ static void MX_GPIO_Init(void)
   /*Configure GPIO pin Output Level — LCD_RESET deasserted high before FMC/LCD init */
   HAL_GPIO_WritePin(LCD_RESET_GPIO_Port, LCD_RESET_Pin, GPIO_PIN_SET);
 
-  /*Configure GPIO pins : CTL_SCK_Pin CTL_SDO_Pin FLASH_CS_Pin */
-  GPIO_InitStruct.Pin = CTL_SCK_Pin|CTL_SDO_Pin|FLASH_CS_Pin;
+  /*Configure GPIO pins : CTL_SCK_Pin CTL_SDO_Pin PA_BIAS_EN_Pin FLASH_CS_Pin
+    PA_BIAS_EN (PA10) LOW = bias PA bị kẹp (khớp R201 47k kéo xuống trên PA
+    board); PA_Bias_Init mới cho phép khi đã nạp xong bias. */
+  GPIO_InitStruct.Pin = CTL_SCK_Pin|CTL_SDO_Pin|PA_BIAS_EN_Pin|FLASH_CS_Pin;
   GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
   GPIO_InitStruct.Pull = GPIO_NOPULL;
   GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;

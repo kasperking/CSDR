@@ -1,6 +1,7 @@
 /* QSE carrier-leak DC trim — PWM TIM1 CH1/CH2 (PA8/PA9). Xem tx_dc_trim.h. */
 #include "tx_dc_trim.h"
 #include "stm32h7xx_hal.h"
+#include "main.h"         /* Q_BIAS_Pin / I_BIAS_Pin */
 #include "csdr_app.h"     /* g_tx_iq_cal, BAND_COUNT */
 
 static int16_t s_i = 0, s_q = 0;
@@ -33,7 +34,7 @@ void TxDcTrim_Init(void)
   TIM1->CR1   = TIM_CR1_ARPE | TIM_CR1_CEN;
 
   GPIO_InitTypeDef gi = {
-    .Pin       = GPIO_PIN_8 | GPIO_PIN_9,
+    .Pin       = Q_BIAS_Pin | I_BIAS_Pin,   /* PA8 CH1 / PA9 CH2 (main.h) */
     .Mode      = GPIO_MODE_AF_PP,
     .Pull      = GPIO_NOPULL,
     .Speed     = GPIO_SPEED_FREQ_LOW,  /* sườn chậm — chỉ cần mức DC */

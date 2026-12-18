@@ -62,9 +62,10 @@ extern "C" {
  *  (và bias driver) về GND.  HIGH = cho phép bias, LOW = kẹp bias.
  *  Active-HIGH và R201 kéo xuống → lúc reset/hi-Z/rút cáp bias luôn bị kẹp.
  *  ALERT (INA226) vẫn cắt cứng qua D200 bất kể mức chân này.
- *  Module tự init (giống DAC_CS) — .ioc chỉ cần để PA10 trống. */
-#define PA_BIAS_EN_GPIO_PORT    GPIOA
-#define PA_BIAS_EN_GPIO_PIN     GPIO_PIN_10
+ *  .ioc khai báo PA10 = GPIO_Output label PA_BIAS_EN (mặc định LOW) →
+ *  MX_GPIO_Init kẹp bias ngay từ boot; PA_Bias_Init init lại (idempotent). */
+#define PA_BIAS_EN_GPIO_PORT    PA_BIAS_EN_GPIO_Port
+#define PA_BIAS_EN_GPIO_PIN     PA_BIAS_EN_Pin
 
 /* Đóng/cắt đường bias trên PA board — 1 lần ghi BSRR, atomic, gọi được từ
  * ISR.  Dùng trực tiếp chỉ cho đường TX "bypass" csdr_apply_tx (SWR scan)

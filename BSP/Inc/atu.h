@@ -58,7 +58,8 @@
   *      not just belt-and-braces: it is the only thing holding OE HIGH
   *      between power-on and ATU_Init().
   *
-  *  PA8, PA9 and PA10 are left free.
+  *  PA8/PA9 = Q_BIAS/I_BIAS (TIM1 QSE DC trim), PA10 = PA_BIAS_EN; PD2 is
+  *  the only free GPIO left (2026-12-15).
   *
   *  ── Shift word bit map (LOGICAL) ──────────────────────────────────────────
   *  The bits below are logical relay numbers (K501..K516 = bit0..bit15):
@@ -137,7 +138,7 @@ extern "C" {
 #include <stdint.h>
 #include <stdbool.h>
 
-/* Control GPIO lives in CSDR.ioc (PB3/PD2/PD3/PD7, GPIO_Output, Locked) and
+/* Control GPIO lives in CSDR.ioc (PB3/PD7, GPIO_Output, Locked) and
  * therefore in main.h — no private copies here, so CubeMX cannot hand these
  * pins to a peripheral behind the driver s back. */
 

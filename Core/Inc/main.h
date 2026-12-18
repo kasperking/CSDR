@@ -85,6 +85,8 @@ void Error_Handler(void);
 #define CTL_SDO_GPIO_Port GPIOA
 #define GPS_CLK2_Pin GPIO_PIN_7
 #define GPS_CLK2_GPIO_Port GPIOA
+#define PA_BIAS_EN_Pin GPIO_PIN_10
+#define PA_BIAS_EN_GPIO_Port GPIOA
 #define BPF_RCLK_Pin GPIO_PIN_4
 #define BPF_RCLK_GPIO_Port GPIOC
 #define BPF_OE_Pin GPIO_PIN_5
@@ -137,6 +139,16 @@ void Error_Handler(void);
 #define AUDIO_SD_GPIO_Port GPIOC
 
 /* USER CODE BEGIN Private defines */
+/* QSE carrier-null DC trim — TIM1 PWM, tự init trong tx_dc_trim.c (timer chạy
+ * trước rồi mới chuyển chân sang AF1).  .ioc chỉ giữ chỗ PA8/PA9 dưới dạng
+ * tín hiệu TIM1_CH1/CH2 mà KHÔNG bật TIM1 → CubeMX không sinh MX_TIM1_Init.
+ * Đặt ở USER CODE để regen không làm mất (nếu regen cũng sinh, định nghĩa
+ * trùng y hệt là hợp lệ trong C). */
+#define Q_BIAS_Pin GPIO_PIN_8          /* TIM1_CH1 → U13 INA+ (tầng A = −Q) */
+#define Q_BIAS_GPIO_Port GPIOA
+#define I_BIAS_Pin GPIO_PIN_9          /* TIM1_CH2 → U13 INB+ (tầng B = −I) */
+#define I_BIAS_GPIO_Port GPIOA
+/* PD2 (U1 pin 83): chân GPIO DUY NHẤT còn trống trên LQFP100 (2026-12-15). */
 
 /* USER CODE END Private defines */
 
