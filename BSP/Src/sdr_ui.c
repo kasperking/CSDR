@@ -1329,25 +1329,29 @@ void SDR_UI_DrawVFO(const SDR_UI_State_t *ui)
   /* Gap between primary and secondary VFO.  Secondary uses MED (12x16 px). */
   const uint16_t sub_y  = (uint16_t)(freq_top + BIG_H + 10U);  /* row 36: below divider */
   const uint16_t div_y  = (uint16_t)(freq_top + BIG_H + 7U);   /* row 33, centred in gap */
-  /* RX/TX text-only badge.
-   * rt_by chosen so text rows (rt_by+2 .. rt_by+2+MED_H) coincide with
-   * the vertical centre of the BIG digits, giving side-by-side alignment. */
-  const uint16_t rt_bad_w = (uint16_t)(2U * MED_W + 6U);
-  const uint16_t rt_bad_h = (uint16_t)(MED_H + 4U);
-  uint16_t rt_bx    = (uint16_t)(VFO_W - 22U - rt_bad_w);
-  const uint16_t rt_by    = (uint16_t)(freq_top + (BIG_H - MED_H) / 2U - 2U);
+  /* RX/TX badge: same height as the 7-seg digits (rows freq_top..+BIG_H-1),
+   * right edge on the S-meter readout column (MTR_W-4) so the VFO row and
+   * the meter row below share one right margin.  RX = rounded outline,
+   * TX = filled red with white text. */
+  const uint16_t rt_bad_w = (uint16_t)(2U * MED_W + 16U);           /* 40 */
+  const uint16_t rt_bad_h = BIG_H;                                    /* 24 */
+  const uint16_t rt_bx    = (uint16_t)(VFO_W - 4U - rt_bad_w);        /* 268 */
+  const uint16_t rt_by    = freq_top;
+  const uint16_t rt_tx    = (uint16_t)(rt_bx + (rt_bad_w - 2U * MED_W) / 2U);
+  const uint16_t rt_ty    = (uint16_t)((rt_bad_h - MED_H) / 2U);
 
-  /* Frequency centering: each digit = BIG_W px, each '.' = 6 px */
+  /* Frequency: fixed right edge (digits never jump as the MHz part grows)
+   * chosen so the widest normal reading "xx.xxx.xxx" sits centred between
+   * the A/B indicator and the badge. */
+  const uint16_t vfoi_end  = (uint16_t)(2U + MED_W);
+  const uint16_t freq_maxw = (uint16_t)(8U * BIG_W + 2U * 6U);         /* 156 */
+  const uint16_t vfo_right_edge =
+      (uint16_t)(vfoi_end + (rt_bx - vfoi_end + freq_maxw) / 2U);      /* 219 */
   uint16_t total_w = 0U;
   for (const char *p = full_freq; *p; p++)
     total_w += (*p == '.') ? 6U : BIG_W;
-  uint16_t dig_area = VFO_W;
-  uint16_t fx_base = (dig_area > total_w) ? (uint16_t)((dig_area - total_w) / 2U) : 2U;
-  /* Right-align digits: units column always at x=180 (= xx.xxx.xxx right edge) */
-  const uint16_t vfo_right_edge = 2U + MED_W + 10U + 8U * BIG_W + 2U * 6U;  /* 180 */
-  fx_base = (uint16_t)(vfo_right_edge - total_w);
-  /* RX/TX badge right after the digits (mode moved to SBL) — fixed x=190 */
-  rt_bx = (uint16_t)(vfo_right_edge + 10U);
+  uint16_t fx_base = (total_w < vfo_right_edge)
+      ? (uint16_t)(vfo_right_edge - total_w) : 2U;
 
   /* VFO_SPLIT defined here (before the row loop) so pw_by can reference it.
    * PW badge starts exactly at the split → always lands in the lower section,
@@ -1378,11 +1382,27 @@ void SDR_UI_DrawVFO(const SDR_UI_State_t *ui)
         ln_medstr(ln, 4U, row - sub_y, sub_str, UI_FREQ_SUB, UI_VFO_BG);
     }
 
-    /* RX/TX: colored text only, transparent background */
+    /* RX/TX badge — 1-px rounded corners */
     if (row >= rt_by && row < rt_by + rt_bad_h) {
-      uint16_t br = row - rt_by;
-      if (br >= 2U && br < 2U + MED_H)
-        ln_medstr(ln, (uint16_t)(rt_bx + 3U), br - 2U, rt_str, rt_color, UI_VFO_BG);
+      uint16_t br   = row - rt_by;
+      bool     edge = (br == 0U || br == (uint16_t)(rt_bad_h - 1U));
+      bool     near = (br == 1U || br == (uint16_t)(rt_bad_h - 2U));
+      uint16_t txt_bg = UI_VFO_BG;
+      if (ui->tx_mode) {
+        uint16_t in = edge ? 2U : (near ? 1U : 0U);
+        LCD_LineFill(ln, (uint16_t)(rt_bx + in),
+                     (uint16_t)(rt_bad_w - 2U * in), rt_color);
+        txt_bg = rt_color;
+      } else if (edge) {
+        LCD_LineFill(ln, (uint16_t)(rt_bx + 2U), (uint16_t)(rt_bad_w - 4U), rt_color);
+      } else {
+        uint16_t in = near ? 1U : 0U;
+        LCD_LineFill(ln, (uint16_t)(rt_bx + in), 1U, rt_color);
+        LCD_LineFill(ln, (uint16_t)(rt_bx + rt_bad_w - 1U - in), 1U, rt_color);
+      }
+      if (br >= rt_ty && br < rt_ty + MED_H)
+        ln_medstr(ln, rt_tx, br - rt_ty, rt_str,
+                  ui->tx_mode ? UI_TX_FG : rt_color, txt_bg);
     }
 
     /* Watts readout — MED font, right-aligned under TX badge, TX mode only.
@@ -1401,11 +1421,11 @@ void SDR_UI_DrawVFO(const SDR_UI_State_t *ui)
     (void)div_y;
   }
 
-  /* RT badge ("TX"/"RX") sits in the upper section; tx_mode pushes it on
-   * every TX key/unkey (mode is drawn in SBL, not here). */
+  /* RT badge ("TX"/"RX", rows 2..25) sits in the upper section; tx_mode
+   * pushes it on every TX key/unkey (mode is drawn in SBL, not here). */
   bool rp_chg = false;
   rp_chg = !s_vfo_cache.valid
-          || s_vfo_cache.tx_mode != ui->tx_mode;  /* RT badge rows 6..21 in upper section */
+          || s_vfo_cache.tx_mode != ui->tx_mode;
 
   bool upper_chg = !s_vfo_cache.valid
       || s_vfo_cache.freq_hz    != ui->freq_hz
