@@ -297,10 +297,13 @@ Firmware usage pattern:
 ### Flash sector layout (W25Q NOR, current firmware)
 
 ```
-Sector 0   0x000000 .. 0x000FFF   4 KB   Settings (Flash_Settings_t + CRC32)
-Sector 1   0x001000 .. 0x001FFF   4 KB   SI5351 band calibration (future)
-Sectors 3-40  0x003000 .. 0x028FFF  152 KB  Boot logo (320×240 RGB565)
-0x029000 onwards                   Free — IQ capture / waterfall cache
+0x000000 .. 0x003FFF   16 KB   Settings (Flash_Settings_t + CRC32)
+0x004000 .. 0x007FFF   16 KB   Band cal (0x004000) + TX IQ cal (0x005000)
+0x008000 .. 0x052FFF  300 KB   Boot logo (480×320 RGB565; blank = built-in splash)
+0x058000 .. 0x067FFF   64 KB   Font data, FFT twiddle, FFT bitrev (write-assets)
+0x068000 .. 0x06BFFF   16 KB   TX unlock log, ATU memory, SWR cal, TX license
+0x06C000 onwards               Free
+(authoritative map: BSP/Inc/w25q.h)
 ```
 
 ### Future-proofing

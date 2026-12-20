@@ -48,6 +48,7 @@
 #include "rtty_decode.h"
 #include "tx_unlock.h"
 #include "terms.h"
+#include "boot_splash.h"
 #include <string.h>
 #include <stdio.h>
 #include <math.h>
@@ -700,26 +701,12 @@ void CSDR_Init(void)
   LCD_Render_Init();
   SDR_UI_Init();
 
-  /* Boot logo — read from SPI flash, center on display, hold 1.5 s.
-   * Skipped if flash failed or sector is erased (first pixel == 0xFFFF). */
-  if (boot_flash_ok) {
-    static uint16_t s_logo_raw[LCD_W];
-    if (Flash_ReadLogoScanline(&g_flash, 0U, LCD_W, s_logo_raw) == HAL_OK
-        && s_logo_raw[0] != 0xFFFFU) {
-      uint16_t *ln = LCD_GetLineBuf();
-      LCD_Clear(0x0000U);
-      for (uint16_t y = 0U; y < LCD_H; y++) {
-        if (y > 0U && Flash_ReadLogoScanline(&g_flash, y, LCD_W, s_logo_raw) != HAL_OK) break;
-        for (uint16_t x = 0U; x < LCD_W; x++) ln[x] = SWAP16(s_logo_raw[x]);
-        LCD_PushWindow(0U, y, (uint16_t)(LCD_W - 1U), y, ln, LCD_W);
-      }
-      HAL_Delay(1500U);
-    }
-  }
-
-  SDR_UI_DrawFrame(CSDR_AUDIO_SAMPLE_RATE, DSP_FFT_SIZE);
-  SDR_UI_SetFooterFreq((uint32_t)((int32_t)g_sdr.freq_hz - g_sdr.marker_offset_hz),
-                         (uint32_t)g_sdr.step);  /* footer ruler follows the LO center */
+  /* Boot splash — logo ảnh từ SPI flash nếu có (flash_tool.py logo-upload),
+   * không thì splash dựng sẵn.  Ở lại suốt phần init bên dưới với thanh
+   * tiến trình; BootSplash_Finish() + SDR_UI_DrawFrame chạy TRƯỚC CAT/USB
+   * Audio/SAI nên thời gian giữ màn hình không chạm pipeline audio/USB. */
+  BootSplash_Begin(&g_flash, boot_flash_ok, g_sdr.ft8_call);
+  BootSplash_Step(10U, "AUDIO CODEC");
 
   /* Delay nhỏ trước I2C để bus settle sau power-on */
   HAL_Delay(10);
@@ -737,6 +724,7 @@ void CSDR_Init(void)
   dbg_wm8731_ok = (uint32_t)WM8731_Init(&wm);  /* 0 = HAL_OK */
   if (dbg_wm8731_ok != HAL_OK) RuntimeDiag_SetFault(FAULT_CODEC);
 
+  BootSplash_Step(20U, "LO SYNTHESIZER");
   /* SI5351 */
   dbg_si5351_ok = (uint32_t)SI5351_Init(&g_si5351, &hi2c1, SI5351_I2C_ADDR, SI5351_XTAL_HZ);
   if (dbg_si5351_ok == HAL_OK) {
@@ -747,6 +735,7 @@ void CSDR_Init(void)
     RuntimeDiag_SetFault(FAULT_PLL);
   }
 
+  BootSplash_Step(30U, "RF FRONT-END");
   /* PE4302 Attenuator */
   PE4302_Init(&g_att);
   PE4302_SetAttn_dB(&g_att, g_sdr.att_db);
@@ -756,6 +745,7 @@ void CSDR_Init(void)
   g_rfagc.target_x2 = g_att.current_atten_x2;   /* no step-change on first update */
   RFAGC_SetEnabled(&g_rfagc, g_sdr.rf_agc_on, g_att.current_atten_x2);
 
+  BootSplash_Step(40U, "PA PROTECTION");
   /* PA bias source: fixed trimmer hoặc MCP4822 trên shared control bus.
    * Init ép DAC về 0 (soft-reset không reset DAC), rồi nạp cấu hình đã load. */
   PA_Bias_Init();
@@ -777,6 +767,7 @@ void CSDR_Init(void)
   /* PA protection manager: centralized state machine (foldback, trip, cooldown) */
   PA_Protect_Init();
 
+  BootSplash_Step(50U, "FILTERS + ATU");
   /* BPF + LPF */
   BPF_LPF_Init();
   csdr_apply_band(g_sdr.band_idx);
@@ -788,6 +779,7 @@ void CSDR_Init(void)
   ATU_Init();
   if (g_atu.enabled) ATU_OnFreqChange(g_sdr.freq_hz);
 
+  BootSplash_Step(60U, "DSP ENGINE");
   /* DSP */
   DSP_Init(&g_dsp, CSDR_AUDIO_SAMPLE_RATE);
   DSP_SetTxPassband(&g_dsp, (float)g_sdr.tx_audio_low_hz, (float)g_sdr.tx_audio_high_hz);
@@ -814,24 +806,21 @@ void CSDR_Init(void)
   DSP_SetSidetoneVol(&g_dsp, g_sdr.sidetone_vol);
   if (g_sdr.mode == MODE_CW)
     DSP_SetBW(&g_dsp, (float)g_sdr.cw_filter_hz);
+  BootSplash_Step(75U, "DECODERS");
   CWDec_Init(&g_cw_dec);
   g_cw_dec.dit_ms = 1200U / (uint32_t)g_sdr.cw_wpm;
   /* FT8 decoder — needs D2 SRAM clocks + FFT tables.  Stays disabled here;
    * only the full-screen FT8 app enables it (and disables it on exit). */
   FT8_Init();
-  /* Booting straight into CW: arm the INFO-strip [DEC] placeholder (it is
-   * otherwise only set on mode change / F3 toggle). */
-  if (g_sdr.mode == MODE_CW)
-    SDR_UI_SetCWDecActive(g_sdr.cw_decode_on);
   /* RTTY decoder — filter coefficients + framer; the tap gate itself is
    * recomputed every CSDR_Loop pass (mode + RX + enable). */
   RTTY_Init(CSDR_AUDIO_SAMPLE_RATE);
   RTTY_Configure(g_rtty_baud_x100[g_sdr.rtty_baud_idx],
                  g_rtty_shift_hz[g_sdr.rtty_shift_idx]);
-  if (csdr_rtty_mode(g_sdr.mode)) {
+  if (csdr_rtty_mode(g_sdr.mode))
     csdr_rtty_apply_reverse();
-    SDR_UI_SetCWDecActive(g_sdr.rtty_decode_on);
-  }
+  /* [DEC] placeholder (SDR_UI_SetCWDecActive) vẽ lên INFO strip → arm sau
+   * SDR_UI_DrawFrame, xem cuối phần splash bên dưới. */
   /* Keyer init */
   g_cw_keyer.mode          = (CWKeyerMode_t)g_sdr.keyer_mode;
   g_cw_keyer.paddle_reverse= g_sdr.paddle_reverse;
@@ -840,6 +829,7 @@ void CSDR_Init(void)
   g_cw_keyer.bk_delay_ms   = g_sdr.cw_bk_delay_ms;
   CWKeyer_Init(&g_cw_keyer);
 
+  BootSplash_Step(85U, "CONTROLS");
   /* Encoder – TIM4 quadrature (PD12/PD13), initialised as encoder in MX_TIM4_Init */
   Encoder_Init(&g_encoder, &htim4);
 
@@ -867,6 +857,20 @@ void CSDR_Init(void)
   /* Analog subsystem */
   Analog_Init();
   Fan_Init();
+
+  /* Kết thúc splash: giữ đủ BOOT_SPLASH_MIN_MS (tính từ lúc hiện, init đã chạy
+   * bên dưới), rồi vẽ khung UI.  Đặt TRƯỚC CAT/USB Audio/SAI: phần chờ và
+   * LCD_Clear (~18 ms CPU) không rơi vào lúc pipeline audio/USB đã chạy. */
+  BootSplash_Finish();
+  SDR_UI_DrawFrame(CSDR_AUDIO_SAMPLE_RATE, DSP_FFT_SIZE);
+  SDR_UI_SetFooterFreq((uint32_t)((int32_t)g_sdr.freq_hz - g_sdr.marker_offset_hz),
+                         (uint32_t)g_sdr.step);  /* footer ruler follows the LO center */
+  /* Booting straight into CW/RTTY: arm the INFO-strip [DEC] placeholder (it
+   * is otherwise only set on mode change / F3 toggle). */
+  if (g_sdr.mode == MODE_CW)
+    SDR_UI_SetCWDecActive(g_sdr.cw_decode_on);
+  else if (csdr_rtty_mode(g_sdr.mode))
+    SDR_UI_SetCWDecActive(g_sdr.rtty_decode_on);
 
   /* USB CAT */
   CAT_Callbacks_t cb = {

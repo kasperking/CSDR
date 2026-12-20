@@ -18,7 +18,8 @@ sys.path.insert(0, os.path.dirname(__file__))
 from flash_tool import (
     FlashTool, FlashProtoError,
     MAX_PAGE, SECTOR_SIZE, BLOCK64_SIZE,
-    FLASH_ADDR_LOGO,
+    FLASH_ADDR_LOGO, FLASH_ADDR_LOGO_END, LOGO_W, LOGO_H,
+    FLASH_ADDR_FREE, regions_touched,
     FLASH_ADDR_FONT_DATA, FLASH_ADDR_FFT_TWIDDLE, FLASH_ADDR_FFT_BITREV,
     FONT_BLOB_SIZE, FFT_TWIDDLE_SIZE, FFT_BITREV_SIZE, ASSETS_TOTAL_SIZE,
 )
@@ -325,7 +326,7 @@ class App(tk.Tk):
 
         ttk.Label(wf, text="Address:").grid(row=0, column=0, sticky="w")
         self._w_addr = ttk.Entry(wf, width=12)
-        self._w_addr.insert(0, "0x000000")
+        self._w_addr.insert(0, f"0x{FLASH_ADDR_FREE:06X}")
         self._w_addr.grid(row=0, column=1, sticky="ew", padx=4)
 
         ttk.Label(wf, text="Input:").grid(row=1, column=0, sticky="w",
@@ -347,7 +348,7 @@ class App(tk.Tk):
 
         ttk.Label(ef, text="Address:").grid(row=0, column=0, sticky="w")
         self._e_addr = ttk.Entry(ef, width=12)
-        self._e_addr.insert(0, "0x000000")
+        self._e_addr.insert(0, f"0x{FLASH_ADDR_FREE:06X}")
         self._e_addr.grid(row=0, column=1, sticky="ew", padx=4)
 
         ttk.Label(ef, text="Length:").grid(row=0, column=2, sticky="w",
@@ -358,6 +359,12 @@ class App(tk.Tk):
 
         ttk.Button(ef, text="Erase →",
                    command=self._do_erase).grid(row=0, column=4, padx=(6, 0))
+
+        ttk.Label(parent, foreground="#666666",
+                  text=f"Firmware data lives in 0x000000–0x{FLASH_ADDR_FREE - 1:06X} "
+                       f"(settings, calibration, logo, assets, TX unlock, ATU, "
+                       f"SWR cal). Free space starts at 0x{FLASH_ADDR_FREE:06X}."
+                  ).pack(anchor="w", pady=(6, 0))
 
     def _build_logo_tab(self, parent):
         parent.columnconfigure(0, weight=1)
@@ -377,12 +384,12 @@ class App(tk.Tk):
 
         ttk.Label(uf, text="Width:").grid(row=1, column=0, sticky="w", pady=4)
         self._ul_w = ttk.Entry(uf, width=6)
-        self._ul_w.insert(0, "480")
+        self._ul_w.insert(0, str(LOGO_W))
         self._ul_w.grid(row=1, column=1, sticky="w", padx=4)
 
         ttk.Label(uf, text="Height:").grid(row=2, column=0, sticky="w")
         self._ul_h = ttk.Entry(uf, width=6)
-        self._ul_h.insert(0, "320")
+        self._ul_h.insert(0, str(LOGO_H))
         self._ul_h.grid(row=2, column=1, sticky="w", padx=4)
 
         self._ul_preview = ttk.Label(uf, text="(no preview)", anchor="center",
@@ -412,12 +419,12 @@ class App(tk.Tk):
 
         ttk.Label(df, text="Width:").grid(row=1, column=0, sticky="w", pady=4)
         self._dl_w = ttk.Entry(df, width=6)
-        self._dl_w.insert(0, "480")
+        self._dl_w.insert(0, str(LOGO_W))
         self._dl_w.grid(row=1, column=1, sticky="w", padx=4)
 
         ttk.Label(df, text="Height:").grid(row=2, column=0, sticky="w")
         self._dl_h = ttk.Entry(df, width=6)
-        self._dl_h.insert(0, "320")
+        self._dl_h.insert(0, str(LOGO_H))
         self._dl_h.grid(row=2, column=1, sticky="w", padx=4)
 
         self._dl_preview = ttk.Label(df, text="(no preview)", anchor="center",
@@ -430,6 +437,17 @@ class App(tk.Tk):
         ttk.Button(df, text="⬇  Download Logo",
                    command=self._do_logo_download).grid(row=4, column=0,
                                                          columnspan=3, pady=4)
+
+        # ── ERASE ─────────────────────────────────────────────────────────
+        xf = ttk.LabelFrame(parent, text="Erase logo", padding=8)
+        xf.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(6, 0))
+        xf.columnconfigure(0, weight=1)
+        ttk.Label(xf, wraplength=360, justify="left",
+                  text="Remove the uploaded logo. The radio then shows its "
+                       "built-in boot splash."
+                  ).grid(row=0, column=0, sticky="w")
+        ttk.Button(xf, text="🗑  Erase Logo",
+                   command=self._do_logo_erase).grid(row=0, column=1, padx=(8, 0))
 
     def _build_assets_tab(self, parent):
         parent.columnconfigure(0, weight=1)
@@ -765,6 +783,8 @@ class App(tk.Tk):
         except (ValueError, OSError) as e:
             messagebox.showerror("Input error", str(e))
             return
+        if not self._confirm_regions("Write", addr, len(data)):
+            return
 
         def _task():
             try:
@@ -787,6 +807,8 @@ class App(tk.Tk):
         except ValueError as e:
             messagebox.showerror("Input error", str(e))
             return
+        if not self._confirm_regions("Erase", addr, length):
+            return
 
         def _task():
             try:
@@ -798,6 +820,18 @@ class App(tk.Tk):
             except Exception as e:
                 self._queue_error(str(e))
         self._run(_task)
+
+    def _confirm_regions(self, op: str, addr: int, length: int) -> bool:
+        """Ask before a raw write/erase hits data the firmware uses."""
+        hit = regions_touched(addr, length)
+        if not hit:
+            return True
+        return messagebox.askyesno(
+            f"{op} over firmware data",
+            f"{op} 0x{addr:06X} + {length} B (rounded to 4 KB sectors) "
+            f"overwrites:\n\n  • " + "\n  • ".join(hit) +
+            f"\n\nFree space starts at 0x{FLASH_ADDR_FREE:06X}.\n"
+            f"Continue anyway?", icon="warning", default="no")
 
     def _do_logo_upload(self):
         path = self._ul_file.get().strip()
@@ -813,6 +847,18 @@ class App(tk.Tk):
         if not HAS_PIL:
             messagebox.showerror("Missing dependency",
                                  "Run: pip install pillow")
+            return
+        if w <= 0 or h <= 0 or w * h * 2 > FLASH_ADDR_LOGO_END - FLASH_ADDR_LOGO:
+            messagebox.showerror(
+                "Input error",
+                f"Logo must fit {FLASH_ADDR_LOGO_END - FLASH_ADDR_LOGO} B "
+                f"({LOGO_W}×{LOGO_H} RGB565).")
+            return
+        if (w, h) != (LOGO_W, LOGO_H) and not messagebox.askyesno(
+                "Logo size",
+                f"The firmware draws the logo as {LOGO_W}×{LOGO_H}. "
+                f"A {w}×{h} logo will look garbled on the radio.\n\n"
+                f"Upload anyway?", icon="warning", default="no"):
             return
 
         def _task():
@@ -865,6 +911,47 @@ class App(tk.Tk):
                 self._queue_log(f"Saved to {path}")
                 self._queue_result("dl_preview", img)
                 self._queue_done("Logo downloaded.")
+            except Exception as e:
+                self._queue_error(str(e))
+        self._run(_task)
+
+    def _do_logo_erase(self):
+        ans = messagebox.askyesnocancel(
+            "Erase logo",
+            "Erase the boot logo from the radio's flash?\n\n"
+            "Save a backup PNG of the current logo first?")
+        if ans is None:
+            return
+        backup = ""
+        if ans:
+            backup = filedialog.asksaveasfilename(
+                title="Save current logo as", defaultextension=".png",
+                initialfile="logo_backup.png",
+                filetypes=[("PNG", "*.png"), ("All", "*.*")])
+            if not backup:
+                return
+            if not HAS_PIL:
+                messagebox.showerror("Missing dependency",
+                                     "Run: pip install pillow")
+                return
+
+        def _task():
+            try:
+                tool = self._get_tool()
+                if backup:
+                    total = LOGO_W * LOGO_H * 2
+                    self._queue_log(f"Backing up logo ({total} B)…")
+                    raw = tool.read(FLASH_ADDR_LOGO, total)
+                    img = FlashTool.rgb565_to_image(raw, LOGO_W, LOGO_H)
+                    img.save(backup)
+                    self._queue_log(f"Backup saved to {backup}")
+                    self._queue_result("dl_preview", img)
+                self._queue_log(
+                    f"Erasing logo area 0x{FLASH_ADDR_LOGO:06X}–"
+                    f"0x{FLASH_ADDR_LOGO_END - 1:06X}…")
+                tool.logo_erase(verbose=False)
+                tool.close()
+                self._queue_done("Logo erased — built-in splash on next power-up.")
             except Exception as e:
                 self._queue_error(str(e))
         self._run(_task)

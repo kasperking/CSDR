@@ -17,6 +17,7 @@
   *   0x058000-0x05FFFF  Font data   32KB
   *   0x060000-0x063FFF  FFT twiddle 16KB
   *   0x064000-0x067FFF  FFT bitrev  16KB
+  *   0x068000-0x06BFFF  TX unlock log, ATU mem, SWR cal, TX license (4KB each)
   *
   *  Hỗ trợ: Read, Page Program, Sector/Block/Chip Erase
   ******************************************************************************
@@ -89,7 +90,9 @@ extern "C" {
  *  0x058000–0x05FFFF  Font data  32KB  zone
  *  0x060000–0x063FFF  FFT twiddle 16KB zone
  *  0x064000–0x067FFF  FFT bitrev  16KB zone
- *  0x068000–0xFFFFFF  free (15.6 MB on W25Q128)                    */
+ *  0x068000–0x06BFFF  TX unlock log / ATU mem / SWR cal / TX license (4KB each)
+ *  0x06C000–0xFFFFFF  free (15.6 MB on W25Q128)
+ *  Keep tools/flash_tool.py FLASH_REGIONS in step with this map.     */
 #define FLASH_ADDR_SETTINGS      0x000000UL   /* 16KB: system settings  */
 #define FLASH_ADDR_BAND_CAL      0x004000UL   /* 16KB: band / SI5351 cal */
 #define FLASH_ADDR_TX_IQ_CAL     0x005000UL   /* 4KB: per-band TX (QSE) IQ cal — own

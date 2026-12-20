@@ -4,15 +4,20 @@ flash_tool.py  –  NOR flash programmer for CSDR over USB CDC binary protocol.
 
 Usage examples:
   python flash_tool.py COM5 chip-id
-  python flash_tool.py COM5 read  0x003000 256 logo_first256.bin
-  python flash_tool.py COM5 write 0x003000 mydata.bin
-  python flash_tool.py COM5 erase 0x003000 307200
-  python flash_tool.py COM5 logo-upload  boot_logo.png
-  python flash_tool.py COM5 logo-upload  boot_logo.png --width 480 --height 320
+  python flash_tool.py COM5 read  0x008000 256 logo_first256.bin
+  python flash_tool.py COM5 write 0x100000 mydata.bin        (free area: >= 0x06C000)
+  python flash_tool.py COM5 erase 0x100000 4096
+  python flash_tool.py COM5 logo-upload  boot_logo.png        (resized to 480x320, aspect not kept)
   python flash_tool.py COM5 logo-download logo_out.png
-  python flash_tool.py COM5 logo-download logo_out.png --width 480 --height 320
+  python flash_tool.py COM5 logo-erase                        (back to built-in splash)
+  python flash_tool.py COM5 logo-erase --backup logo_old.png
+
   python flash_tool.py COM5 write-assets
   python flash_tool.py COM5 write-assets --source-dir C:/path/to/CSDR
+
+  Raw write/erase refuse to touch a region the firmware uses (settings,
+  calibration, logo, assets, TX unlock, ATU, SWR cal, license — FLASH_REGIONS
+  below, mirrors w25q.h) unless --force is given.
 
 Dependencies:
   pip install pyserial pillow
@@ -68,9 +73,38 @@ FLASH_SIZE     = 16 * 1024 * 1024
 FLASH_ADDR_SETTINGS    = 0x000000   # 16KB zone (0x000000-0x003FFF)
 FLASH_ADDR_BAND_CAL    = 0x004000   # 16KB zone (0x004000-0x007FFF)
 FLASH_ADDR_LOGO        = 0x008000   # 300KB max (0x008000-0x052FFF, up to 480×320×2)
+FLASH_ADDR_LOGO_END    = 0x053000   # first byte AFTER the logo area
+LOGO_W, LOGO_H         = 480, 320   # firmware reads the logo as LCD_W×LCD_H scanlines
 FLASH_ADDR_FONT_DATA   = 0x058000   # 32KB zone (0x058000-0x05FFFF)
 FLASH_ADDR_FFT_TWIDDLE = 0x060000   # 16KB zone (0x060000-0x063FFF)
 FLASH_ADDR_FFT_BITREV  = 0x064000   # 16KB zone (0x064000-0x067FFF)
+FLASH_ADDR_FREE        = 0x06C000   # first byte not used by firmware
+
+# Regions in use (start, end-exclusive, name) — keep in step with w25q.h
+FLASH_REGIONS = [
+    (0x000000, 0x004000, "Settings"),
+    (0x004000, 0x008000, "Band cal + TX IQ cal"),
+    (0x008000, 0x053000, "Boot logo"),
+    (0x058000, 0x060000, "Font data"),
+    (0x060000, 0x064000, "FFT twiddle"),
+    (0x064000, 0x068000, "FFT bitrev"),
+    (0x068000, 0x069000, "TX unlock audit log"),
+    (0x069000, 0x06A000, "ATU memory"),
+    (0x06A000, 0x06B000, "SWR cal"),
+    (0x06B000, 0x06C000, "TX unlock license"),
+]
+
+
+def regions_touched(addr: int, length: int, erase: bool = True):
+    """Names of in-use regions hit by an operation on [addr, addr+length).
+    erase=True rounds to whole 4 KB sectors, as erase_range does."""
+    if length <= 0:
+        return []
+    start, end = addr, addr + length
+    if erase:
+        start = (addr // SECTOR_SIZE) * SECTOR_SIZE
+        end   = ((addr + length - 1) // SECTOR_SIZE + 1) * SECTOR_SIZE
+    return [name for (r0, r1, name) in FLASH_REGIONS if start < r1 and end > r0]
 
 # Asset geometry (mirrors spi_assets.h)
 FONT_GLYPH_COUNT      = 91          # ASCII 32..122 (a-z added)
@@ -300,6 +334,9 @@ class FlashTool:
                 f"Max logo size for this layout: "
                 f"{FLASH_ADDR_FONT_DATA - FLASH_ADDR_LOGO} B "
                 f"(e.g. 480×320).")
+        if (width, height) != (LOGO_W, LOGO_H):
+            print(f"WARNING: firmware draws the logo as {LOGO_W}×{LOGO_H} "
+                  f"scanlines — a {width}×{height} image will look garbled.")
         if verbose:
             print(f"Converting {image_path} → {width}×{height} RGB565 "
                   f"({total_bytes} bytes)...")
@@ -327,6 +364,21 @@ class FlashTool:
         img.save(output_path)
         if verbose:
             print(f"Logo saved to {output_path}")
+
+    def logo_erase(self, verbose: bool = True):
+        """Erase the whole logo area — firmware then shows its built-in splash
+        (it treats a first pixel of 0xFFFF as 'no logo')."""
+        length = FLASH_ADDR_LOGO_END - FLASH_ADDR_LOGO
+        if verbose:
+            print(f"Erasing logo area 0x{FLASH_ADDR_LOGO:06X}-"
+                  f"0x{FLASH_ADDR_LOGO_END - 1:06X} ({length} bytes)...")
+        self.erase_range(FLASH_ADDR_LOGO, length, verbose=verbose)
+        head = self.read(FLASH_ADDR_LOGO, MAX_PAGE)
+        if any(b != 0xFF for b in head):
+            raise RuntimeError("logo area not blank after erase — check "
+                               "write protection (read-sr / write-sr 0x00)")
+        if verbose:
+            print("Logo erased — built-in splash on next power-up.")
 
     # -----------------------------------------------------------------------
     # Asset source parsers (read directly from .c files — no build required)
@@ -589,10 +641,22 @@ def cmd_read(tool: FlashTool, args):
             print(f"  {addr+i:06X}:  {hex_part:<47}  {asc_part}")
 
 
+def _guard_regions(addr: int, length: int, force: bool):
+    hit = regions_touched(addr, length)
+    if hit and not force:
+        raise ValueError(
+            f"0x{addr:06X}+{length} (sector-rounded) overlaps: {', '.join(hit)}. "
+            f"Free space starts at 0x{FLASH_ADDR_FREE:06X}. "
+            f"Re-run with --force if this is intended.")
+    if hit:
+        print(f"WARNING: overwriting {', '.join(hit)} (--force)")
+
+
 def cmd_write(tool: FlashTool, args):
     addr = parse_addr(args.addr)
     with open(args.input, "rb") as fh:
         data = fh.read()
+    _guard_regions(addr, len(data), args.force)
     print(f"Erasing {len(data)} bytes @ 0x{addr:06X}...")
     tool.erase_range(addr, len(data))
     print(f"Writing {len(data)} bytes...")
@@ -602,6 +666,7 @@ def cmd_write(tool: FlashTool, args):
 def cmd_erase(tool: FlashTool, args):
     addr   = parse_addr(args.addr)
     length = int(args.length, 0)
+    _guard_regions(addr, length, args.force)
     print(f"Erasing {length} bytes @ 0x{addr:06X}...")
     tool.erase_range(addr, length)
 
@@ -637,6 +702,12 @@ def cmd_logo_download(tool: FlashTool, args):
     tool.logo_download(args.output, args.width, args.height)
 
 
+def cmd_logo_erase(tool: FlashTool, args):
+    if args.backup:
+        tool.logo_download(args.backup, LOGO_W, LOGO_H)
+    tool.logo_erase()
+
+
 def cmd_write_assets(tool: FlashTool, args):
     tool.write_assets(args.source_dir)
     if args.disable_fallback:
@@ -656,7 +727,7 @@ def main():
     sub.add_parser("chip-id", help="Read JEDEC chip ID")
 
     p_read = sub.add_parser("read", help="Read bytes from flash")
-    p_read.add_argument("addr",   help="Start address (hex: 0x003000)")
+    p_read.add_argument("addr",   help="Start address (hex: 0x008000)")
     p_read.add_argument("length", help="Byte count (dec or hex)")
     p_read.add_argument("output", nargs="?",
                         help="Output file (default: hex dump to stdout)")
@@ -664,24 +735,33 @@ def main():
     p_write = sub.add_parser("write", help="Write binary file to flash (auto-erase)")
     p_write.add_argument("addr",  help="Start address")
     p_write.add_argument("input", help="Input binary file")
+    p_write.add_argument("--force", action="store_true",
+                         help="Allow overwriting a region the firmware uses")
 
     p_erase = sub.add_parser("erase", help="Erase flash range")
     p_erase.add_argument("addr",   help="Start address")
     p_erase.add_argument("length", help="Byte count")
+    p_erase.add_argument("--force", action="store_true",
+                         help="Allow erasing a region the firmware uses")
 
     p_lu = sub.add_parser("logo-upload", help="Upload boot logo image")
     p_lu.add_argument("image", help="Source image (PNG/JPG/BMP)")
-    p_lu.add_argument("--width",  type=int, default=320,
-                      help="Logo width  in pixels (default 320)")
-    p_lu.add_argument("--height", type=int, default=240,
-                      help="Logo height in pixels (default 240)")
+    p_lu.add_argument("--width",  type=int, default=LOGO_W,
+                      help=f"Logo width  in pixels (default {LOGO_W})")
+    p_lu.add_argument("--height", type=int, default=LOGO_H,
+                      help=f"Logo height in pixels (default {LOGO_H})")
 
     p_ld = sub.add_parser("logo-download", help="Download boot logo as PNG")
     p_ld.add_argument("output", help="Output PNG file")
-    p_ld.add_argument("--width",  type=int, default=320,
-                      help="Logo width  in pixels (default 320)")
-    p_ld.add_argument("--height", type=int, default=240,
-                      help="Logo height in pixels (default 240)")
+    p_ld.add_argument("--width",  type=int, default=LOGO_W,
+                      help=f"Logo width  in pixels (default {LOGO_W})")
+    p_ld.add_argument("--height", type=int, default=LOGO_H,
+                      help=f"Logo height in pixels (default {LOGO_H})")
+
+    p_le = sub.add_parser("logo-erase",
+                          help="Erase the boot logo (firmware shows built-in splash)")
+    p_le.add_argument("--backup", metavar="PNG",
+                      help="Save the current logo to this PNG before erasing")
 
     sub.add_parser("read-sr", help="Read STATUS1 register (shows write-protect bits)")
 
@@ -709,6 +789,7 @@ def main():
         "write-sr":      cmd_write_sr1,
         "logo-upload":   cmd_logo_upload,
         "logo-download": cmd_logo_download,
+        "logo-erase":    cmd_logo_erase,
         "write-assets":  cmd_write_assets,
     }
 
