@@ -303,6 +303,11 @@ void SDR_UI_SetFooterFreq(uint32_t freq_hz, uint32_t step_hz);
  * 0 = centered (Fix mode). Passband shading + carrier marker follow it. */
 void SDR_UI_SetSpecMarker(int32_t offset_hz);
 
+/* Touch tuning: spectrum/waterfall screen column → Hz from display center
+ * (center = freq_hz − marker_offset_hz, the footer ruler center).  Follows
+ * the current zoom. */
+int32_t SDR_UI_SpecColToHz(uint16_t x);
+
 /* RTTY tuning markers: two dashed amber hairlines at the mark/space tone
  * offsets (Hz, signed — negative = below the carrier, LSB convention) so the
  * operator can drop the tone pair onto them.  They follow the carrier column

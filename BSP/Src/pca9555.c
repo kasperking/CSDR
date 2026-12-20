@@ -38,6 +38,36 @@ HAL_StatusTypeDef PCA9555_Init(PCA9555_t *dev, I2C_HandleTypeDef *hi2c, uint16_t
   return ret;
 }
 
+/**
+  * @brief  Configure direction and output latch in one (re)init.
+  *         The output latch is written BEFORE the config register: a pin that
+  *         becomes an output then drives the intended level immediately
+  *         instead of the power-on latch value (0xFF).  Used by input_scan.c
+  *         so a re-init after an I2C fault restores the GT911 RST/INT lines
+  *         without a glitch.
+  */
+HAL_StatusTypeDef PCA9555_InitEx(PCA9555_t *dev, I2C_HandleTypeDef *hi2c, uint16_t addr,
+                                 uint8_t dir0, uint8_t dir1, uint8_t out0, uint8_t out1)
+{
+  dev->hi2c = hi2c;
+  dev->addr = addr;
+  dev->raw  = 0xFFFFU;
+  dev->dir0 = dir0;
+  dev->dir1 = dir1;
+  dev->out0 = out0;
+  dev->out1 = out1;
+  dev->ok   = false;
+
+  uint8_t out[3] = { PCA9555_REG_OUTPUT0, out0, out1 };
+  HAL_StatusTypeDef ret = HAL_I2C_Master_Transmit(hi2c, addr, out, 3U, PCA9555_TIMEOUT_MS);
+  if (ret == HAL_OK) {
+    uint8_t cfg[3] = { PCA9555_REG_CONFIG0, dir0, dir1 };
+    ret = HAL_I2C_Master_Transmit(hi2c, addr, cfg, 3U, PCA9555_TIMEOUT_MS);
+  }
+  dev->ok = (ret == HAL_OK);
+  return ret;
+}
+
 HAL_StatusTypeDef PCA9555_ConfigDir(PCA9555_t *dev, uint8_t dir0, uint8_t dir1)
 {
   dev->dir0 = dir0;

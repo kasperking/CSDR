@@ -43,6 +43,10 @@ typedef struct {
 
 /* Input (all-input init) */
 HAL_StatusTypeDef PCA9555_Init(PCA9555_t *dev, I2C_HandleTypeDef *hi2c, uint16_t addr);
+/* Init with explicit direction + output latch (latch written first, so a pin
+ * that is an output drives its intended level from the first edge). */
+HAL_StatusTypeDef PCA9555_InitEx(PCA9555_t *dev, I2C_HandleTypeDef *hi2c, uint16_t addr,
+                                 uint8_t dir0, uint8_t dir1, uint8_t out0, uint8_t out1);
 HAL_StatusTypeDef PCA9555_ReadInputs(PCA9555_t *dev);
 
 /* Mixed I/O */

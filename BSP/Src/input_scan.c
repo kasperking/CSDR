@@ -43,6 +43,13 @@ uint32_t dbg_pca_disabled_hits  = 0;
 static uint32_t s_pca_retry_ms    = 0U;
 static uint8_t  s_pca_fail_streak = 0U;  /* consecutive I2C failures (read or init) */
 
+/* Desired direction/output state, restored on every (re)init so the pins the
+ * GT911 touch driver drives (P0.3 INT-select, P0.4 RST) survive an I2C fault
+ * recovery.  Default = all inputs (power-on state; R17 holds GT911 in reset). */
+static uint8_t  s_pca_dir0 = 0xFFU, s_pca_dir1 = 0xFFU;
+static uint8_t  s_pca_out0 = 0x00U, s_pca_out1 = 0x00U;
+static uint32_t s_pca_init_count = 0U;   /* successful (re)inits */
+
 /* INT-driven flag: set by EXTI ISR via Input_SetIrqPending(), cleared here */
 static volatile uint8_t s_pca_irq_pending = 0U;
 
@@ -59,7 +66,9 @@ void Input_Init(void)
 {
 #if HAS_PCA9555
   dbg_pca_init_attempts++;
-  if (PCA9555_Init(&s_pca, &hi2c2, INPUT_PCA9555_ADDR) == HAL_OK) {
+  if (PCA9555_InitEx(&s_pca, &hi2c2, INPUT_PCA9555_ADDR,
+                     s_pca_dir0, s_pca_dir1, s_pca_out0, s_pca_out1) == HAL_OK) {
+    s_pca_init_count++;
     if (PCA9555_ReadInputs(&s_pca) == HAL_OK)
       g_pca9555_raw = s_pca.raw;
     else
@@ -93,7 +102,8 @@ void Input_Scan(void)
     if ((now - s_pca_retry_ms) < gap)
       return;
     s_pca_retry_ms = now;
-    if (PCA9555_Init(&s_pca, s_pca.hi2c, s_pca.addr) != HAL_OK) {
+    if (PCA9555_InitEx(&s_pca, s_pca.hi2c, s_pca.addr,
+                       s_pca_dir0, s_pca_dir1, s_pca_out0, s_pca_out1) != HAL_OK) {
       dbg_pca_timeout_count++;
       if (s_pca_fail_streak < 0xFFU) s_pca_fail_streak++;
 #if HW_FAULT_WARN
@@ -103,6 +113,7 @@ void Input_Scan(void)
       return;
     }
     dbg_pca_init_attempts++;
+    s_pca_init_count++;
     /* Fall through: read initial state after successful reinit. */
   } else {
     /* Device healthy: only read when INT fired (PB15 falling edge). */
@@ -158,5 +169,56 @@ bool Input_F4_IsPressed(void)
 #else
   dbg_pca_disabled_hits++;
   return false;   /* chip absent — F4 never pressed */
+#endif
+}
+
+/* ════════════════════════════════════════════════════════════════════════════
+ *  Port-0 output helpers for the GT911 touch controller (RST/INT lines)
+ * ════════════════════════════════════════════════════════════════════════════ */
+
+HAL_StatusTypeDef Input_Pca_SetP0Pins(uint8_t mask, uint8_t out_en, uint8_t level)
+{
+#if HAS_PCA9555
+  /* Never touch the key bits through this path. */
+  mask &= (uint8_t)~((1U << PCA_BIT_MODE) | (1U << PCA_BIT_BAND) | (1U << PCA_BIT_MENU));
+  s_pca_dir0 = (uint8_t)((s_pca_dir0 & ~mask) | (~out_en & mask));
+  s_pca_out0 = (uint8_t)((s_pca_out0 & ~mask) | (level & mask));
+  /* Desired state is stored even when the chip is down: the next reinit in
+   * Input_Scan() applies it.  No I2C while faulted (skip/retry policy). */
+  if (!s_pca.ok)
+    return HAL_ERROR;
+  dbg_pca_write_attempts++;
+  /* Latch first, then direction: an output never shows a stale level. */
+  if (PCA9555_WritePort(&s_pca, 0U, s_pca_out0) != HAL_OK ||
+      PCA9555_ConfigDir(&s_pca, s_pca_dir0, s_pca_dir1) != HAL_OK) {
+    dbg_pca_timeout_count++;
+    s_pca.ok = false;
+    s_pca_retry_ms = HAL_GetTick();
+    if (s_pca_fail_streak < 0xFFU) s_pca_fail_streak++;
+    g_pca9555_raw = 0xFFFFU;          /* same release policy as a failed read */
+    return HAL_ERROR;
+  }
+  return HAL_OK;
+#else
+  (void)mask; (void)out_en; (void)level;
+  return HAL_ERROR;
+#endif
+}
+
+bool Input_PcaOk(void)
+{
+#if HAS_PCA9555
+  return s_pca.ok;
+#else
+  return false;
+#endif
+}
+
+uint32_t Input_PcaInitCount(void)
+{
+#if HAS_PCA9555
+  return s_pca_init_count;
+#else
+  return 0U;
 #endif
 }

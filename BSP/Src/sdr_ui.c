@@ -2348,6 +2348,22 @@ void SDR_UI_SetFooterFreq(uint32_t freq_hz, uint32_t step_hz)
   draw_footer_rows(spec_half_span_hz());
 }
 
+/* Screen column (spectrum / waterfall, both SPEC_W wide at x=0) → offset
+ * in Hz from the display center (= LO center = footer center frequency).
+ * Same column↔bin mapping as SDR_UI_DrawSpectrum: column x shows bin
+ * b0 + x·n_vis/SPEC_W, and bin k sits (k − bins/2)·sr/bins from center. */
+int32_t SDR_UI_SpecColToHz(uint16_t x)
+{
+  uint16_t b0, n_vis;
+  spec_window(s_spec_bins, &b0, &n_vis);
+  (void)b0;
+  if (x >= SPEC_W) x = (uint16_t)(SPEC_W - 1U);
+  int64_t dx2 = 2 * (int64_t)x + 1 - (int64_t)SPEC_W;   /* 2·(x+½−W/2) */
+  int64_t num = dx2 * (int64_t)n_vis * (int64_t)s_spec_sr;
+  int64_t den = 2 * (int64_t)SPEC_W * (int64_t)s_spec_bins;
+  return (int32_t)((num >= 0 ? num + den / 2 : num - den / 2) / den);
+}
+
 void SDR_UI_SetSpecMarker(int32_t offset_hz)
 {
   if (offset_hz == s_spec_marker_hz) return;

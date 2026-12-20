@@ -49,6 +49,7 @@
 #include "tx_unlock.h"
 #include "terms.h"
 #include "boot_splash.h"
+#include "touch_gt911.h"
 #include <string.h>
 #include <stdio.h>
 #include <math.h>
@@ -362,6 +363,7 @@ static void csdr_apply_mode_idx(uint8_t m);
 static void csdr_apply_band(uint8_t band);
 static void csdr_handle_encoder(void);
 static void csdr_handle_keys(void);
+static void csdr_handle_touch(void);
 static void csdr_process_audio_pending(void);
 static void csdr_update_tx_spectrum(void);
 static void csdr_update_spectrum(void);
@@ -835,6 +837,9 @@ void CSDR_Init(void)
 
   /* PCA9555 button expander – all function keys on I2C2. */
   Input_Init();
+  /* GT911 touch: RST/INT on PCA9555 P0.4/P0.3.  Only arms the state machine;
+   * the ~90 ms reset sequence runs tick-gated from Touch_Task(). */
+  Touch_Init();
   /* Selftest: when HAS_PCA9555=1 the init result is captured in the dbg counters;
    * when HAS_PCA9555=0 the driver is a no-op so probe directly to detect presence. */
 #if HAS_PCA9555
@@ -1522,8 +1527,11 @@ void CSDR_Loop(void)
 
   /* Input: refresh PCA9555 once, then dispatch encoder + keys */
   Input_Scan();
+  /* GT911 touch: 20 ms poll of 0x814E, no I2C while transmitting. */
+  Touch_Task(HAL_GetTick(), g_sdr.tx_mode != 0);
   csdr_handle_encoder();
   csdr_handle_keys();
+  csdr_handle_touch();
 
   /* CW keyer: update state machine, feed key_out to DSP (volatile write) */
   if (g_sdr.mode == MODE_CW) {
@@ -2482,6 +2490,37 @@ static void csdr_fn_cycle_nr(void)
   s_freq_save_tick = HAL_GetTick();
 }
 
+/* Track-mode retune (RX only): the spectrum (LO) stays put and the demod
+ * marker moves via nco_if.  Past the span edge the marker pins there and the
+ * LO scrolls under it (edge-pinned scrolling — no center jump; at most one
+ * SI5351 write per call, only when the LO actually moves).  Shared by the
+ * encoder and the touch tap/drag.  Main-loop context only (I2C).  Caller
+ * sets DIRTY_VFO and arms the debounced save. */
+static void csdr_track_tune(uint32_t f)
+{
+  uint32_t lo_old = (uint32_t)((int32_t)g_sdr.freq_hz - g_sdr.marker_offset_hz);
+  int32_t new_off = g_sdr.marker_offset_hz
+                  + (int32_t)((int64_t)f - (int64_t)g_sdr.freq_hz);
+  g_sdr.freq_hz = f;
+  int32_t lo_lim, hi_lim;
+  csdr_marker_bounds(&lo_lim, &hi_lim);
+  if (new_off >  hi_lim) new_off =  hi_lim;
+  if (new_off < lo_lim)  new_off =  lo_lim;
+  g_sdr.marker_offset_hz = new_off;
+  uint32_t lo_new = (uint32_t)((int32_t)g_sdr.freq_hz - new_off);
+  if (lo_new != lo_old && g_sdr.si5351_ok)
+    SI5351_SetQSDFrequency(&g_si5351, lo_new + csdr_lo_offset_now());
+  csdr_apply_nco_if();
+  SDR_UI_SetSpecMarker(g_sdr.marker_offset_hz);
+  uint8_t b = BPF_FreqToBand(g_sdr.freq_hz);
+  if (b != 0xFFU && b != g_sdr.band_idx) {
+    /* Band edge crossed: re-center so BPF bank and LO stay consistent */
+    csdr_marker_recenter();
+    g_sdr.band_idx = b;
+  }
+  BPF_LPF_SetFrequency(g_sdr.freq_hz);
+}
+
 static void csdr_handle_encoder(void)
 {
   /* PA Current Monitor owns the encoder: rotate = DRIVER/ALL, push = re-zero */
@@ -2520,31 +2559,7 @@ static void csdr_handle_encoder(void)
     if (f < CSDR_FREQ_MIN_HZ) f = CSDR_FREQ_MIN_HZ;
     if (f > CSDR_FREQ_MAX_HZ) f = CSDR_FREQ_MAX_HZ;
     if (g_sdr.marker_track && !g_sdr.tx_mode) {
-      /* Track mode: the spectrum (LO) stays put; tuning moves the demod
-       * marker via nco_if only.  Past the span edge the marker pins there
-       * and the LO scrolls step-by-step under it (edge-pinned scrolling —
-       * no center jump; same one-I2C-write-per-detent cost as Fix mode). */
-      uint32_t lo_old = (uint32_t)((int32_t)g_sdr.freq_hz - g_sdr.marker_offset_hz);
-      int32_t new_off = g_sdr.marker_offset_hz
-                      + (int32_t)(f - (int64_t)g_sdr.freq_hz);
-      g_sdr.freq_hz = (uint32_t)f;
-      int32_t lo_lim, hi_lim;
-      csdr_marker_bounds(&lo_lim, &hi_lim);
-      if (new_off >  hi_lim) new_off =  hi_lim;
-      if (new_off < lo_lim)  new_off =  lo_lim;
-      g_sdr.marker_offset_hz = new_off;
-      uint32_t lo_new = (uint32_t)((int32_t)g_sdr.freq_hz - new_off);
-      if (lo_new != lo_old && g_sdr.si5351_ok)
-        SI5351_SetQSDFrequency(&g_si5351, lo_new + csdr_lo_offset_now());
-      csdr_apply_nco_if();
-      SDR_UI_SetSpecMarker(g_sdr.marker_offset_hz);
-      uint8_t b = BPF_FreqToBand(g_sdr.freq_hz);
-      if (b != 0xFFU && b != g_sdr.band_idx) {
-        /* Band edge crossed: re-center so BPF bank and LO stay consistent */
-        csdr_marker_recenter();
-        g_sdr.band_idx = b;
-      }
-      BPF_LPF_SetFrequency(g_sdr.freq_hz);
+      csdr_track_tune((uint32_t)f);
     } else {
       /* Keyed, non-split: freq_hz IS the carrier — keep it on its filters. */
       if (csdr_lo_follows_freq() && !csdr_tx_retune_ok((uint32_t)f)) return;
@@ -2684,6 +2699,122 @@ static void csdr_handle_encoder(void)
     DSP_SetSpecDecim(&g_dsp, c_zoom_decim[z]);
     csdr_marker_clamp_span();
   }
+}
+
+/* ── Touch on the spectrum / waterfall ───────────────────────────────────────
+ * TAP  (DOWN → UP, finger moved < TOUCH_TAP_SLOP_PX): the tapped column
+ *      becomes the listening frequency.
+ *        column → Hz from the display center (= freq_hz − marker_offset_hz,
+ *        the footer ruler center) via SDR_UI_SpecColToHz (follows zoom);
+ *        CW: the passband sits at dial ± pitch, so the dial is placed pitch
+ *        away and the tapped carrier lands on the pitch tone (CW-R mirrored).
+ * DRAG (horizontal move > slop, before any vertical one): fine tuning.
+ *        Finger right = frequency up (knob sense), at 1/TOUCH_DRAG_FINE_DIV
+ *        of the display scale — zoom 0 (96 Hz/px) → 12 Hz/px, zoom 3 →
+ *        ~1.6 Hz/px.  Relative to the frequency at drag start, so rounding
+ *        never accumulates; anchored where the drag was recognised, so it
+ *        starts without a jump.  A vertical move first cancels everything.
+ * Grid: AM/FM round to the tuning step (channel grid), others to 10 Hz.
+ * Retunes go through csdr_touch_set_freq(): Track mode = csdr_track_tune
+ * (edge-pinned marker, LO scrolls past the span edge — same as the encoder);
+ * Fix mode = cat_set_freq (cat_freq_dirty → 10 ms consumer retunes
+ * SI5351/BPF/band, debounced settings save).  Ignored while any overlay owns the screen
+ * and in TX (the driver already locks touch there). */
+#define TOUCH_TAP_SLOP_PX    20
+#define TOUCH_DRAG_FINE_DIV   8
+#ifndef TOUCH_DRAG_INVERT
+#  define TOUCH_DRAG_INVERT   0   /* 1 = finger right lowers the frequency */
+#endif
+
+static int64_t csdr_touch_round(int64_t f)
+{
+  int64_t grid = 10;
+  if (g_sdr.mode == MODE_AM || g_sdr.mode == MODE_FM)
+    grid = ((int64_t)g_sdr.step > 0) ? (int64_t)g_sdr.step : 10;
+  f = ((f + grid / 2) / grid) * grid;
+  if (f < CSDR_FREQ_MIN_HZ) f = CSDR_FREQ_MIN_HZ;
+  if (f > CSDR_FREQ_MAX_HZ) f = CSDR_FREQ_MAX_HZ;
+  return f;
+}
+
+/* Apply a touch retune.  Track mode (RX): edge-pinned marker move, same as
+ * the encoder — a drag past the span edge scrolls the LO instead of jumping
+ * back to center.  Fix mode: CAT FA path (cat_freq_dirty → 10 ms consumer). */
+static void csdr_touch_set_freq(uint32_t f)
+{
+  if (f == g_sdr.freq_hz) return;
+  if (g_sdr.marker_track && !g_sdr.tx_mode) {
+    csdr_track_tune(f);
+    g_sdr.display_dirty |= DIRTY_VFO;
+    s_freq_save_tick = HAL_GetTick();  /* arm debounced save */
+  } else {
+    cat_set_freq(f);
+  }
+}
+
+static void csdr_handle_touch(void)
+{
+  enum { TG_IDLE = 0, TG_ARMED, TG_DRAG };
+  static uint8_t  s_tg = TG_IDLE;
+  static uint16_t s_tap_x, s_tap_y;
+  static uint16_t s_drag_x0;       /* column where the drag was recognised */
+  static uint32_t s_drag_f0;       /* freq_hz at that moment */
+  TouchEvent_t ev;
+
+  bool blocked = g_sdr.tx_mode || Menu_IsOpen(&g_menu) || BandSel_IsOpen()
+              || ModeSel_IsOpen() || PA_IdqView_IsOpen()
+              || SDR_UI_IsOverlayActive();
+
+  while (Touch_GetEvent(&ev)) {
+    if (blocked) { s_tg = TG_IDLE; continue; }
+    switch (ev.type) {
+    case TOUCH_EV_DOWN:
+      s_tg = (ev.y >= SPEC_Y && ev.y < WF_Y2) ? TG_ARMED : TG_IDLE;
+      s_tap_x = ev.x; s_tap_y = ev.y;
+      break;
+
+    case TOUCH_EV_MOVE:
+      if (s_tg == TG_ARMED) {
+        int32_t dx = (int32_t)ev.x - (int32_t)s_tap_x;
+        int32_t dy = (int32_t)ev.y - (int32_t)s_tap_y;
+        int32_t adx = dx < 0 ? -dx : dx, ady = dy < 0 ? -dy : dy;
+        if (adx > TOUCH_TAP_SLOP_PX && adx > ady) {
+          s_tg      = TG_DRAG;          /* horizontal: fine-tune drag */
+          s_drag_x0 = ev.x;
+          s_drag_f0 = g_sdr.freq_hz;
+        } else if (ady > TOUCH_TAP_SLOP_PX) {
+          s_tg = TG_IDLE;               /* vertical swipe: ignore */
+        }
+      } else if (s_tg == TG_DRAG) {
+        /* Display span across the SPEC_W columns at the current zoom. */
+        int64_t span = (int64_t)SDR_UI_SpecColToHz((uint16_t)(SPEC_W - 1U))
+                     - (int64_t)SDR_UI_SpecColToHz(0U);
+        int64_t dx = (int64_t)ev.x - (int64_t)s_drag_x0;
+#if TOUCH_DRAG_INVERT
+        dx = -dx;
+#endif
+        int64_t df = (dx * span) / ((int64_t)(SPEC_W - 1U) * TOUCH_DRAG_FINE_DIV);
+        csdr_touch_set_freq((uint32_t)csdr_touch_round((int64_t)s_drag_f0 + df));
+      }
+      break;
+
+    case TOUCH_EV_UP:
+      if (s_tg == TG_ARMED) {
+        int64_t f = (int64_t)g_sdr.freq_hz - g_sdr.marker_offset_hz
+                  + SDR_UI_SpecColToHz(s_tap_x);
+        if (g_sdr.mode == MODE_CW)
+          f += g_sdr.cw_reverse ? (int64_t)g_sdr.cw_pitch_hz
+                                : -(int64_t)g_sdr.cw_pitch_hz;
+        csdr_touch_set_freq((uint32_t)csdr_touch_round(f));
+      }
+      s_tg = TG_IDLE;                   /* drag end: nothing more to do */
+      break;
+
+    default:
+      break;
+    }
+  }
+  if (blocked) s_tg = TG_IDLE;
 }
 
 static void csdr_handle_keys(void)
