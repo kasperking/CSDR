@@ -51,13 +51,22 @@ typedef enum {
   TOUCH_EV_NONE = 0,
   TOUCH_EV_DOWN,
   TOUCH_EV_MOVE,
-  TOUCH_EV_UP
+  TOUCH_EV_UP,
+  /* Two-finger gesture.  x/y = midpoint, dist = finger spacing (screen px).
+   * PINCH_START supersedes any single-finger contact in progress: there is
+   * no UP for it, the consumer must drop a pending tap/drag.  After
+   * PINCH_END the driver waits for every finger to lift before the next
+   * DOWN, so the finger left on the glass never turns into a tap/drag. */
+  TOUCH_EV_PINCH_START,
+  TOUCH_EV_PINCH,
+  TOUCH_EV_PINCH_END
 } TouchEvType_t;
 
 typedef struct {
   TouchEvType_t type;
   uint16_t      x;      /* screen pixels, 0..LCD_W-1 */
   uint16_t      y;      /* screen pixels, 0..LCD_H-1 */
+  uint16_t      dist;   /* PINCH*: finger spacing in px, else 0 */
   uint32_t      tick;   /* HAL_GetTick() when detected */
 } TouchEvent_t;
 
@@ -77,6 +86,8 @@ typedef struct {
   uint16_t raw_x, raw_y; /* last raw point */
   uint16_t last_x, last_y;
   uint32_t max_poll_us;  /* worst-case poll duration (DWT) */
+  uint8_t  max_pts;      /* most simultaneous points reported (CTP config) */
+  uint32_t pinches;      /* PINCH_START count */
 } TouchDiag_t;
 
 extern TouchDiag_t g_touch_diag;

@@ -10,8 +10,8 @@
   *    INT -> input (GT911 drives it from here on), wait 10 ms, probe.
   *
   *  Audio/USB rule: every step is gated by HAL_GetTick(), no HAL_Delay.  One
-  *  RUN poll = one 1-byte status read (idle) or status + 8-byte point read +
-  *  status clear (touched), each with a 5 ms HAL timeout.  After 3 consecutive
+  *  RUN poll = one 1-byte status read (idle) or status + 8-byte point read
+  *  (16 bytes with two fingers, for pinch) + status clear (touched), each with a 5 ms HAL timeout.  After 3 consecutive
   *  I2C failures the driver backs off 1 s before a new reset sequence; a
   *  controller that never answers is re-probed every 10 s.
   *
@@ -31,6 +31,7 @@
 #include "lcd_panel_config.h"
 #include "core_cm7.h"
 #include <string.h>
+#include <math.h>
 
 extern I2C_HandleTypeDef hi2c2;
 
@@ -83,6 +84,9 @@ static bool     s_pressed;
 static uint16_t s_x, s_y;
 static uint32_t s_last_report;     /* tick of last report with a contact */
 
+static bool     s_pinch;           /* two-finger gesture in progress */
+static uint16_t s_pinch_x, s_pinch_y, s_pinch_d;
+
 static bool     s_tx_prev;
 static uint32_t s_tx_end;
 static bool     s_need_release;    /* ignore contact until lifted */
@@ -92,13 +96,15 @@ static bool     s_need_release;    /* ignore contact until lifted */
 static TouchEvent_t s_evq[EVQ_LEN];
 static uint8_t s_ev_head, s_ev_count;
 
-static void ev_push(TouchEvType_t type, uint16_t x, uint16_t y, uint32_t now)
+static void ev_push_d(TouchEvType_t type, uint16_t x, uint16_t y, uint16_t d,
+                      uint32_t now)
 {
-  if (type == TOUCH_EV_MOVE && s_ev_count > 0U) {
-    /* Coalesce: a queued MOVE at the tail is just overwritten. */
+  if ((type == TOUCH_EV_MOVE || type == TOUCH_EV_PINCH) && s_ev_count > 0U) {
+    /* Coalesce: a queued MOVE/PINCH at the tail is just overwritten. */
     uint8_t tail = (uint8_t)((s_ev_head + s_ev_count - 1U) % EVQ_LEN);
-    if (s_evq[tail].type == TOUCH_EV_MOVE) {
-      s_evq[tail].x = x; s_evq[tail].y = y; s_evq[tail].tick = now;
+    if (s_evq[tail].type == type) {
+      s_evq[tail].x = x; s_evq[tail].y = y; s_evq[tail].dist = d;
+      s_evq[tail].tick = now;
       return;
     }
   }
@@ -107,8 +113,14 @@ static void ev_push(TouchEvType_t type, uint16_t x, uint16_t y, uint32_t now)
     s_ev_count--;
   }
   uint8_t idx = (uint8_t)((s_ev_head + s_ev_count) % EVQ_LEN);
-  s_evq[idx].type = type; s_evq[idx].x = x; s_evq[idx].y = y; s_evq[idx].tick = now;
+  s_evq[idx].type = type; s_evq[idx].x = x; s_evq[idx].y = y;
+  s_evq[idx].dist = d;    s_evq[idx].tick = now;
   s_ev_count++;
+}
+
+static void ev_push(TouchEvType_t type, uint16_t x, uint16_t y, uint32_t now)
+{
+  ev_push_d(type, x, y, 0U, now);
 }
 
 /* ── Helpers ─────────────────────────────────────────────────────────────── */
@@ -125,8 +137,18 @@ static void go_off(uint32_t now, uint32_t wait_ms)
   enter(TS_OFF, now);
 }
 
+static void end_pinch(uint32_t now)
+{
+  if (s_pinch) {
+    s_pinch = false;
+    ev_push_d(TOUCH_EV_PINCH_END, s_pinch_x, s_pinch_y, s_pinch_d, now);
+  }
+}
+
+/* End whatever contact is in progress (single finger or pinch). */
 static void release_contact(uint32_t now)
 {
+  end_pinch(now);
   if (s_pressed) {
     s_pressed = false;
     ev_push(TOUCH_EV_UP, s_x, s_y, now);
@@ -233,7 +255,7 @@ static bool poll_once(uint32_t now)
      * silence means the release frame was lost. */
     if ((now - s_last_report) > T_RELEASE_MS) {
       s_need_release = false;
-      if (s_pressed) release_contact(now);
+      release_contact(now);
     }
     return true;
   }
@@ -241,30 +263,69 @@ static bool poll_once(uint32_t now)
   g_touch_diag.frames++;
   uint8_t n = st & 0x0FU;
   bool ok = true;
-  if (n >= 1U && n <= 5U) {
-    uint8_t p[8];
+  if (n > 5U) n = 0U;                    /* garbage: treat as lifted */
+  if (n > g_touch_diag.max_pts) g_touch_diag.max_pts = n;
+
+  if (n >= 2U) {
+    /* Two (or more) fingers: points 1 and 2 are contiguous 8-byte records. */
+    uint8_t p[16];
     if (gt_read(s_addr8, GT_REG_POINT1, p, sizeof p) == HAL_OK) {
-      uint16_t rx = (uint16_t)(p[1] | (p[2] << 8));
-      uint16_t ry = (uint16_t)(p[3] | (p[4] << 8));
-      g_touch_diag.raw_x = rx; g_touch_diag.raw_y = ry;
       s_last_report = now;
       if (!s_need_release) {
-        uint16_t sx, sy;
-        map_point(rx, ry, &sx, &sy);
-        if (!s_pressed) {
-          s_pressed = true;
-          ev_push(TOUCH_EV_DOWN, sx, sy, now);
-        } else if (sx != s_x || sy != s_y) {
-          ev_push(TOUCH_EV_MOVE, sx, sy, now);
+        uint16_t x1, y1, x2, y2;
+        map_point((uint16_t)(p[1] | (p[2] << 8)),  (uint16_t)(p[3] | (p[4] << 8)),
+                  &x1, &y1);
+        map_point((uint16_t)(p[9] | (p[10] << 8)), (uint16_t)(p[11] | (p[12] << 8)),
+                  &x2, &y2);
+        float dx = (float)x2 - (float)x1, dy = (float)y2 - (float)y1;
+        uint16_t d  = (uint16_t)(sqrtf(dx * dx + dy * dy) + 0.5f);
+        uint16_t mx = (uint16_t)((x1 + x2) / 2U);
+        uint16_t my = (uint16_t)((y1 + y2) / 2U);
+        if (!s_pinch) {
+          s_pressed = false;             /* superseded: no UP (see header) */
+          s_pinch = true;
+          g_touch_diag.pinches++;
+          ev_push_d(TOUCH_EV_PINCH_START, mx, my, d, now);
+        } else if (d != s_pinch_d || mx != s_pinch_x || my != s_pinch_y) {
+          ev_push_d(TOUCH_EV_PINCH, mx, my, d, now);
         }
-        s_x = sx; s_y = sy;
-        g_touch_diag.last_x = sx; g_touch_diag.last_y = sy;
+        s_pinch_x = mx; s_pinch_y = my; s_pinch_d = d;
       }
     } else {
       ok = false;
     }
+  } else if (n == 1U) {
+    if (s_pinch) {
+      /* One finger lifted out of a pinch: end it and ignore the remaining
+       * finger until it lifts too (no stray tap/drag). */
+      end_pinch(now);
+      s_need_release = true;
+      s_last_report = now;
+    } else {
+      uint8_t p[8];
+      if (gt_read(s_addr8, GT_REG_POINT1, p, sizeof p) == HAL_OK) {
+        uint16_t rx = (uint16_t)(p[1] | (p[2] << 8));
+        uint16_t ry = (uint16_t)(p[3] | (p[4] << 8));
+        g_touch_diag.raw_x = rx; g_touch_diag.raw_y = ry;
+        s_last_report = now;
+        if (!s_need_release) {
+          uint16_t sx, sy;
+          map_point(rx, ry, &sx, &sy);
+          if (!s_pressed) {
+            s_pressed = true;
+            ev_push(TOUCH_EV_DOWN, sx, sy, now);
+          } else if (sx != s_x || sy != s_y) {
+            ev_push(TOUCH_EV_MOVE, sx, sy, now);
+          }
+          s_x = sx; s_y = sy;
+          g_touch_diag.last_x = sx; g_touch_diag.last_y = sy;
+        }
+      } else {
+        ok = false;
+      }
+    }
   } else {
-    /* n == 0: finger lifted. */
+    /* n == 0: every finger lifted. */
     s_need_release = false;
     release_contact(now);
   }
@@ -280,6 +341,7 @@ void Touch_Init(void)
   memset(&g_touch_diag, 0, sizeof g_touch_diag);
   s_ev_head = s_ev_count = 0U;
   s_pressed = false;
+  s_pinch = false;
   s_need_release = false;
   s_tx_prev = false;
   go_off(HAL_GetTick(), 0U);         /* start the reset sequence on first Task */

@@ -2521,6 +2521,19 @@ static void csdr_track_tune(uint32_t f)
   BPF_LPF_SetFrequency(g_sdr.freq_hz);
 }
 
+/* Spectrum zoom (display-only decimation): UI span + DSP decimator, then
+ * pin a Track-mode marker that fell outside the new span to its edge (LO
+ * shifts, listening frequency stays).  Encoder long-press, menu Span and
+ * touch pinch all come through here.  Main-loop context only (I2C). */
+static void csdr_apply_zoom(uint8_t z)
+{
+  static const uint8_t c_zoom_decim[SPEC_ZOOM_COUNT] = {1U, 2U, 4U, 8U};
+  z %= SPEC_ZOOM_COUNT;
+  SDR_UI_SetSpecZoom(z);
+  DSP_SetSpecDecim(&g_dsp, c_zoom_decim[z]);
+  csdr_marker_clamp_span();
+}
+
 static void csdr_handle_encoder(void)
 {
   /* PA Current Monitor owns the encoder: rotate = DRIVER/ALL, push = re-zero */
@@ -2693,11 +2706,7 @@ static void csdr_handle_encoder(void)
   }
   if (Encoder_GetLongPress(&g_encoder)) {
     /* Long press: cycle spectrum zoom ±24k → ±12k → ±6k → ±3k → ±24k */
-    static const uint8_t c_zoom_decim[SPEC_ZOOM_COUNT] = {1U, 2U, 4U, 8U};
-    uint8_t z = (uint8_t)((SDR_UI_GetSpecZoom() + 1U) % SPEC_ZOOM_COUNT);
-    SDR_UI_SetSpecZoom(z);
-    DSP_SetSpecDecim(&g_dsp, c_zoom_decim[z]);
-    csdr_marker_clamp_span();
+    csdr_apply_zoom((uint8_t)(SDR_UI_GetSpecZoom() + 1U));
   }
 }
 
@@ -2714,6 +2723,13 @@ static void csdr_handle_encoder(void)
  *        ~1.6 Hz/px.  Relative to the frequency at drag start, so rounding
  *        never accumulates; anchored where the drag was recognised, so it
  *        starts without a jump.  A vertical move first cancels everything.
+ * PINCH (two fingers, midpoint starting in SPEC/WF): spread the fingers
+ *        ×TOUCH_PINCH_RATIO from the reference spacing → zoom in one level
+ *        (±24 → 12 → 6 → 3 kHz), squeeze ÷ratio → zoom out; the reference
+ *        resets after each step, so one long gesture can walk several levels.
+ *        Clamped at both ends (no wrap, unlike the encoder long-press).
+ *        Zoom stays centred on the LO (display decimation) — in Track mode
+ *        csdr_apply_zoom pins a marker that falls outside the new span.
  * Grid: AM/FM round to the tuning step (channel grid), others to 10 Hz.
  * Retunes go through csdr_touch_set_freq(): Track mode = csdr_track_tune
  * (edge-pinned marker, LO scrolls past the span edge — same as the encoder);
@@ -2722,6 +2738,8 @@ static void csdr_handle_encoder(void)
  * and in TX (the driver already locks touch there). */
 #define TOUCH_TAP_SLOP_PX    20
 #define TOUCH_DRAG_FINE_DIV   8
+#define TOUCH_PINCH_RATIO_X10 15  /* ×1.5 spacing change per zoom level */
+#define TOUCH_PINCH_MIN_PX    30  /* reference floor: noisy near-touching fingers */
 #ifndef TOUCH_DRAG_INVERT
 #  define TOUCH_DRAG_INVERT   0   /* 1 = finger right lowers the frequency */
 #endif
@@ -2754,11 +2772,12 @@ static void csdr_touch_set_freq(uint32_t f)
 
 static void csdr_handle_touch(void)
 {
-  enum { TG_IDLE = 0, TG_ARMED, TG_DRAG };
+  enum { TG_IDLE = 0, TG_ARMED, TG_DRAG, TG_PINCH };
   static uint8_t  s_tg = TG_IDLE;
   static uint16_t s_tap_x, s_tap_y;
   static uint16_t s_drag_x0;       /* column where the drag was recognised */
   static uint32_t s_drag_f0;       /* freq_hz at that moment */
+  static uint16_t s_pinch_ref;     /* spacing at the last zoom step */
   TouchEvent_t ev;
 
   bool blocked = g_sdr.tx_mode || Menu_IsOpen(&g_menu) || BandSel_IsOpen()
@@ -2808,6 +2827,31 @@ static void csdr_handle_touch(void)
         csdr_touch_set_freq((uint32_t)csdr_touch_round(f));
       }
       s_tg = TG_IDLE;                   /* drag end: nothing more to do */
+      break;
+
+    case TOUCH_EV_PINCH_START:
+      /* Supersedes any tap/drag in progress (driver sends no UP for it). */
+      s_tg = (ev.y >= SPEC_Y && ev.y < WF_Y2) ? TG_PINCH : TG_IDLE;
+      s_pinch_ref = (ev.dist > TOUCH_PINCH_MIN_PX) ? ev.dist : TOUCH_PINCH_MIN_PX;
+      break;
+
+    case TOUCH_EV_PINCH:
+      if (s_tg == TG_PINCH) {
+        uint32_t d10   = (uint32_t)ev.dist * 10U;
+        uint32_t ref   = s_pinch_ref;
+        uint8_t  z     = SDR_UI_GetSpecZoom();
+        if (d10 >= ref * TOUCH_PINCH_RATIO_X10) {          /* spread: zoom in */
+          if (z + 1U < SPEC_ZOOM_COUNT) csdr_apply_zoom((uint8_t)(z + 1U));
+          s_pinch_ref = ev.dist;
+        } else if (d10 * TOUCH_PINCH_RATIO_X10 <= ref * 100U) { /* squeeze: out */
+          if (z > 0U) csdr_apply_zoom((uint8_t)(z - 1U));
+          s_pinch_ref = (ev.dist > TOUCH_PINCH_MIN_PX) ? ev.dist : TOUCH_PINCH_MIN_PX;
+        }
+      }
+      break;
+
+    case TOUCH_EV_PINCH_END:
+      s_tg = TG_IDLE;
       break;
 
     default:
@@ -3571,12 +3615,8 @@ static void menu_apply_cb(void)
     if (!g_sdr.tx_mode)
       WM8731_SetInputSource(&hi2c1, WM8731_I2C_ADDR, false); /* về LINE IN khi RX */
   }
-  if (zoom != SDR_UI_GetSpecZoom()) {
-    static const uint8_t c_zoom_decim[SPEC_ZOOM_COUNT] = {1U, 2U, 4U, 8U};
-    SDR_UI_SetSpecZoom(zoom);
-    DSP_SetSpecDecim(&g_dsp, c_zoom_decim[zoom]);
-    csdr_marker_clamp_span();
-  }
+  if (zoom != SDR_UI_GetSpecZoom())
+    csdr_apply_zoom(zoom);
   if (cw_dec != g_sdr.cw_decode_on) {
     /* CW decode can only be enabled when in CW mode */
     bool effective = cw_dec && (g_sdr.mode == MODE_CW);
