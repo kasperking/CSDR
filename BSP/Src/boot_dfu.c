@@ -10,19 +10,17 @@
  *    - USB stack NOT started → clean slate for ROM DFU enumeration
  *    - No DSP, no FreeRTOS, no audio DMA
  *
- *  Text is rendered with direct LCD_FillRect calls (no line buffer, no
- *  DMA_SRAM dependency) so the DFU path works before the SRAM1 MPU region
- *  has been granted full access.
+ *  Text is rendered with anti-aliased glyphs sent as direct LCD_FillRect
+ *  runs (no line buffer, no DMA_SRAM dependency) so the DFU path works
+ *  before the SRAM1 MPU region has been granted full access.
  */
 /* USER CODE END Header */
 
 #include "boot_dfu.h"
 #include "main.h"           /* PW_Pin / PW_GPIO_Port, ENC_SW_Pin / ENC_SW_GPIO_Port */
 #include "stm32h7xx_hal.h"
-#include "lcd_bus_fmc.h"    /* LCD_Clear, LCD_FillRect, LCD_W, LCD_H */
-/* lcd_render.h intentionally NOT included: Font6x8.data is NULL at DFU time
- * (loaded from SPI assets by LCD_Render_Init which never runs in DFU path).
- * The self-contained s_dfu_font_data array above replaces Font6x8 here.     */
+#include "lcd_bus_fmc.h"    /* LCD_Clear, LCD_W, LCD_H */
+#include "lcd_render.h"     /* AA fonts, LCD_DrawTextDirect (FillRect, no line buffer) */
 
 /* ── STM32H750VB ROM bootloader base ──────────────────────────────────────────
  * System memory for STM32H750/H742/H743: 0x1FF09800.
@@ -30,93 +28,15 @@
  */
 #define DFU_BOOTLOADER_ADDR  0x1FF09800UL
 
-/* ── Self-contained 6×8 font ─────────────────────────────────────────────────
- * Font6x8 (from lcd_render.c) is NULL until LCD_Render_Init() loads SPI assets.
- * LCD_Render_Init() is called from CSDR_Init(), which never runs in the DFU
- * path.  Reading from a NULL font pointer produces vector-table garbage on screen.
- *
- * This local copy is placed in internal flash and always accessible.
- * ASCII 32-90, column-major bitmap, LSB = top row, 6 bytes per glyph.        */
-static const uint8_t s_dfu_font_data[] = {
-  0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x5F,0x00,0x00,0x00,
-  0x00,0x07,0x00,0x07,0x00,0x00,0x14,0x7F,0x14,0x7F,0x14,0x00,
-  0x24,0x2A,0x7F,0x2A,0x12,0x00,0x23,0x13,0x08,0x64,0x62,0x00,
-  0x36,0x49,0x55,0x22,0x50,0x00,0x00,0x05,0x03,0x00,0x00,0x00,
-  0x00,0x1C,0x22,0x41,0x00,0x00,0x00,0x41,0x22,0x1C,0x00,0x00,
-  0x14,0x08,0x3E,0x08,0x14,0x00,0x08,0x08,0x3E,0x08,0x08,0x00,
-  0x00,0x50,0x30,0x00,0x00,0x00,0x08,0x08,0x08,0x08,0x08,0x00,
-  0x00,0x60,0x60,0x00,0x00,0x00,0x20,0x10,0x08,0x04,0x02,0x00,
-  0x3E,0x51,0x49,0x45,0x3E,0x00,0x00,0x42,0x7F,0x40,0x00,0x00,
-  0x42,0x61,0x51,0x49,0x46,0x00,0x21,0x41,0x45,0x4B,0x31,0x00,
-  0x18,0x14,0x12,0x7F,0x10,0x00,0x27,0x45,0x45,0x45,0x39,0x00,
-  0x3C,0x4A,0x49,0x49,0x30,0x00,0x01,0x71,0x09,0x05,0x03,0x00,
-  0x36,0x49,0x49,0x49,0x36,0x00,0x06,0x49,0x49,0x29,0x1E,0x00,
-  0x00,0x36,0x36,0x00,0x00,0x00,0x00,0x56,0x36,0x00,0x00,0x00,
-  0x08,0x14,0x22,0x41,0x00,0x00,0x14,0x14,0x14,0x14,0x14,0x00,
-  0x00,0x41,0x22,0x14,0x08,0x00,0x02,0x01,0x51,0x09,0x06,0x00,
-  0x3E,0x41,0x5D,0x55,0x1E,0x00,0x7E,0x11,0x11,0x11,0x7E,0x00,
-  0x7F,0x49,0x49,0x49,0x36,0x00,0x3E,0x41,0x41,0x41,0x22,0x00,
-  0x7F,0x41,0x41,0x22,0x1C,0x00,0x7F,0x49,0x49,0x49,0x41,0x00,
-  0x7F,0x09,0x09,0x09,0x01,0x00,0x3E,0x41,0x49,0x49,0x7A,0x00,
-  0x7F,0x08,0x08,0x08,0x7F,0x00,0x00,0x41,0x7F,0x41,0x00,0x00,
-  0x20,0x40,0x41,0x3F,0x01,0x00,0x7F,0x08,0x14,0x22,0x41,0x00,
-  0x7F,0x40,0x40,0x40,0x40,0x00,0x7F,0x02,0x0C,0x02,0x7F,0x00,
-  0x7F,0x04,0x08,0x10,0x7F,0x00,0x3E,0x41,0x41,0x41,0x3E,0x00,
-  0x7F,0x09,0x09,0x09,0x06,0x00,0x3E,0x41,0x51,0x21,0x5E,0x00,
-  0x7F,0x09,0x19,0x29,0x46,0x00,0x46,0x49,0x49,0x49,0x31,0x00,
-  0x01,0x01,0x7F,0x01,0x01,0x00,0x3F,0x40,0x40,0x40,0x3F,0x00,
-  0x1F,0x20,0x40,0x20,0x1F,0x00,0x3F,0x40,0x38,0x40,0x3F,0x00,
-  0x63,0x14,0x08,0x14,0x63,0x00,0x07,0x08,0x70,0x08,0x07,0x00,
-  0x61,0x51,0x49,0x45,0x43,0x00,
-};
-#define DFU_FONT_W  6U
-#define DFU_FONT_H  8U
-
-/* ── Private: direct FillRect text engine (no line buffer) ───────────────── */
-
-/* Draw one character at pixel position (px, py), scaling each font pixel to
- * a scale×scale square.  Background is assumed already cleared (black); only
- * foreground (lit) pixels are written to minimise FMC traffic. */
-static void draw_char_scaled(char c, uint16_t px, uint16_t py,
-                              uint8_t scale, uint16_t fg)
-{
-    /* Font covers ASCII 32–90; fold lowercase to uppercase */
-    if (c >= 'a' && c <= 'z') c = (char)(c - 32);
-    if ((uint8_t)c < 32U || (uint8_t)c > 90U) return;
-
-    const uint8_t *bmp = s_dfu_font_data + ((uint8_t)c - 32U) * DFU_FONT_W;
-
-    for (uint8_t row = 0U; row < DFU_FONT_H; row++) {
-        uint16_t y0 = (uint16_t)(py + (uint16_t)row * scale);
-        for (uint8_t col = 0U; col < DFU_FONT_W; col++) {
-            if ((bmp[col] >> row) & 1U) {
-                uint16_t x0 = (uint16_t)(px + (uint16_t)col * scale);
-                LCD_FillRect(x0, y0,
-                             (uint16_t)(x0 + scale - 1U),
-                             (uint16_t)(y0 + scale - 1U),
-                             fg);
-            }
-        }
-    }
-}
-
-/* Render a string horizontally centred on the 480-wide display at row y.
- * scale: pixel magnification (1–4).  fg: RGB565 foreground colour. */
+/* Text is drawn with LCD_DrawTextDirect: glyph data is const in internal
+ * flash and every pixel run goes out through LCD_FillRect, so nothing here
+ * touches the DMA_SRAM line buffer (MPU region not yet opened on this path). */
 static void draw_str_centered(const char *str, uint16_t y,
-                               uint8_t scale, uint16_t fg)
+                              const AAFont_t *f, uint16_t fg)
 {
-    /* Count characters without pulling in <string.h> */
-    uint16_t len = 0U;
-    const char *p = str;
-    while (*p++) len++;
-
-    uint16_t total_w = (uint16_t)((uint16_t)(DFU_FONT_W * scale) * len);
-    uint16_t x       = (uint16_t)((LCD_W - total_w) / 2U);
-
-    while (*str) {
-        draw_char_scaled(*str++, x, y, scale, fg);
-        x = (uint16_t)(x + (uint16_t)(DFU_FONT_W * scale));
-    }
+    uint16_t w = LCD_TextWidth(str, f);
+    uint16_t x = (w < LCD_W) ? (uint16_t)((LCD_W - w) / 2U) : 0U;
+    LCD_DrawTextDirect(x, y, str, f, fg, 0x0000U);
 }
 
 /* ── Public API ───────────────────────────────────────────────────────────── */
@@ -133,23 +53,15 @@ void ui_show_dfu_screen(void)
     /* Black background */
     LCD_Clear(0x0000U);
 
-    /* Layout for 480×320, Font6x8 (6×8 px):
-     *   Title  "USB DFU MODE"     — scale 4 → 24×32 px/char
-     *   gap                       — 16 px
-     *   Subtitle "Connect to PC..." — scale 2 → 12×16 px/char
-     *
-     *   Total block height = 32 + 16 + 16 = 64 px
-     *   title_y = (320 - 64) / 2 = 128
-     *   sub_y   = 128 + 32 + 16  = 176
-     */
-    const uint16_t title_h = (uint16_t)(DFU_FONT_H * 4U);   /* 32 */
-    const uint16_t sub_h   = (uint16_t)(DFU_FONT_H * 2U);   /* 16 */
-    const uint16_t block_h = (uint16_t)(title_h + 16U + sub_h); /* 64 */
+    /* Layout (cells): "DFU" AA_Huge 56 + 6 + AA_Med 16 + 10 + AA_Med 16 */
+    const uint16_t block_h = (uint16_t)(AA_Huge.height + 6U + AA_Med.height + 10U + AA_Med.height);
     const uint16_t title_y = (uint16_t)((LCD_H - block_h) / 2U);
-    const uint16_t sub_y   = (uint16_t)(title_y + title_h + 16U);
+    const uint16_t sub_y   = (uint16_t)(title_y + AA_Huge.height + 6U);
+    const uint16_t hint_y  = (uint16_t)(sub_y + AA_Med.height + 10U);
 
-    draw_str_centered("USB DFU MODE",     title_y, 4U, 0xFFFFU); /* white */
-    draw_str_centered("Connect to PC...", sub_y,   2U, 0x07FFU); /* cyan  */
+    draw_str_centered("DFU",              title_y, &AA_Huge, 0xFFFFU); /* white */
+    draw_str_centered("USB FIRMWARE UPDATE", sub_y, &AA_Med,  0xFFFFU); /* white */
+    draw_str_centered("Connect to PC...", hint_y,  &AA_Med,  0x07FFU); /* cyan  */
 }
 
 void boot_enter_dfu(void)

@@ -31,27 +31,30 @@
 #define SP_H        (SP_BASE - SP_TOP)
 #define WF_TOP      (SP_BASE + 1U)      /* mini waterfall, fades downward     */
 #define WF_ROWS     30U
-#define TITLE_Y     162U                /* "CSDR", Font6x8 ×6 → 48 rows       */
-#define TITLE_SCALE 6U
-#define SUB_Y       218U                /* subtitle, Font6x8 ×2 → 16 rows     */
+#define TITLE_Y     153U                /* "CSDR", AA_Huge cell (caps ~162..203) */
+#define TITLE_CAP0  9U                  /* cap top row inside the AA_Huge cell  */
+#define TITLE_CAP_H 42U                 /* gradient span = cap height           */
+#define SHADOW_D    3U                  /* drop shadow offset (px, right/down)  */
+#define SUB_Y       218U                /* subtitle, AA_Med (16 rows)          */
+#define SUB_TRACK   3U                  /* subtitle letter spacing (px)        */
 #define LINE_Y      244U                /* accent rule                        */
-#define LABEL_Y     256U                /* stage label, Font6x8 ×1            */
+#define LABEL_Y     256U                /* stage label, AA_Small (10 rows)    */
 #define BAR_Y       270U                /* progress bar, BAR_H rows           */
 #define BAR_H       10U
 #define BAR_W       300U
 #define BAR_X0      ((LCD_W - BAR_W) / 2U)
-#define FOOT_Y      304U                /* version / callsign, Font5x8        */
+#define FOOT_Y      304U                /* version / callsign, AA_Small       */
 #define LOGO_BAR_H  3U                  /* flash-logo mode: bottom-edge bar   */
 
 #define LABEL_MAX   24U
 #define CALL_MAX    11U
 
-/* ── Text object: string placed at (x,y) with a font, scale and extra gap ─ */
+/* ── Text object: string placed at (x,y) with a font and extra tracking ─── */
 typedef struct {
-  const char   *s;
-  const Font_t *f;
-  uint16_t      x, y;
-  uint8_t       n, scale, gap;
+  const char     *s;
+  const AAFont_t *f;
+  uint16_t        x, y;
+  uint8_t         n, track;
 } SplashText_t;
 
 /* ── State ──────────────────────────────────────────────────────────────── */
@@ -62,6 +65,7 @@ static char     s_label[LABEL_MAX + 1U];
 static char     s_call[4U + CALL_MAX + 1U]; /* "DE " + call                 */
 static uint8_t  s_spec_h[LCD_W];            /* synthetic spectrum heights   */
 static SplashText_t s_title, s_sub, s_ver, s_callt;
+static uint8_t  s_cov[LCD_W], s_cov2[LCD_W]; /* per-row glyph coverage 0..15 */
 
 /* ── Small helpers ──────────────────────────────────────────────────────── */
 static uint32_t hash32(uint32_t a)
@@ -93,38 +97,50 @@ static uint16_t palette(uint8_t v)
                  k[seg + 1U][0], k[seg + 1U][1], k[seg + 1U][2], t, 52U);
 }
 
-static void text_init(SplashText_t *t, const char *s, const Font_t *f,
-                      uint8_t scale, uint8_t gap, int32_t x, uint16_t y)
+/* a/15 of fg over bg (raw RGB565) */
+static uint16_t blend565(uint16_t bg, uint16_t fg, uint8_t a)
 {
-  t->s = s; t->f = f; t->scale = scale; t->gap = gap; t->y = y;
+  if (a == 0U)  return bg;
+  if (a >= 15U) return fg;
+  int32_t r = (bg >> 11) & 31, g = (bg >> 5) & 63, b = bg & 31;
+  r += (((int32_t)(fg >> 11) & 31) - r) * a / 15;
+  g += (((int32_t)(fg >> 5) & 63) - g) * a / 15;
+  b += (((int32_t)fg & 31) - b) * a / 15;
+  return (uint16_t)((r << 11) | (g << 5) | b);
+}
+
+static uint16_t text_w(const SplashText_t *t)
+{
+  uint16_t w = LCD_TextWidth(t->s, t->f);
+  if (t->n > 1U) w = (uint16_t)(w + (uint16_t)(t->n - 1U) * t->track);
+  return w;
+}
+
+/* x < 0 → centred */
+static void text_init(SplashText_t *t, const char *s, const AAFont_t *f,
+                      uint8_t track, int32_t x, uint16_t y)
+{
+  t->s = s; t->f = f; t->track = track; t->y = y;
   t->n = (uint8_t)strlen(s);
-  uint32_t w = (uint32_t)t->n * ((uint32_t)f->width * scale + gap);
-  if (x < 0) x = (w < LCD_W) ? (int32_t)((LCD_W - w) / 2U) : 0;   /* centre */
+  if (x < 0) {
+    uint16_t w = text_w(t);
+    x = (w < LCD_W) ? (int32_t)((LCD_W - w) / 2U) : 0;
+  }
   t->x = (uint16_t)x;
 }
 
-/* Pixel test: is (x,y) on a lit glyph pixel of t? */
-static bool text_px(const SplashText_t *t, int32_t x, int32_t y)
+/* Merge t's coverage for screen row y into cov, shifted by (dx, dy) */
+static void text_cov(const SplashText_t *t, uint16_t y, int16_t dx, int16_t dy,
+                     uint8_t *cov)
 {
-  if (t->n == 0U || t->f->data == NULL) return false;
-  int32_t rx = x - (int32_t)t->x, ry = y - (int32_t)t->y;
-  if (rx < 0 || ry < 0) return false;
-  uint32_t row = (uint32_t)ry / t->scale;
-  if (row >= t->f->height) return false;
-  uint32_t cell = (uint32_t)t->f->width * t->scale + t->gap;
-  uint32_t ci   = (uint32_t)rx / cell;
-  if (ci >= t->n) return false;
-  uint32_t cx = (uint32_t)rx % cell;
-  if (cx >= (uint32_t)t->f->width * t->scale) return false;   /* in the gap */
-  char c = t->s[ci];
-  if ((uint8_t)c < 32U || (uint8_t)c > 122U) c = ' ';
-  const uint8_t *bmp = t->f->data + ((uint8_t)c - 32U) * t->f->width;
-  return ((bmp[cx / t->scale] >> row) & 1U) != 0U;
+  if (t->n == 0U) return;
+  LCD_TextCovRow(cov, (int16_t)(t->x + dx), (int16_t)((int16_t)y - dy - (int16_t)t->y),
+                 t->s, t->f, t->track);
 }
 
-static bool text_rows(const SplashText_t *t, uint16_t y)
+static bool text_rows(const SplashText_t *t, uint16_t y, uint16_t extra)
 {
-  return t->n != 0U && y >= t->y && y < t->y + t->f->height * t->scale;
+  return t->n != 0U && y >= t->y && y < t->y + t->f->height + extra;
 }
 
 /* Synthetic band: noise floor + a handful of stations (deterministic) */
@@ -163,12 +179,30 @@ static void render_row(uint16_t y, uint16_t *ln)
   char pct_s[5];
 
   /* Per-row text objects for the dynamic parts */
-  text_init(&lbl, s_label, &Font6x8, 1U, 0U, -1, LABEL_Y);
+  text_init(&lbl, s_label, &AA_Small, 0U, -1, LABEL_Y);
   pct_s[0] = (char)(s_pct >= 100U ? '1' : ' ');
   pct_s[1] = (char)(s_pct >= 10U ? '0' + (s_pct / 10U) % 10U : ' ');
   pct_s[2] = (char)('0' + s_pct % 10U);
   pct_s[3] = '%'; pct_s[4] = '\0';
-  text_init(&pct, pct_s, &Font6x8, 1U, 0U, (int32_t)(BAR_X0 + BAR_W + 8U), BAR_Y + 1U);
+  text_init(&pct, pct_s, &AA_Small, 0U, (int32_t)(BAR_X0 + BAR_W + 8U), BAR_Y);
+
+  /* Glyph coverage for whichever text crosses this row */
+  memset(s_cov, 0, sizeof(s_cov));
+  const bool title_row = text_rows(&s_title, y, SHADOW_D);
+  if (title_row) {
+    memset(s_cov2, 0, sizeof(s_cov2));
+    text_cov(&s_title, y, 0, 0, s_cov);
+    text_cov(&s_title, y, (int16_t)SHADOW_D, (int16_t)SHADOW_D, s_cov2);   /* shadow */
+  } else if (text_rows(&s_sub, y, 0U)) {
+    text_cov(&s_sub, y, 0, 0, s_cov);
+  } else if (text_rows(&lbl, y, 0U)) {
+    text_cov(&lbl, y, 0, 0, s_cov);
+  } else if (text_rows(&s_ver, y, 0U)) {
+    text_cov(&s_ver, y, 0, 0, s_cov);
+    memset(s_cov2, 0, sizeof(s_cov2));
+    text_cov(&s_callt, y, 0, 0, s_cov2);
+  }
+  if (y >= BAR_Y && y < BAR_Y + BAR_H) text_cov(&pct, y, 0, 0, s_cov);
 
   for (uint16_t x = 0U; x < LCD_W; x++) {
     uint16_t px = bg;
@@ -198,23 +232,24 @@ static void render_row(uint16_t y, uint16_t *ln)
       if (v < 0) v = 0;
       if (v > 255) v = 255;
       if (v > 12) px = palette((uint8_t)v);
-    } else if (text_rows(&s_title, y)) {
+    } else if (title_row) {
       /* ── Title with drop shadow and vertical gradient ── */
-      if (text_px(&s_title, x, y)) {
-        px = lerp565(255, 255, 255, 110, 215, 255,
-                     (uint16_t)(y - s_title.y), (uint16_t)(Font6x8.height * TITLE_SCALE));
-      } else if (text_px(&s_title, (int32_t)x - 3, (int32_t)y - 3)) {
-        px = RGB(0, 36, 84);
+      px = blend565(px, RGB(0, 36, 84), s_cov2[x]);
+      if (s_cov[x] != 0U) {
+        int32_t t = (int32_t)y - (int32_t)(TITLE_Y + TITLE_CAP0);
+        if (t < 0) t = 0;
+        px = blend565(px, lerp565(255, 255, 255, 110, 215, 255, (uint16_t)t, TITLE_CAP_H),
+                      s_cov[x]);
       }
-    } else if (text_rows(&s_sub, y)) {
-      if (text_px(&s_sub, x, y)) px = RGB(140, 175, 205);
+    } else if (text_rows(&s_sub, y, 0U)) {
+      px = blend565(px, RGB(140, 175, 205), s_cov[x]);
     } else if (y == LINE_Y) {
       /* ── Accent rule, brightest at centre ── */
       int32_t d = (int32_t)x - (int32_t)(LCD_W / 2U);
       if (d < 0) d = -d;
       if (d < 160) px = lerp565(0, 170, 230, 4, 14, 34, (uint16_t)d, 160U);
-    } else if (text_rows(&lbl, y)) {
-      if (text_px(&lbl, x, y)) px = RGB(150, 160, 175);
+    } else if (text_rows(&lbl, y, 0U)) {
+      px = blend565(px, RGB(150, 160, 175), s_cov[x]);
     } else if (y >= BAR_Y && y < BAR_Y + BAR_H) {
       /* ── Progress bar ── */
       if (x >= BAR_X0 && x < BAR_X0 + BAR_W) {
@@ -227,12 +262,12 @@ static void render_row(uint16_t y, uint16_t *ln)
         } else {
           px = RGB(6, 14, 26);                            /* track */
         }
-      } else if (text_px(&pct, x, y)) {
-        px = RGB(150, 160, 175);
+      } else {
+        px = blend565(px, RGB(150, 160, 175), s_cov[x]);  /* percentage */
       }
-    } else if (text_rows(&s_ver, y)) {
-      if (text_px(&s_ver, x, y))   px = RGB(90, 100, 118);
-      if (text_px(&s_callt, x, y)) px = RGB(0, 200, 255);
+    } else if (text_rows(&s_ver, y, 0U)) {
+      px = blend565(px, RGB(90, 100, 118), s_cov[x]);
+      px = blend565(px, RGB(0, 200, 255), s_cov2[x]);
     }
 
     ln[x] = SWAP16(px);
@@ -291,15 +326,11 @@ void BootSplash_Begin(W25Q_Handle_t *flash, bool flash_ok, const char *callsign)
     strncat(s_call, callsign, CALL_MAX);
   }
   spec_build();
-  text_init(&s_title, "CSDR", &Font6x8, TITLE_SCALE, 0U, -1, TITLE_Y);
-  s_title.x = (uint16_t)(s_title.x + TITLE_SCALE / 2U);  /* glyph col 5 is blank */
-  text_init(&s_sub, "HF SDR TRANSCEIVER", &Font6x8, 2U, 2U, -1, SUB_Y);
-  text_init(&s_ver, "FW " FW_VERSION_STR "  " FW_BUILD_DATE, &Font5x8, 1U, 0U, 10, FOOT_Y);
-  {
-    uint32_t cw = (uint32_t)strlen(s_call) * Font5x8.width;
-    text_init(&s_callt, s_call, &Font5x8, 1U, 0U,
-              (int32_t)LCD_W - 10 - (int32_t)cw, FOOT_Y);
-  }
+  text_init(&s_title, "CSDR", &AA_Huge, 0U, -1, TITLE_Y);
+  text_init(&s_sub, "HF SDR TRANSCEIVER", &AA_Med, SUB_TRACK, -1, SUB_Y);
+  text_init(&s_ver, "FW " FW_VERSION_STR "  " FW_BUILD_DATE, &AA_Small, 0U, 10, FOOT_Y);
+  text_init(&s_callt, s_call, &AA_Small, 0U,
+            (int32_t)LCD_W - 10 - (int32_t)LCD_TextWidth(s_call, &AA_Small), FOOT_Y);
   push_rows(0U, (uint16_t)(LCD_H - 1U));
 }
 

@@ -180,7 +180,9 @@ static int32_t enc_read_delta(void)
 static void enc_flush(void) { s_enc_last = __HAL_TIM_GET_COUNTER(&htim4); }
 
 /* ── Render helpers ───────────────────────────────────────────────────────
- * Full screen, 2x-scaled Font6x8 text (LCD_LineStr2x, 12×16 px, 39 cols). */
+ * Full screen, anti-aliased Sans Bold 15 px text (AA_Med, 16-row cell). */
+#define UL_FONT     (&AA_Med)
+#define UL_TXT_H    16U   /* = AA_Med.height */
 #define UL_HDR_H    30U
 #define UL_ROW_H    24U
 #define UL_HINT_H   20U
@@ -189,14 +191,14 @@ static void enc_flush(void) { s_enc_last = __HAL_TIM_GET_COUNTER(&htim4); }
 
 static void row_header(const char *title, uint16_t *y)
 {
-  const uint16_t t0 = (uint16_t)((UL_HDR_H - LCD_CH2X_H) / 2U);
-  uint16_t tw = (uint16_t)(strlen(title) * LCD_CH2X_W);
+  const uint16_t t0 = (uint16_t)((UL_HDR_H - UL_TXT_H) / 2U);
+  uint16_t tw = LCD_TextWidth(title, UL_FONT);
   uint16_t tx = (tw < LCD_W) ? (uint16_t)((LCD_W - tw) / 2U) : 0U;
   for (uint16_t fr = 0U; fr < UL_HDR_H; fr++) {
     uint16_t *ln = LN;
     LCD_LineFill(ln, 0U, LCD_W, (fr == UL_HDR_H - 1U) ? UL_BORDER : UL_HDR_BG);
-    if (fr >= t0 && fr < t0 + LCD_CH2X_H)
-      LCD_LineStr2x(ln, tx, fr - t0, title, 0xFFFFU, UL_HDR_BG);
+    if (fr >= t0 && fr < t0 + UL_TXT_H)
+      (void)LCD_LineText(ln, tx, fr - t0, title, UL_FONT, 0xFFFFU, UL_HDR_BG);
     push_ln((*y)++);
   }
 }
@@ -204,12 +206,12 @@ static void row_header(const char *title, uint16_t *y)
 /* One text row of height h (text vertically centred); s may be NULL = blank */
 static void row_text(uint16_t y, uint16_t h, const char *s, uint16_t fg)
 {
-  const uint16_t t0 = (h > LCD_CH2X_H) ? (uint16_t)((h - LCD_CH2X_H) / 2U) : 0U;
+  const uint16_t t0 = (h > UL_TXT_H) ? (uint16_t)((h - UL_TXT_H) / 2U) : 0U;
   for (uint16_t fr = 0U; fr < h; fr++) {
     uint16_t *ln = LN;
     LCD_LineFill(ln, 0U, LCD_W, UL_BG);
-    if (s != NULL && s[0] != '\0' && fr >= t0 && fr < t0 + LCD_CH2X_H)
-      LCD_LineStr2x(ln, UL_X, fr - t0, s, fg, UL_BG);
+    if (s != NULL && s[0] != '\0' && fr >= t0 && fr < t0 + UL_TXT_H)
+      (void)LCD_LineText(ln, UL_X, fr - t0, s, UL_FONT, fg, UL_BG);
     push_ln((uint16_t)(y + fr));
   }
 }
@@ -285,10 +287,10 @@ static void toast_box(const char *l1, const char *l2)
     if (!edge) {
       ln[x0] = sw16(UL_BORDER);
       ln[x1] = sw16(UL_BORDER);
-      if (fr >= 6U && fr < 6U + LCD_CH2X_H && l1 && l1[0])
-        LCD_LineStr2x(ln, (uint16_t)(x0 + 8U), fr - 6U, l1, 0xFFFFU, UL_TOAST_BG);
-      if (fr >= 28U && fr < 28U + LCD_CH2X_H && l2 && l2[0])
-        LCD_LineStr2x(ln, (uint16_t)(x0 + 8U), fr - 28U, l2, UL_DIGIT_FG, UL_TOAST_BG);
+      if (fr >= 6U && fr < 6U + UL_TXT_H && l1 && l1[0])
+        (void)LCD_LineText(ln, (uint16_t)(x0 + 8U), fr - 6U, l1, UL_FONT, 0xFFFFU, UL_TOAST_BG);
+      if (fr >= 28U && fr < 28U + UL_TXT_H && l2 && l2[0])
+        (void)LCD_LineText(ln, (uint16_t)(x0 + 8U), fr - 28U, l2, UL_FONT, UL_DIGIT_FG, UL_TOAST_BG);
     }
     uint16_t y = (uint16_t)(UL_TOAST_Y + fr);
     LCD_PushWindow(x0, y, x1, y, ln + x0, w);

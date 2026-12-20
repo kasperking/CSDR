@@ -17,7 +17,7 @@
 #define MS_ROWS     2U
 #define MS_W        ((uint16_t)(LCD_W - 2U * MS_MARGIN))
 #define MS_COL_W    ((uint16_t)(MS_W / MS_COLS))
-#define MS_TITLE_H   24U   /* 2× text (LCD_LineStr2x, 12×16) */
+#define MS_TITLE_H   24U   /* AA_Med text (16-row cell) */
 #define MS_ITEM_H    30U
 
 /* ── Colour palette ───────────────────────────────────────────────────────── */
@@ -79,8 +79,8 @@ void ModeSel_Render(void)
   uint16_t panel_y = (uint16_t)ZONE_SPEC_Y;
 
   uint16_t eff_cell_h = (uint16_t)(MS_ITEM_H - 2U);
-  uint16_t txt_vstart = 1U + (eff_cell_h - LCD_CH2X_H) / 2U;
-  uint16_t txt_vend   = txt_vstart + LCD_CH2X_H;
+  uint16_t txt_vstart = 1U + (eff_cell_h - AA_Med.height) / 2U;
+  uint16_t txt_vend   = txt_vstart + AA_Med.height;
 
   /* ── Title bar ─────────────────────────────────────────────────────────── */
   for (uint16_t fr = 0U; fr < MS_TITLE_H; fr++) {
@@ -96,13 +96,13 @@ void ModeSel_Render(void)
       ln[(uint16_t)(MS_MARGIN + MS_W - 1U)] = sw16(0x2965U);
     }
 
-    if (!top && !bot && fr >= 4U && fr < 4U + LCD_CH2X_H) {
+    if (!top && !bot && fr >= 4U && fr < 4U + AA_Med.height) {
       uint16_t tr = fr - 4U;
-      LCD_LineStr2x(ln, (uint16_t)(MS_MARGIN + 4U), tr,
-                  "SELECT MODE", MS_TITLE_FG, MS_TITLE_BG);
+      (void)LCD_LineText(ln, (uint16_t)(MS_MARGIN + 4U), tr,
+                  "SELECT MODE", &AA_Med, MS_TITLE_FG, MS_TITLE_BG);
 #if LCD_W >= 400
-      LCD_LineStr2x(ln, (uint16_t)(MS_MARGIN + MS_W - 4U - 13U * LCD_CH2X_W), tr,
-                  "F3=OK  F4=ESC", MS_HINT_FG, MS_TITLE_BG);
+      (void)LCD_LineText(ln, (uint16_t)(MS_MARGIN + MS_W - 4U - LCD_TextWidth("F3=OK  F4=ESC", &AA_Med)), tr,
+                  "F3=OK  F4=ESC", &AA_Med, MS_HINT_FG, MS_TITLE_BG);
 #endif
     }
 
@@ -137,14 +137,12 @@ void ModeSel_Render(void)
         if (!gap && fr >= txt_vstart && fr < txt_vend) {
           uint16_t tr     = fr - txt_vstart;
           const char *nm  = s_mode_names[mode_idx];
-          uint16_t nchars = 0U;
-          for (const char *p = nm; *p; p++) nchars++;
-          uint16_t name_w = nchars * LCD_CH2X_W;
+          uint16_t name_w = LCD_TextWidth(nm, &AA_Med);
           uint16_t text_x = inner_x + (inner_w - name_w) / 2U;
           uint16_t clr    = is_sel ? 0xFFFFU
                           : is_act ? 0x07E0U
                           : s_mode_colors[mode_idx];
-          LCD_LineStr2x(ln, text_x, tr, nm, clr, bg);
+          (void)LCD_LineText(ln, text_x, tr, nm, &AA_Med, clr, bg);
         }
       }
 

@@ -6,12 +6,12 @@
   *  Two looks, picked at BootSplash_Begin():
   *   - SPI-flash logo (flash_tool.py logo-upload): the user's 480×320 image,
   *     with a thin 3 px progress bar along the bottom edge.
-  *   - Built-in (flash blank/absent): procedural splash drawn from Font6x8 —
+  *   - Built-in (flash blank/absent): procedural splash, anti-aliased text —
   *     spectrum + waterfall motif, "CSDR" title, version, callsign, and a
   *     progress bar with the name of the init step in progress.
   *
   *  Call sequence (CSDR_Init):
-  *    BootSplash_Begin(...)      after LCD_Render_Init (fonts resolved)
+  *    BootSplash_Begin(...)      after SDR_UI_Init
   *    BootSplash_Step(pct, "…")  between init stages — redraws ~20 rows only
   *    BootSplash_Finish()        BEFORE USB/SAI start: holds until the splash
   *                               has been on screen BOOT_SPLASH_MIN_MS, then

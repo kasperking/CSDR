@@ -42,8 +42,10 @@ static void push_ln(uint16_t y)
 /* ════════════════════════════════════════════════
  *  Layout constants
  * ════════════════════════════════════════════════ */
-/* Full screen (overlay owns the LCD), text = 2x-scaled 6x8 font
- * (LCD_LineStr2x, LCD_CH2X_W × LCD_CH2X_H = 12×16 px). */
+/* Full screen (overlay owns the LCD), text = anti-aliased Sans Bold 15 px
+ * (AA_Med, SC_TXT_H = 16-row cell, proportional). */
+#define SC_FONT       (&AA_Med)
+#define SC_TXT_H      16U
 #define SC_Y0          0U          /* top of scan screen                 */
 #define SC_TITLE_H    24U          /* title bar rows                     */
 #define SC_FREQ_H     20U          /* frequency axis rows below plot     */
@@ -238,10 +240,10 @@ static void scan_draw_zone(uint32_t start_hz, uint32_t stop_hz,
     uint16_t    lbl_gy[6]  = {SC_PLT_Y2 - 1U, grid_y[0], grid_y[1],
                                grid_y[2], grid_y[3], SC_PLT_Y};
     for (int l = 0; l < 6; l++) {
-        int16_t y0 = (int16_t)lbl_gy[l] - (int16_t)(LCD_CH2X_H / 2U);
+        int16_t y0 = (int16_t)lbl_gy[l] - (int16_t)(SC_TXT_H / 2U);
         if (y0 < (int16_t)SC_PLT_Y)                         y0 = (int16_t)SC_PLT_Y;
-        if (y0 + (int16_t)LCD_CH2X_H > (int16_t)SC_PLT_Y2)
-            y0 = (int16_t)SC_PLT_Y2 - (int16_t)LCD_CH2X_H;
+        if (y0 + (int16_t)SC_TXT_H > (int16_t)SC_PLT_Y2)
+            y0 = (int16_t)SC_PLT_Y2 - (int16_t)SC_TXT_H;
         lbl_y0[l] = (uint16_t)y0;
     }
 
@@ -259,8 +261,8 @@ static void scan_draw_zone(uint32_t start_hz, uint32_t stop_hz,
             uint16_t *ln = LN;
             bool edge = (fr == 0U || fr == SC_TITLE_H - 1U);
             LCD_LineFill(ln, 0U, LCD_W, edge ? UI_BORDER : SC_TITLE_BG);
-            if (!edge && fr >= 4U && fr < 4U + LCD_CH2X_H) {
-                LCD_LineStr2x(ln, 0U, fr - 4U, buf, SC_TITLE_FG, SC_TITLE_BG);
+            if (!edge && fr >= 4U && fr < 4U + SC_TXT_H) {
+                (void)LCD_LineText(ln, 0U, fr - 4U, buf, SC_FONT, SC_TITLE_FG, SC_TITLE_BG);
             }
             push_ln((uint16_t)(SC_Y0 + fr));
         }
@@ -271,11 +273,11 @@ static void scan_draw_zone(uint32_t start_hz, uint32_t stop_hz,
         uint16_t *ln = LN;
         LCD_LineFill(ln, 0U, LCD_W, SC_BG);
 
-        /* Y-axis labels in left margin (one label occupies LCD_CH2X_H rows) */
+        /* Y-axis labels in left margin (one label occupies SC_TXT_H rows) */
         for (int l = 0; l < 6; l++) {
-            if (y >= lbl_y0[l] && y < lbl_y0[l] + LCD_CH2X_H) {
-                LCD_LineStr2x(ln, 1U, y - lbl_y0[l],
-                            lbl_str[l], lbl_col[l], SC_BG);
+            if (y >= lbl_y0[l] && y < lbl_y0[l] + SC_TXT_H) {
+                (void)LCD_LineText(ln, 1U, y - lbl_y0[l],
+                            lbl_str[l], SC_FONT, lbl_col[l], SC_BG);
                 break;
             }
         }
@@ -321,20 +323,20 @@ static void scan_draw_zone(uint32_t start_hz, uint32_t stop_hz,
                  (unsigned long)(ek / 1000U), (unsigned long)(ek % 1000U));
         snprintf(c_str, sizeof(c_str), "%lu.%03lu",
                  (unsigned long)(ck / 1000U), (unsigned long)(ck % 1000U));
-        uint16_t e_x = (uint16_t)(LCD_W - (uint16_t)(strlen(e_str)) * LCD_CH2X_W - 2U);
+        uint16_t e_x = (uint16_t)(LCD_W - LCD_TextWidth(e_str, SC_FONT) - 2U);
         uint16_t c_x = (uint16_t)(SC_PLT_X + SC_PLT_W / 2U
-                        - (uint16_t)(strlen(c_str)) * LCD_CH2X_W / 2U);
+                        - LCD_TextWidth(c_str, SC_FONT) / 2U);
 
         for (uint16_t fr = 0U; fr < SC_FREQ_H; fr++) {
             uint16_t *ln = LN;
             LCD_LineFill(ln, 0U, LCD_W, SC_BG);
             if (fr == 0U) {
                 LCD_LineFill(ln, SC_PLT_X, SC_PLT_W, SC_GRID);
-            } else if (fr >= 3U && fr < 3U + LCD_CH2X_H) {
+            } else if (fr >= 3U && fr < 3U + SC_TXT_H) {
                 uint16_t frow = fr - 3U;
-                LCD_LineStr2x(ln, SC_PLT_X, frow, s_str, SC_AXIS_FG, SC_BG);
-                LCD_LineStr2x(ln, e_x,      frow, e_str, SC_AXIS_FG, SC_BG);
-                LCD_LineStr2x(ln, c_x,      frow, c_str, SC_AXIS_FG, SC_BG);
+                (void)LCD_LineText(ln, SC_PLT_X, frow, s_str, SC_FONT, SC_AXIS_FG, SC_BG);
+                (void)LCD_LineText(ln, e_x,      frow, e_str, SC_FONT, SC_AXIS_FG, SC_BG);
+                (void)LCD_LineText(ln, c_x,      frow, c_str, SC_FONT, SC_AXIS_FG, SC_BG);
             }
             push_ln((uint16_t)(SC_FREQ_Y + fr));
         }
@@ -345,7 +347,7 @@ static void scan_draw_zone(uint32_t start_hz, uint32_t stop_hz,
         uint16_t *ln = LN;
         LCD_LineFill(ln, 0U, LCD_W, SC_BG);
 
-        if (fr >= 2U && fr < 2U + LCD_CH2X_H) {
+        if (fr >= 2U && fr < 2U + SC_TXT_H) {
             uint16_t frow = (uint16_t)(fr - 2U);
             if (done) {
                 if (min_swr != 0xFFFFU) {
@@ -359,11 +361,11 @@ static void scan_draw_zone(uint32_t start_hz, uint32_t stop_hz,
                 } else {
                     snprintf(buf, sizeof(buf), " No data  [F4=EXIT]");
                 }
-                LCD_LineStr2x(ln, 0U, frow, buf, SC_MIN_MRK, SC_BG);
+                (void)LCD_LineText(ln, 0U, frow, buf, SC_FONT, SC_MIN_MRK, SC_BG);
             } else {
                 snprintf(buf, sizeof(buf), " %lu/%lu  [F4=ABORT]",
                          (unsigned long)cur_pt, (unsigned long)npts);
-                LCD_LineStr2x(ln, 0U, frow, buf, SC_AXIS_FG, SC_BG);
+                (void)LCD_LineText(ln, 0U, frow, buf, SC_FONT, SC_AXIS_FG, SC_BG);
                 /* Progress bar on the right */
                 if (npts > 0U) {
                     uint16_t bar_x = (uint16_t)(LCD_W - 152U);

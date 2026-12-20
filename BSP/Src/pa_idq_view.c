@@ -42,7 +42,7 @@
 #define Y_BIG     62U
 #define H_BIG     60U
 #define Y_BAR    126U
-#define H_BAR     40U           /* 24 px thanh + nhãn thang 8 px             */
+#define H_BAR     40U           /* 24 px thanh + nhãn thang AA_Small 10 px   */
 #define BAR_H     24U
 #define BAR_X0    24U
 #define BAR_X1   (LCD_W - 24U)
@@ -63,6 +63,9 @@
 
 enum { V_CLOSED = 0, V_SETTLE, V_BASE, V_LIVE, V_STOPPED };
 enum { M_DRIVER = 0, M_ALL };
+/* Field the encoder edits (F1 cycles; Bias Source = DAC only) */
+enum { S_MODE = 0, S_BIAS1, S_BIAS2, S_COUNT };
+#define V_BIAS_STEP_MAX    5    /* levels per Tick from one knob burst       */
 
 /* Vùng vẽ lại — thứ tự round-robin */
 enum { R_HDR = 0, R_MODE, R_BIG, R_BAR, R_D0, R_D1, R_D2, R_D3, R_STAT, R_HINT,
@@ -86,6 +89,9 @@ static struct {
   float    i_avg;           /* dòng tổng trung bình (A)                     */
   const char *reason;       /* lý do dừng (STOPPED)                         */
   uint8_t  rr;              /* con trỏ round-robin vùng vẽ                  */
+  uint8_t  sel;             /* S_MODE / S_BIAS1 / S_BIAS2                   */
+  uint8_t  lvl[2];          /* Bias 1/2 đang chỉnh (sống qua Configure)     */
+  bool     dirty;           /* lvl khác g_sdr.pa_bias1/2 (chưa F2=SAVE)     */
   /* Cache nội dung đã vẽ — vùng nào khác mới vẽ lại */
   char     c_txt[R_COUNT][44];
   uint16_t c_col[R_COUNT];
@@ -98,24 +104,19 @@ static struct {
  *  Rendering helpers
  * ═══════════════════════════════════════════════════════════════════════════ */
 
-/* Một dòng quét (frow 0..8*sc-1) của chuỗi Font6x8 phóng sc lần. */
+/* Cỡ chữ theo "scale" cũ: 1 = AA_Small (nhãn thang), 2 = AA_Med (chữ
+ * thường), còn lại = AA_Huge (số Idq lớn, chỉ có " -0..9mA"). */
+static inline const AAFont_t *v_font(uint8_t sc)
+{
+  return (sc == 1U) ? &AA_Small : (sc == 2U) ? &AA_Med : &AA_Huge;
+}
+
+/* Một dòng quét (frow 0..cao-1) của chuỗi; chỉ vẽ pixel có mực — caller đã
+ * tô nền bg cho cả dòng. */
 static void v_str(uint16_t *ln, uint16_t x, uint16_t frow, const char *s,
                   uint8_t sc, uint16_t fg, uint16_t bg)
 {
-  const uint16_t cw = (uint16_t)(6U * sc);
-  if (frow >= (uint16_t)(8U * sc) || Font6x8.data == NULL) return;
-  const uint16_t pfg = SWAP16(fg), pbg = SWAP16(bg);
-  const uint8_t  r   = (uint8_t)(frow / sc);
-  for (; *s && (uint16_t)(x + cw) <= LCD_W; s++, x = (uint16_t)(x + cw)) {
-    char c = *s;
-    if ((uint8_t)c < 32U || (uint8_t)c > 122U) c = ' ';
-    const uint8_t *bmp = Font6x8.data + ((uint8_t)c - 32U) * 6U;
-    for (uint16_t col = 0U; col < 6U; col++) {
-      uint16_t px = ((bmp[col] >> r) & 1U) ? pfg : pbg;
-      uint16_t xx = (uint16_t)(x + col * sc);
-      for (uint8_t k = 0U; k < sc; k++) ln[xx + k] = px;
-    }
-  }
+  (void)LCD_LineText(ln, x, frow, s, v_font(sc), fg, bg);
 }
 
 static inline void v_push(uint16_t y, uint16_t *ln)
@@ -125,8 +126,18 @@ static inline void v_push(uint16_t y, uint16_t *ln)
 
 static inline uint16_t v_center_x(const char *s, uint8_t sc)
 {
-  uint16_t w = (uint16_t)(strlen(s) * 6U * sc);
+  uint16_t w = LCD_TextWidth(s, v_font(sc));
   return (w < LCD_W) ? (uint16_t)((LCD_W - w) / 2U) : 0U;
+}
+
+/* Số lớn: chữ proportional nên căn PHẢI tại mép cố định (khối "00000 mA"
+ * căn giữa) — số nhảy 1→4 chữ số không làm cả dòng xê dịch. */
+static inline uint16_t v_big_x(const char *s)
+{
+  uint16_t ref = LCD_TextWidth("00000 mA", &AA_Huge);
+  uint16_t r   = (uint16_t)((LCD_W + ref) / 2U);
+  uint16_t w   = LCD_TextWidth(s, &AA_Huge);
+  return (w < r) ? (uint16_t)(r - w) : 0U;
 }
 
 /* Dải chữ: nền bg cao h, chuỗi s (scale sc) cách mép trên ty, ở x (0xFFFF =
@@ -192,12 +203,14 @@ static bool v_content(uint8_t r, char *buf, size_t n, uint16_t *col)
     snprintf(buf, n, "PA CURRENT MONITOR%s", s_v.keyed ? "  [TX]" : "");
     *col = 0xFFFFU;
     return true;
-  case R_MODE:
-    if (s_v.mode == M_DRIVER)  snprintf(buf, n, "MODE: DRIVER ONLY (RV300)");
-    else if (v_dac())          snprintf(buf, n, "MODE: ALL STAGES (BIAS 1/2)");
+  case R_MODE: {
+    /* "> " = encoder đang đổi chế độ (DAC; FIXED chỉ có ALL) */
+    const char *mk = (v_dac() && s_v.sel == S_MODE) ? "> " : "";
+    if (s_v.mode == M_DRIVER)  snprintf(buf, n, "%sMODE: DRIVER ONLY (RV300)", mk);
+    else if (v_dac())          snprintf(buf, n, "%sMODE: ALL STAGES (BIAS 1/2)", mk);
     else                       snprintf(buf, n, "MODE: ALL STAGES (FIXED)");
     *col = C_INFO;
-    return true;
+    return true; }
   case R_BIG:
     if (v_live()) {
       int32_t ma = v_idq_ma();
@@ -231,9 +244,15 @@ static bool v_content(uint8_t r, char *buf, size_t n, uint16_t *col)
       snprintf(buf, n, "FINALS: TRIMMER RV200/RV201");
     else if (s_v.mode == M_DRIVER)
       snprintf(buf, n, "FINALS: OFF (DAC = 0)");
-    else
-      snprintf(buf, n, "FINALS: BIAS 1 = %u   BIAS 2 = %u",
-               (unsigned)g_pa_bias.level[0], (unsigned)g_pa_bias.level[1]);
+    else {
+      /* [ ] = trường encoder đang chỉnh; UNSAVED = chưa F2 */
+      char b1[8], b2[8];
+      snprintf(b1, sizeof b1, (s_v.sel == S_BIAS1) ? "[%u]" : "%u", (unsigned)s_v.lvl[0]);
+      snprintf(b2, sizeof b2, (s_v.sel == S_BIAS2) ? "[%u]" : "%u", (unsigned)s_v.lvl[1]);
+      snprintf(buf, n, "FINALS: BIAS 1 %.5s  BIAS 2 %.5s%s", b1, b2,
+               s_v.dirty ? "  UNSAVED" : "");
+      if (s_v.sel != S_MODE) *col = C_WARN;
+    }
     return true;
   case R_D3: {
     uint32_t lim_da = (uint32_t)(g_pa_oc.limit_a * 10.0f + 0.5f);
@@ -255,6 +274,9 @@ static bool v_content(uint8_t r, char *buf, size_t n, uint16_t *col)
     case V_LIVE:
       if (s_v.mode == M_DRIVER) snprintf(buf, n, "TURN RV300 SLOWLY - REF %u mA",
                                          (unsigned)PA_IDQV_DRIVER_REF_MA);
+      else if (v_dac() && s_v.sel != S_MODE)
+                                snprintf(buf, n, "TURN ENCODER SLOWLY - BIAS %u",
+                                         (unsigned)s_v.sel);
       else if (v_dac())         snprintf(buf, n, "TOTAL Idq: DRIVER + FINALS");
       else                      snprintf(buf, n, "TURN RV200 / RV201 SLOWLY");
       *col = C_GOOD;
@@ -266,8 +288,9 @@ static bool v_content(uint8_t r, char *buf, size_t n, uint16_t *col)
     }
     return true;
   case R_HINT:
-    if (s_v.state == V_STOPPED)  snprintf(buf, n, "BTN=TX AGAIN    F4=EXIT");
-    else if (v_dac())            snprintf(buf, n, "ENC=MODE  BTN=RE-ZERO  F4=EXIT");
+    if (s_v.state == V_STOPPED)  snprintf(buf, n, s_v.dirty ? "BTN=TX AGAIN  F2=SAVE  F4=EXIT"
+                                                            : "BTN=TX AGAIN    F4=EXIT");
+    else if (v_dac())            snprintf(buf, n, "ENC=ADJ  F1=SEL  F2=SAVE  BTN=ZERO  F4=EXIT");
     else                         snprintf(buf, n, "BTN=RE-ZERO    F4=EXIT");
     *col = MENU_LBL_COLOR;
     return true;
@@ -292,7 +315,7 @@ static void v_draw_text(uint8_t r, const char *s, uint16_t col)
     }
     break; }
   case R_MODE: v_text_band(Y_MODE, H_MODE, 3U, MENU_PAD, s, 2U, col, UI_BG); break;
-  case R_BIG:  v_text_band(Y_BIG,  H_BIG,  2U, 0xFFFFU,  s, 7U, col, UI_BG); break;
+  case R_BIG:  v_text_band(Y_BIG,  H_BIG,  2U, v_big_x(s), s, 7U, col, UI_BG); break;
   case R_D0: case R_D1: case R_D2: case R_D3:
     v_text_band((uint16_t)(Y_DET + (r - R_D0) * H_DROW), H_DROW, 3U, MENU_PAD,
                 s, 2U, col, UI_BG);
@@ -320,7 +343,7 @@ static bool v_bar(bool force)
   char lbl_fs[12], lbl_ref[8];
   snprintf(lbl_fs, sizeof lbl_fs, "%u mA", (unsigned)fs);
   snprintf(lbl_ref, sizeof lbl_ref, "%u", (unsigned)PA_IDQV_DRIVER_REF_MA);
-  const uint16_t fs_x  = (uint16_t)(BAR_X1 - strlen(lbl_fs) * 6U);
+  const uint16_t fs_x  = (uint16_t)(BAR_X1 - LCD_TextWidth(lbl_fs, &AA_Small));
   const uint16_t pfill = SWAP16(col), ptrack = SWAP16(C_TRACK);
   const uint16_t pmark = SWAP16(0xFFE0U);
 
@@ -339,13 +362,13 @@ static bool v_bar(bool force)
           if (mark + 1 < (int16_t)w) ln[x0 + mark + 1] = pmark;
         }
       }
-    } else if (fr >= BAR_H + 4U && fr < BAR_H + 12U) {
-      uint16_t frow = (uint16_t)(fr - BAR_H - 4U);
+    } else if (fr >= BAR_H + 3U && fr < BAR_H + 3U + AA_Small.height) {
+      uint16_t frow = (uint16_t)(fr - BAR_H - 3U);
       v_str(ln, BAR_X0, frow, "0", 1U, MENU_LBL_COLOR, UI_BG);
       v_str(ln, fs_x, frow, lbl_fs, 1U, MENU_LBL_COLOR, UI_BG);
       if (mark >= 0) {
         uint16_t mx = (uint16_t)(BAR_X0 + 1U + (uint16_t)mark);
-        uint16_t lw = (uint16_t)(strlen(lbl_ref) * 6U);
+        uint16_t lw = LCD_TextWidth(lbl_ref, &AA_Small);
         mx = (mx > lw / 2U) ? (uint16_t)(mx - lw / 2U) : 0U;
         v_str(ln, mx, frow, lbl_ref, 1U, 0xFFE0U, UI_BG);
       }
@@ -466,6 +489,9 @@ void PA_IdqView_Open(void)
   if (s_v.state != V_CLOSED) return;
   memset(&s_v, 0, sizeof(s_v));
   s_v.mode  = v_dac() ? M_DRIVER : M_ALL;
+  s_v.sel   = S_MODE;
+  s_v.lvl[0] = g_pa_bias.level[0];
+  s_v.lvl[1] = g_pa_bias.level[1];
   s_v.state = V_STOPPED;              /* v_start_tx chuyển tiếp nếu đủ điều kiện */
   SDR_UI_SetOverlayActive(true);      /* mọi zone UI khác ngừng vẽ */
   v_start_tx();
@@ -478,20 +504,59 @@ void PA_IdqView_Close(void)
   if (s_v.state == V_CLOSED) return;
   v_stop(NULL);                       /* nhả TX TRƯỚC khi trả màn hình */
   PA_Bias_SetFinalsMute(false);
+  if (s_v.dirty)                      /* chưa F2=SAVE → trả mức đã lưu */
+    PA_Bias_Configure(g_pa_bias.src, g_sdr.pa_bias1, g_sdr.pa_bias2);
   s_v.state = V_CLOSED;
   SDR_UI_SetOverlayActive(false);
   g_sdr.display_dirty |= DIRTY_ALL;
 }
 
-void PA_IdqView_OnEncoder(int32_t delta)
+static void v_set_mode(uint8_t m)
 {
-  if (s_v.state == V_CLOSED || delta == 0 || !v_dac()) return;
-  uint8_t m = (delta > 0) ? M_ALL : M_DRIVER;   /* phải = ALL, trái = DRIVER */
   if (m == s_v.mode) return;
   s_v.mode    = m;
   s_v.t_state = HAL_GetTick();        /* holdoff: DAC tầng cuối đang ramp */
   v_apply_mute();
   v_reset_avg();                      /* Idq cũ không còn đúng chế độ mới */
+}
+
+void PA_IdqView_OnEncoder(int32_t delta)
+{
+  if (s_v.state == V_CLOSED || delta == 0 || !v_dac()) return;
+  if (s_v.sel == S_MODE) {
+    v_set_mode((delta > 0) ? M_ALL : M_DRIVER);   /* phải = ALL, trái = DRIVER */
+    return;
+  }
+  /* Bias 1/2: 1 mức/nấc (≈ 26 mV gate), áp sống — Tick ramp DAC tới đích.
+   * Không reset trung bình: số Idq trượt theo trong ~200 ms.  Ngưỡng 80 %
+   * OC trong Tick vẫn ngắt phát nếu vặn quá tay. */
+  if (delta >  V_BIAS_STEP_MAX) delta =  V_BIAS_STEP_MAX;
+  if (delta < -V_BIAS_STEP_MAX) delta = -V_BIAS_STEP_MAX;
+  uint8_t k = (uint8_t)(s_v.sel - S_BIAS1);
+  int32_t v = (int32_t)s_v.lvl[k] + delta;
+  if (v < 0) v = 0;
+  if (v > (int32_t)PA_BIAS_LEVEL_MAX) v = (int32_t)PA_BIAS_LEVEL_MAX;
+  if ((uint8_t)v == s_v.lvl[k]) return;
+  s_v.lvl[k] = (uint8_t)v;
+  PA_Bias_Configure(g_pa_bias.src, s_v.lvl[0], s_v.lvl[1]);
+  s_v.dirty = (s_v.lvl[0] != g_sdr.pa_bias1) || (s_v.lvl[1] != g_sdr.pa_bias2);
+}
+
+void PA_IdqView_OnSelect(void)
+{
+  if (s_v.state == V_CLOSED || !v_dac()) return;
+  s_v.sel = (uint8_t)((s_v.sel + 1U) % S_COUNT);
+  /* Chỉnh sò cuối chỉ có nghĩa khi finals đang chạy */
+  if (s_v.sel != S_MODE) v_set_mode(M_ALL);
+}
+
+void PA_IdqView_OnSave(void)
+{
+  if (s_v.state == V_CLOSED || !s_v.dirty) return;
+  g_sdr.pa_bias1 = s_v.lvl[0];
+  g_sdr.pa_bias2 = s_v.lvl[1];
+  CSDR_SaveSettings();
+  s_v.dirty = false;
 }
 
 void PA_IdqView_OnButton(void)

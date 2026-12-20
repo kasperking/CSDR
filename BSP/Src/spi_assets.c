@@ -11,7 +11,6 @@
 #include <string.h>
 
 /* ── RAM buffers (AXI-SRAM, .bss — H750 has 512 KB) ────────────────────── */
-static uint8_t   s_font_buf   [SPI_FONT_BLOB_SIZE]   __attribute__((aligned(4)));
 static float     s_fft_twiddle[SPI_FFT_TWIDDLE_LEN]  __attribute__((aligned(4)));
 static uint16_t  s_fft_bitrev [SPI_FFT_BITREV_LEN]   __attribute__((aligned(4)));
 
@@ -24,7 +23,6 @@ typedef struct {
 } AssetEntry_t;
 
 static AssetEntry_t s_assets[SPI_ASSET_COUNT] = {
-    [SPI_ASSET_FONTS]       = { FLASH_ADDR_FONT_DATA,   SPI_FONT_BLOB_SIZE,   (void *)s_font_buf,    false },
     [SPI_ASSET_FFT_TWIDDLE] = { FLASH_ADDR_FFT_TWIDDLE, SPI_FFT_TWIDDLE_SIZE, (void *)s_fft_twiddle, false },
     [SPI_ASSET_FFT_BITREV]  = { FLASH_ADDR_FFT_BITREV,  SPI_FFT_BITREV_SIZE,  (void *)s_fft_bitrev,  false },
 };

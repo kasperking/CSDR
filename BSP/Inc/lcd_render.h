@@ -2,7 +2,7 @@
 /**
   ******************************************************************************
   * @file    lcd_render.h
-  * @brief   LCD rendering primitives – font helpers, line buffer, SWAP16
+  * @brief   LCD rendering primitives – AA text, line buffer, SWAP16
   *
   *  Pure rendering layer.  No transport.  No UI layout.
   *  Transport: FMC 8080-mode via lcd_bus_fmc.h.
@@ -33,46 +33,66 @@ extern "C" {
 
 #define SWAP16(x)  SWAP16_RAW(x)
 
-/* ── Font ───────────────────────────────────────────── */
-typedef struct {
-  const uint8_t *data;
-  uint8_t        width;
-  uint8_t        height;
-} Font_t;
-
-/* Wide font: uint16_t per column — supports up to 16 rows (used for Font8x10) */
-typedef struct {
-  const uint16_t *data;
-  uint8_t         width;
-  uint8_t         height;
-} Font16_t;
-
-extern Font_t   Font6x8;
-extern Font_t   Font5x8;   /* compact 5×8 RF-panel label font */
-extern Font16_t Font8x10;  /* 8×10 RF label font — padded from Font6x8 glyphs */
-
 /* ── Line-buffer render helpers ─────────────────────── */
 void LCD_LineFill(uint16_t *ln, uint16_t x0, uint16_t w, uint16_t color);
-void LCD_LineChar(uint16_t *ln, uint16_t x, uint16_t frow,
-                  char c, const Font_t *f, uint16_t fg, uint16_t bg);
-void LCD_LineStr(uint16_t *ln, uint16_t x, uint16_t frow,
-                 const char *s, const Font_t *f, uint16_t fg, uint16_t bg);
-void LCD_LineCharW(uint16_t *ln, uint16_t x, uint16_t frow,
-                   char c, const Font16_t *f, uint16_t fg, uint16_t bg);
-void LCD_LineStrW(uint16_t *ln, uint16_t x, uint16_t frow,
-                  const char *s, const Font16_t *f, uint16_t fg, uint16_t bg);
-
-/* Font6x8 scaled 2× — 12×16 px cells (full-screen menu / calibration text) */
-#define LCD_CH2X_W  12U
-#define LCD_CH2X_H  16U
-void LCD_LineStr2x(uint16_t *ln, uint16_t x, uint16_t frow,
-                   const char *s, uint16_t fg, uint16_t bg);
 void LCD_LineRect(uint16_t *ln, uint16_t x0, uint16_t w,
                   uint16_t row, uint16_t total_h, uint16_t border,
                   uint16_t fill, uint16_t border_color);
 
-/* ── Asset init ─────────────────────────────────────── */
-void LCD_Render_Init(void);
+/* ── Anti-aliased fonts (tools/gen_aa_fonts.py → aa_font_data.h) ─────────── *
+ * Proportional TrueType-derived glyphs, 4-bit coverage, one ink box each.
+ * A font has a cell of `height` rows with the baseline at row `baseline`;
+ * LCD_LineText draws scan line `row` (0..height-1) of that cell.  Only ink
+ * pixels are written (blended fg-over-bg), so the caller fills the row with
+ * `bg` first — every zone renderer already does.  Ink outside the cell rows
+ * is clipped.                                                              */
+typedef struct {
+  uint16_t off;     /* byte offset into the font bitmap                    */
+  uint8_t  w, h;    /* ink box size (px)                                   */
+  int8_t   xo;      /* ink left edge relative to the pen x                 */
+  int8_t   yo;      /* ink top row relative to the cell top (may be < 0)   */
+  uint8_t  adv;     /* pen advance (px)                                    */
+} AAGlyph_t;
+
+typedef struct {
+  const uint8_t   *bmp;
+  const AAGlyph_t *glyphs;
+  uint8_t first, last;   /* ASCII range covered                            */
+  uint8_t height;        /* cell rows                                      */
+  uint8_t baseline;      /* baseline row within the cell                   */
+} AAFont_t;
+
+extern const AAFont_t AA_Small;   /* Sans 10 px,      cell 10 — small labels   */
+extern const AAFont_t AA_SmallB;  /* Sans Bold 10 px, cell 10 — scale labels   */
+extern const AAFont_t AA_Mono;    /* Sans Mono 10 px, 6-px columns — CW text   */
+extern const AAFont_t AA_Med;     /* Sans Bold 15 px, cell 16 — main UI text   */
+extern const AAFont_t AA_MonoMed;  /* Mono Bold 16 px, 10-px columns — FT8 list */
+extern const AAFont_t AA_Large;   /* Sans Bold 20 px, cell 16 — meter readout  */
+extern const AAFont_t AA_Huge;    /* Sans Bold 56 px, cell 56 — only " -0..9mACDFRSU" */
+
+/* Draw row `row` of string s with its pen starting at x; returns the pen x
+ * after the last glyph.  Pixels at x ≥ LCD_W are skipped. */
+uint16_t LCD_LineText(uint16_t *ln, uint16_t x, uint16_t row, const char *s,
+                      const AAFont_t *f, uint16_t fg, uint16_t bg);
+/* Same, at most n characters. */
+uint16_t LCD_LineTextN(uint16_t *ln, uint16_t x, uint16_t row, const char *s,
+                       uint16_t n, const AAFont_t *f, uint16_t fg, uint16_t bg);
+/* Pen advance of s (sum of glyph advances). */
+uint16_t LCD_TextWidth(const char *s, const AAFont_t *f);
+/* Number of leading characters of s whose total advance fits in max_w px
+ * (label clipping, word wrap). */
+uint16_t LCD_TextFit(const char *s, const AAFont_t *f, uint16_t max_w);
+
+/* Coverage of scan line `row` of s (pen at x, `track` extra px between
+ * glyphs) max-merged into cov[0..LCD_W) as 0..15 — for callers that blend
+ * over a non-flat background themselves (boot splash). */
+void LCD_TextCovRow(uint8_t *cov, int16_t x, int16_t row, const char *s,
+                    const AAFont_t *f, uint8_t track);
+/* Draw s with the cell top at y straight to the panel with LCD_FillRect
+ * (one call per run of equal coverage), blended over a flat bg.  No line
+ * buffer / DMA_SRAM — usable in the early DFU path. */
+void LCD_DrawTextDirect(uint16_t x, uint16_t y, const char *s,
+                        const AAFont_t *f, uint16_t fg, uint16_t bg);
 
 /* ── Line buffer (LCD_W px, DMA_SRAM) ───────────────── */
 uint16_t *LCD_GetLineBuf(void);

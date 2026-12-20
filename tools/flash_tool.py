@@ -75,7 +75,8 @@ FLASH_ADDR_BAND_CAL    = 0x004000   # 16KB zone (0x004000-0x007FFF)
 FLASH_ADDR_LOGO        = 0x008000   # 300KB max (0x008000-0x052FFF, up to 480×320×2)
 FLASH_ADDR_LOGO_END    = 0x053000   # first byte AFTER the logo area
 LOGO_W, LOGO_H         = 480, 320   # firmware reads the logo as LCD_W×LCD_H scanlines
-FLASH_ADDR_FONT_DATA   = 0x058000   # 32KB zone (0x058000-0x05FFFF)
+FLASH_ADDR_FONT_DATA   = 0x058000   # 32KB zone (0x058000-0x05FFFF), unused since fonts
+                                    # are compiled in (AA fonts); kept as logo upper bound
 FLASH_ADDR_FFT_TWIDDLE = 0x060000   # 16KB zone (0x060000-0x063FFF)
 FLASH_ADDR_FFT_BITREV  = 0x064000   # 16KB zone (0x064000-0x067FFF)
 FLASH_ADDR_FREE        = 0x06C000   # first byte not used by firmware
@@ -85,7 +86,6 @@ FLASH_REGIONS = [
     (0x000000, 0x004000, "Settings"),
     (0x004000, 0x008000, "Band cal + TX IQ cal"),
     (0x008000, 0x053000, "Boot logo"),
-    (0x058000, 0x060000, "Font data"),
     (0x060000, 0x064000, "FFT twiddle"),
     (0x064000, 0x068000, "FFT bitrev"),
     (0x068000, 0x069000, "TX unlock audit log"),
@@ -107,17 +107,11 @@ def regions_touched(addr: int, length: int, erase: bool = True):
     return [name for (r0, r1, name) in FLASH_REGIONS if start < r1 and end > r0]
 
 # Asset geometry (mirrors spi_assets.h)
-FONT_GLYPH_COUNT      = 91          # ASCII 32..122 (a-z added)
-FONT_F8X10_GLYPH_COUNT = 59         # ASCII 32..90  (uppercase only, Font8x10)
-FONT_F6X8_SIZE    = FONT_GLYPH_COUNT * 6              # 546 bytes
-FONT_F5X8_SIZE    = FONT_GLYPH_COUNT * 6              # 546 bytes
-FONT_F8X10_SIZE   = FONT_F8X10_GLYPH_COUNT * 8 * 2   # 944 bytes  (uint16_t)
-FONT_BLOB_SIZE    = FONT_F6X8_SIZE + FONT_F5X8_SIZE + FONT_F8X10_SIZE  # 2036
 FFT_TWIDDLE_LEN   = 1024        # float32 entries
 FFT_BITREV_LEN    = 448         # uint16_t entries
 FFT_TWIDDLE_SIZE  = FFT_TWIDDLE_LEN * 4   # 4096 bytes
 FFT_BITREV_SIZE   = FFT_BITREV_LEN  * 2   #  896 bytes
-ASSETS_TOTAL_SIZE = FONT_BLOB_SIZE + FFT_TWIDDLE_SIZE + FFT_BITREV_SIZE  # 6644 bytes
+ASSETS_TOTAL_SIZE = FFT_TWIDDLE_SIZE + FFT_BITREV_SIZE  # 4992 bytes
 
 # Timeouts
 RESP_TIMEOUT_NORMAL = 2.0    # seconds — read / write / chip-id
@@ -474,11 +468,10 @@ class FlashTool:
     def write_assets(self, source_dir: str, verbose: bool = True,
                      log_fn=None):
         """
-        Extract font bitmaps and FFT tables from C source files, then program
-        the three asset sectors to SPI flash.
+        Extract the FFT tables from the CMSIS-DSP source, then program the two
+        asset sectors to SPI flash.  (Fonts are compiled into the firmware.)
 
-        Source files read:
-          BSP/Src/lcd_render.c                          (fonts)
+        Source file read:
           Middlewares/ST/ARM/DSP/Src/arm_common_tables.c (FFT tables)
 
         log_fn: callable(str) used for status messages.  Defaults to print().
@@ -486,36 +479,12 @@ class FlashTool:
         if log_fn is None:
             log_fn = print
 
-        lcd_path    = os.path.join(source_dir, "BSP", "Src", "lcd_render.c")
         tables_path = os.path.join(
             source_dir, "Middlewares", "ST", "ARM", "DSP",
             "Src", "arm_common_tables.c")
 
-        for path in (lcd_path, tables_path):
-            if not os.path.isfile(path):
-                raise FileNotFoundError(f"Source file not found: {path}")
-
-        # ── Font blob ──────────────────────────────────────────────────────
-        if verbose:
-            log_fn(f"Parsing fonts from {lcd_path} ...")
-        with open(lcd_path, encoding="utf-8") as fh:
-            lcd_src = fh.read()
-
-        f6x8  = self._parse_uint8_body(
-            self._extract_array_body(lcd_src, "uint8_t",  "s_f6x8"))
-        f5x8  = self._parse_uint8_body(
-            self._extract_array_body(lcd_src, "uint8_t",  "s_f5x8"))
-        f8x10 = self._parse_uint16_body(
-            self._extract_array_body(lcd_src, "uint16_t", "s_f8x10"))
-
-        _check("s_f6x8",  len(f6x8),  FONT_F6X8_SIZE)
-        _check("s_f5x8",  len(f5x8),  FONT_F5X8_SIZE)
-        _check("s_f8x10", len(f8x10), FONT_F8X10_SIZE)
-
-        font_blob = f6x8 + f5x8 + f8x10
-        if verbose:
-            log_fn(f"  Font blob: {len(font_blob)} bytes  "
-                   f"(6x8={len(f6x8)}, 5x8={len(f5x8)}, 8x10={len(f8x10)})")
+        if not os.path.isfile(tables_path):
+            raise FileNotFoundError(f"Source file not found: {tables_path}")
 
         # ── FFT tables ─────────────────────────────────────────────────────
         if verbose:
@@ -540,7 +509,6 @@ class FlashTool:
 
         # ── Program to SPI flash ───────────────────────────────────────────
         assets = [
-            ("fonts",       FLASH_ADDR_FONT_DATA,   font_blob),
             ("FFT twiddle", FLASH_ADDR_FFT_TWIDDLE,  twiddle),
             ("FFT bitrev",  FLASH_ADDR_FFT_BITREV,   bitrev),
         ]
@@ -559,9 +527,9 @@ class FlashTool:
     @staticmethod
     def patch_fallback(source_dir: str, log_fn=None) -> bool:
         """
-        Set SPI_ASSETS_FONT_FALLBACK and SPI_ASSETS_FFT_FALLBACK to 0 in
-        BSP/Inc/spi_assets.h so the compiler drops the embedded fallback
-        tables and reclaims ~6.7 KB of internal flash.
+        Set SPI_ASSETS_FFT_FALLBACK to 0 in BSP/Inc/spi_assets.h so the
+        compiler drops the embedded fallback tables and reclaims ~5 KB of
+        internal flash.
 
         Returns True if the file was modified, False if already at 0.
         Raises FileNotFoundError if spi_assets.h is not found.
@@ -593,7 +561,7 @@ class FlashTool:
         for name in changed:
             log_fn(f"  {name} = 0  (was 1)")
         log_fn("spi_assets.h patched — rebuild firmware to reclaim "
-               "~6.7 KB of internal flash.")
+               "~5 KB of internal flash.")
         return True
 
 

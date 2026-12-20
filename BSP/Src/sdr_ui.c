@@ -18,6 +18,7 @@
 
 #include "sdr_ui.h"
 #include "sdr_dsp.h"    /* DSP_FFT_SIZE */
+#include "vfo_font.h"   /* VFO frequency digit bitmaps (generated) */
 #include "runtime_diag.h"
 #include "lcd_dma.h"    /* LCD_Wait / LCD_PushWindowAsync / diagnostics */
 #include "selftest.h"   /* g_selftest, SelfTest_AnyFail — top-bar HW warnings */
@@ -32,13 +33,13 @@
 #include <math.h>
 
 /* ── Private defines ─────────────────────────────────────────────────────── */
-/* 7-segment VFO digit cell: 18×24 px.  Stroke 2 px, gap 1 px at corners.
- * Segments: a(top) b(UR) c(LR) d(bot) e(LL) f(UL) g(mid) */
-#define BIG_W   18U   /* digit cell width  */
-#define BIG_H   24U   /* digit cell height */
+/* VFO frequency digit cells — anti-aliased bold sans, see vfo_font.h */
+#define BIG_W      VFO_FONT_W       /* digit cell width  (21) */
+#define BIG_H      VFO_FONT_H       /* digit cell height (24) */
+#define BIG_DOT_W  VFO_FONT_DOT_W   /* '.' cell width    (7)  */
 
-#define MED_W   12U   /* 2× scaled digit width  (6 × 2) */
-#define MED_H   16U   /* 2× scaled digit height (8 × 2) */
+#define MED_W   12U   /* nominal AA_Med character cell (layout budgets)  */
+#define MED_H   16U   /* AA_Med cell height (= AA_Med.height)             */
 
 #define WF_MIN_DB    (-120.0f)
 #define WF_RANGE_DB  ( 100.0f)
@@ -257,57 +258,56 @@ static void wf_lut_init(void)
   }
 }
 
-/* ── 7-segment VFO digit rendering ──────────────────────────────────────────
- * Segment mask bits: 0=a(top) 1=b(UR) 2=c(LR) 3=d(bot) 4=e(LL) 5=f(UL) 6=g(mid)
- * Layout in BIG_W×BIG_H cell (18×24):
- *   rows  0- 1 : horizontal a (cols 2-15)
- *   rows  2-10 : verticals f (cols 0-1), b (cols 16-17)
- *   rows 11-12 : horizontal g (cols 2-15)
- *   rows 13-21 : verticals e (cols 0-1), c (cols 16-17)
- *   rows 22-23 : horizontal d (cols 2-15)
+/* ── VFO frequency digits ──────────────────────────────────────────────────
+ * Anti-aliased bold sans digits from vfo_font.h (tools/gen_vfo_font.py):
+ * BIG_W×BIG_H cells for '0'..'9', BIG_DOT_W for '.', 4-bit coverage blended
+ * fg-over-bg through a 16-entry LUT (rebuilt only when fg/bg change).
  */
-static const uint8_t s_seg7[10] = {
-    0x3F, /* 0 */  0x06, /* 1 */  0x5B, /* 2 */  0x4F, /* 3 */  0x66, /* 4 */
-    0x6D, /* 5 */  0x7D, /* 6 */  0x07, /* 7 */  0x7F, /* 8 */  0x6F, /* 9 */
-};
+static uint16_t s_big_lut[16];
+static uint16_t s_big_lut_fg = 0U, s_big_lut_bg = 0U;
+static bool     s_big_lut_ok = false;
 
-static void ln_segchar(uint16_t *ln, uint16_t x, uint16_t fr,
-                       char c, uint16_t fg, uint16_t bg)
+static void big_lut_build(uint16_t fg, uint16_t bg)
 {
-  uint16_t pfg = SWAP16(fg), pbg = SWAP16(bg);
-  for (uint16_t i = 0; i < BIG_W; i++) ln[x + i] = pbg;
-  if (c < '0' || c > '9') return;
-  uint8_t seg = s_seg7[(uint8_t)(c - '0')];
-  if (fr < 2U) {
-    if ((seg >> 0) & 1U) for (uint16_t i = 2U; i < 16U; i++) ln[x + i] = pfg;
-  } else if (fr < 11U) {
-    if ((seg >> 5) & 1U) { ln[x + 0U]  = pfg; ln[x + 1U]  = pfg; }
-    if ((seg >> 1) & 1U) { ln[x + 16U] = pfg; ln[x + 17U] = pfg; }
-  } else if (fr < 13U) {
-    if ((seg >> 6) & 1U) for (uint16_t i = 2U; i < 16U; i++) ln[x + i] = pfg;
-  } else if (fr < 22U) {
-    if ((seg >> 4) & 1U) { ln[x + 0U]  = pfg; ln[x + 1U]  = pfg; }
-    if ((seg >> 2) & 1U) { ln[x + 16U] = pfg; ln[x + 17U] = pfg; }
-  } else {
-    if ((seg >> 3) & 1U) for (uint16_t i = 2U; i < 16U; i++) ln[x + i] = pfg;
+  if (s_big_lut_ok && fg == s_big_lut_fg && bg == s_big_lut_bg) return;
+  int32_t fr_ = (fg >> 11) & 31, fg_ = (fg >> 5) & 63, fb_ = fg & 31;
+  int32_t br_ = (bg >> 11) & 31, bg_ = (bg >> 5) & 63, bb_ = bg & 31;
+  for (int32_t a = 0; a < 16; a++) {
+    int32_t r = br_ + ((fr_ - br_) * a + 7) / 15;
+    int32_t g = bg_ + ((fg_ - bg_) * a + 7) / 15;
+    int32_t b = bb_ + ((fb_ - bb_) * a + 7) / 15;
+    s_big_lut[a] = SWAP16((uint16_t)((r << 11) | (g << 5) | b));
+  }
+  s_big_lut_fg = fg; s_big_lut_bg = bg; s_big_lut_ok = true;
+}
+
+/* One glyph row: w px of 4-bpp coverage (high nibble = left pixel). */
+static inline void big_glyph_row(uint16_t *ln, uint16_t x, const uint8_t *src, uint16_t w)
+{
+  for (uint16_t i = 0U; i < w; i += 2U) {
+    uint8_t v = src[i >> 1];
+    ln[x + i] = s_big_lut[v >> 4];
+    if (i + 1U < w) ln[x + i + 1U] = s_big_lut[v & 0x0FU];
   }
 }
 
-static void ln_segstr(uint16_t *ln, uint16_t x, uint16_t fr,
+/* Draw row fr (0..BIG_H-1) of a frequency string ("14.200.000"). */
+static void ln_bigstr(uint16_t *ln, uint16_t x, uint16_t fr,
                       const char *s, uint16_t fg, uint16_t bg)
 {
-  uint16_t pfg = SWAP16(fg), pbg = SWAP16(bg);
+  if (fr >= BIG_H) return;
+  big_lut_build(fg, bg);
   while (*s) {
     if (*s == '.') {
-      /* Decimal separator: 4×4 px dot in bottom of 6px-wide cell */
-      for (uint16_t i = 0; i < 6U; i++) ln[x + i] = pbg;
-      if (fr >= BIG_H - 4U) {
-        ln[x + 1U] = pfg; ln[x + 2U] = pfg;
-        ln[x + 3U] = pfg; ln[x + 4U] = pfg;
-      }
-      x += 6U;
+      big_glyph_row(ln, x, s_vfo_font_dot + (uint32_t)fr * VFO_FONT_DOT_STRIDE, BIG_DOT_W);
+      x += BIG_DOT_W;
+    } else if (*s >= '0' && *s <= '9') {
+      const uint8_t *g = s_vfo_font_digits
+          + ((uint32_t)(*s - '0') * BIG_H + fr) * VFO_FONT_STRIDE;
+      big_glyph_row(ln, x, g, BIG_W);
+      x += BIG_W;
     } else {
-      ln_segchar(ln, x, fr, *s, fg, bg);
+      for (uint16_t i = 0U; i < BIG_W; i++) ln[x + i] = s_big_lut[0];
       x += BIG_W;
     }
     s++;
@@ -315,43 +315,24 @@ static void ln_segstr(uint16_t *ln, uint16_t x, uint16_t fr,
 }
 
 /* ── 2× scaled medium digit rendering ────────────────────────────────────── */
+/* Main UI text: anti-aliased DejaVu Sans Bold 15 px in a 16-row cell
+ * (AA_Med, lcd_render).  Only ink is written — callers pre-fill the row. */
 static void ln_medchar(uint16_t *ln, uint16_t x, uint16_t frow,
                        char c, uint16_t fg, uint16_t bg)
 {
-  if ((uint8_t)c < 32U || (uint8_t)c > 90U || frow >= MED_H) return;
-  const uint8_t *bmp = Font6x8.data + ((uint8_t)c - 32U) * 6U;
-  uint16_t orig_row = frow / 2U;
-  for (uint16_t col = 0; col < 6U; col++) {
-    uint8_t  bit = (bmp[col] >> orig_row) & 1U;
-    uint16_t pix = SWAP16(bit ? fg : bg);
-    ln[x + col * 2U]      = pix;
-    ln[x + col * 2U + 1U] = pix;
-  }
+  char s[2] = { c, '\0' };
+  (void)LCD_LineText(ln, x, frow, s, &AA_Med, fg, bg);
 }
 
 static uint16_t med_str_w(const char *s)
 {
-  uint16_t w = 0U;
-  while (*s) { w += (*s++ == '.') ? 6U : MED_W; }
-  return w;
+  return LCD_TextWidth(s, &AA_Med);
 }
 
 static void ln_medstr(uint16_t *ln, uint16_t x, uint16_t frow,
                       const char *s, uint16_t fg, uint16_t bg)
 {
-  while (*s) {
-    if (*s == '.') {
-      if (frow >= MED_H - 4U && frow < MED_H - 2U) {
-        ln[x + 1U] = SWAP16(fg); ln[x + 2U] = SWAP16(fg);
-        ln[x + 3U] = SWAP16(fg); ln[x + 4U] = SWAP16(fg);
-      }
-      x += 6U;
-    } else {
-      ln_medchar(ln, x, frow, *s, fg, bg);
-      x += MED_W;
-    }
-    s++;
-  }
+  (void)LCD_LineText(ln, x, frow, s, &AA_Med, fg, bg);
 }
 
 /* ── buf_fill ────────────────────────────────────────────────────────────── */
@@ -575,11 +556,11 @@ void SDR_UI_DrawTXSpectrum(const float *fft_db, uint16_t bins,
   }
 
   /* "TX" label — anchored to panel left edge */
-  for (uint16_t fr = 0U; fr < (uint16_t)Font6x8.height; fr++) {
+  for (uint16_t fr = 0U; fr < (uint16_t)AA_SmallB.height; fr++) {
     uint16_t r = (uint16_t)(2U + fr);
     if (r < (uint16_t)(SPEC_H - 1U))
-      LCD_LineStr(s_spec_buf[r], (uint16_t)(TX_PANEL_X + 4U), fr,
-                  "TX", &Font6x8, UI_TX_BG, UI_SPEC_BG);
+      (void)LCD_LineText(s_spec_buf[r], (uint16_t)(TX_PANEL_X + 4U), fr,
+                         "TX", &AA_SmallB, UI_TX_BG, UI_SPEC_BG);
   }
 
   /* Bottom divider — panel columns only */
@@ -713,7 +694,7 @@ static void draw_footer_rows(uint32_t half_hz)
       snprintf(lbuf, sizeof(lbuf), "-%luK", (unsigned long)bk);
       snprintf(rbuf, sizeof(rbuf), "+%luK", (unsigned long)bk);
     }
-    rx_x = (uint16_t)(LCD_W - (uint16_t)(strlen(rbuf) * Font6x8.width) - 4U);
+    rx_x = (uint16_t)(LCD_W - LCD_TextWidth(rbuf, &AA_Small) - 4U);
   }
 
   /* ── Step-based intermediate grid marks ─────────────────────────────────── */
@@ -724,7 +705,7 @@ static void draw_footer_rows(uint32_t half_hz)
     uint32_t f_right = s_footer_freq_hz + half_hz;
     uint32_t span_hz = 2U * half_hz;
     /* edge guard: labels close to the screen edge would overlap the edge labels */
-    uint16_t left_guard  = (uint16_t)(strlen(lbuf) * Font6x8.width + 8U);
+    uint16_t left_guard  = (uint16_t)(LCD_TextWidth(lbuf, &AA_Small) + 8U);
     uint16_t right_guard = (rx_x > 4U) ? (uint16_t)(rx_x - 4U) : 0U;
     /* first grid mark at or above f_left */
     uint32_t f_mark = (grid_hz > 0U) ? ((f_left / grid_hz) * grid_hz) : f_left;
@@ -735,7 +716,7 @@ static void draw_footer_rows(uint32_t half_hz)
       if (px < 2U || px >= (uint16_t)(LCD_W - 1U)) continue;
       s_fmarks[s_n_fmarks].px = px;
       fmt_mhz(s_fmarks[s_n_fmarks].lbl, sizeof(s_fmarks[0].lbl), f_mark);
-      uint16_t lw = (uint16_t)(strlen(s_fmarks[s_n_fmarks].lbl) * Font6x8.width);
+      uint16_t lw = LCD_TextWidth(s_fmarks[s_n_fmarks].lbl, &AA_Small);
       uint16_t lx = (px > lw / 2U) ? (uint16_t)(px - lw / 2U) : 0U;
       if (lx + lw > LCD_W) lx = (uint16_t)(LCD_W - lw);
       /* suppress if would overlap the edge labels */
@@ -747,7 +728,7 @@ static void draw_footer_rows(uint32_t half_hz)
     uint16_t last_rx = 0U;
     for (uint8_t i = 0U; i < s_n_fmarks; i++) {
       if (s_fmarks[i].lbl_lx == 0xFFFFU) continue;
-      uint16_t lbl_w = (uint16_t)(strlen(s_fmarks[i].lbl) * Font6x8.width);
+      uint16_t lbl_w = LCD_TextWidth(s_fmarks[i].lbl, &AA_Small);
       if (s_fmarks[i].lbl_lx < last_rx + 4U) {
         s_fmarks[i].lbl_lx = 0xFFFFU;
       } else {
@@ -757,7 +738,7 @@ static void draw_footer_rows(uint32_t half_hz)
   }
 
   /* ── Tick geometry ───────────────────────────────────────────────────────── */
-  uint16_t fh       = Font6x8.height;
+  uint16_t fh       = AA_Small.height;
   uint16_t pad      = (FTR_H - fh) / 2U;
   uint16_t tick_end = (pad >= 2U) ? (uint16_t)(pad - 2U) : 0U;
   uint16_t tmaj0    = (tick_end >= 4U) ? (uint16_t)(tick_end - 4U) : 0U;
@@ -785,13 +766,13 @@ static void draw_footer_rows(uint32_t half_hz)
     if (half_hz > 0U && row >= pad && row < pad + fh) {
       uint16_t frow = row - pad;
       /* edge labels */
-      LCD_LineStr(ln, 4U,   frow, lbuf, &Font6x8, UI_SMETER_TICK, UI_BG);
-      LCD_LineStr(ln, rx_x, frow, rbuf, &Font6x8, UI_SMETER_TICK, UI_BG);
+      (void)LCD_LineText(ln, 4U,   frow, lbuf, &AA_Small, UI_SMETER_TICK, UI_BG);
+      (void)LCD_LineText(ln, rx_x, frow, rbuf, &AA_Small, UI_SMETER_TICK, UI_BG);
       /* grid mark labels */
       for (uint8_t i = 0U; i < s_n_fmarks; i++) {
         if (s_fmarks[i].lbl_lx != 0xFFFFU)
-          LCD_LineStr(ln, s_fmarks[i].lbl_lx, frow,
-                      s_fmarks[i].lbl, &Font6x8, UI_SMETER_TICK, UI_BG);
+          (void)LCD_LineText(ln, s_fmarks[i].lbl_lx, frow,
+                             s_fmarks[i].lbl, &AA_Small, UI_SMETER_TICK, UI_BG);
       }
     }
 
@@ -829,22 +810,21 @@ static void hdr_warn_append(char *buf, uint8_t size, uint8_t *pos, const char *t
 void SDR_UI_DrawHeader(const SDR_UI_State_t *ui)
 {
   if (s_ui_overlay) return;   /* full-screen overlay (menu) owns the LCD */
-  /* Header text uses the 2× font (Font6x8 doubled, 12×16 cells, bold strokes).
-   * At 12 px/char the 480-px bar cannot hold every item at once, so:
+  /* Header text uses AA_Med (anti-aliased Sans Bold 15 px, 16-row cell).
+   * The 480-px bar cannot hold every item at once, so:
    *  - AGC/ATT labels are abbreviated ("AGC:A", "ATT:15.5");
    *  - while any warning is active it owns the whole area between ATT and
    *    the voltage — GPS tag and clock are hidden (a warning outranks the
-   *    time of day).  A warning too long for 2× drops to Font8x10 so no tag
-   *    is lost to truncation. */
-  const uint16_t CW  = LCD_CH2X_W;
+   *    time of day).  A warning too long for AA_Med drops to AA_SmallB so
+   *    no tag is lost to truncation. */
   const uint16_t GAP = 6U;              /* text ↔ 1-px divider spacing */
 
   char vstr[12];
   fmt_1dp(vstr, sizeof(vstr), ui->voltage_x10, 'V');
   uint16_t vcol    = (ui->voltage_x10 < 115 && ui->voltage_x10 > 5)
                      ? UI_STATUS_OFF : UI_STATUS_VAL;
-  uint16_t txt_y   = (uint16_t)((HDR_H - LCD_CH2X_H) / 2U);
-  uint16_t txt_y8  = (uint16_t)((HDR_H - Font8x10.height) / 2U);
+  uint16_t txt_y   = (uint16_t)((HDR_H - AA_Med.height) / 2U);
+  uint16_t txt_y8  = (uint16_t)((HDR_H - AA_SmallB.height) / 2U);
   static const char *agc_labels[3] = { "AGC:S", "AGC:F", "AGC:A" };
   const char *agc_str = (ui->agc_speed < 3U) ? agc_labels[ui->agc_speed] : "AGC:S";
 
@@ -856,12 +836,12 @@ void SDR_UI_DrawHeader(const SDR_UI_State_t *ui)
   uint16_t att_vc  = ui->rf_agc_on ? UI_STATUS_ON : UI_STATUS_VAL;
   /* FN badge: inverted amber "F" at the very start of the header while the
    * PW-key FN layer is latched; the AGC label shifts right to make room. */
-  uint16_t fn_w     = (uint16_t)(CW + 6U);
+  uint16_t fn_w     = 18U;
   uint16_t agc_x    = ui->fn_active ? (uint16_t)(2U + fn_w + 4U) : 4U;
-  uint16_t sep1_x   = (uint16_t)(agc_x + (uint16_t)(strlen(agc_str) * CW) + GAP);
+  uint16_t sep1_x   = (uint16_t)(agc_x + med_str_w(agc_str) + GAP);
   uint16_t att_x    = (uint16_t)(sep1_x + 1U + GAP);
-  uint16_t left_end = (uint16_t)(att_x + (uint16_t)(strlen(att_hdr) * CW));
-  uint16_t volt_x   = (uint16_t)(LCD_W - (uint16_t)(strlen(vstr) * CW) - 4U);
+  uint16_t left_end = (uint16_t)(att_x + med_str_w(att_hdr));
+  uint16_t volt_x   = (uint16_t)(LCD_W - med_str_w(vstr) - 4U);
   uint16_t sepv_x   = (uint16_t)(volt_x - GAP - 1U);
   /* A right-group item must start here or later so its left divider keeps a
    * GAP clear of the ATT label. */
@@ -906,7 +886,7 @@ void SDR_UI_DrawHeader(const SDR_UI_State_t *ui)
   bool warn_on = (pos > 0U);
 
   /* Warning mode: divider right after ATT, warning centred up to the volt
-   * divider.  2× if it fits, else Font8x10 (truncated only past that). */
+   * divider.  AA_Med if it fits, else AA_SmallB (truncated only past that). */
   uint16_t sepw_x  = (uint16_t)(left_end + GAP);
   uint16_t warn_x  = 0U;
   bool     warn_2x = true;
@@ -914,15 +894,14 @@ void SDR_UI_DrawHeader(const SDR_UI_State_t *ui)
     uint16_t a0    = (uint16_t)(sepw_x + 1U + GAP);
     uint16_t a1    = (uint16_t)(sepv_x - GAP);
     uint16_t avail = (a1 > a0) ? (uint16_t)(a1 - a0) : 0U;
-    uint16_t len   = (uint16_t)strlen(warn_str);
-    uint16_t cw    = CW;
-    if ((uint32_t)len * CW > avail) {
+    uint16_t len    = (uint16_t)strlen(warn_str);
+    uint16_t warn_w = med_str_w(warn_str);
+    if (warn_w > avail) {
       warn_2x = false;
-      cw      = Font8x10.width;
-      uint16_t max_ch = (uint16_t)(avail / cw);
-      if (len > max_ch) { warn_str[max_ch] = '\0'; len = max_ch; }
+      while (len > 0U && LCD_TextWidth(warn_str, &AA_SmallB) > avail)
+        warn_str[--len] = '\0';
+      warn_w = LCD_TextWidth(warn_str, &AA_SmallB);
     }
-    uint16_t warn_w = (uint16_t)(len * cw);
     warn_x = (avail > warn_w) ? (uint16_t)(a0 + (avail - warn_w) / 2U) : a0;
   }
 
@@ -936,7 +915,7 @@ void SDR_UI_DrawHeader(const SDR_UI_State_t *ui)
   char     gps_str[8] = {0};
   uint16_t gps_col = UI_STATUS_HINT;
   if (!warn_on) {
-    int32_t cx = (int32_t)sepv_x - (int32_t)GAP - (int32_t)(8U * CW);
+    int32_t cx = (int32_t)sepv_x - (int32_t)GAP - (int32_t)med_str_w("00:00:00");
     if (cx >= min_x) {
       uint8_t clk_h, clk_m, clk_s;
       RTC_Clock_GetTime(&clk_h, &clk_m, &clk_s);
@@ -948,7 +927,7 @@ void SDR_UI_DrawHeader(const SDR_UI_State_t *ui)
       clock_x = (uint16_t)cx;
       sepc_x  = (uint16_t)(clock_x - GAP - 1U);
       if (gps.seen) {
-        int32_t gx = (int32_t)sepc_x - (int32_t)GAP - (int32_t)(6U * CW);
+        int32_t gx = (int32_t)sepc_x - (int32_t)GAP - (int32_t)med_str_w("GPS 00");
         if (gx >= min_x) {
           if (gps.state == GPSNMEA_NO_DATA) {
             snprintf(gps_str, sizeof(gps_str), "GPS --");
@@ -980,25 +959,25 @@ void SDR_UI_DrawHeader(const SDR_UI_State_t *ui)
     if (ui->fn_active && row >= 2U && row < HDR_H - 3U) {
       LCD_LineFill(ln, 2U, fn_w, UI_STATUS_WARN);
     }
-    if (row >= txt_y && row < txt_y + LCD_CH2X_H) {
+    if (row >= txt_y && row < txt_y + AA_Med.height) {
       uint16_t fr = row - txt_y;
       if (ui->fn_active) {
-        LCD_LineStr2x(ln, (uint16_t)(2U + (fn_w - CW) / 2U), fr, "F",
-                      UI_HDR_BG, UI_STATUS_WARN);
+        ln_medstr(ln, (uint16_t)(2U + (fn_w - med_str_w("F")) / 2U), fr, "F",
+                  UI_HDR_BG, UI_STATUS_WARN);
       }
-      LCD_LineStr2x(ln, agc_x, fr, agc_str, UI_STATUS_LBL, UI_HDR_BG);
-      LCD_LineStr2x(ln, att_x, fr, att_hdr, att_vc,        UI_HDR_BG);
-      if (clk_on) LCD_LineStr2x(ln, clock_x, fr, clk_str, UI_STATUS_VAL, UI_HDR_BG);
-      if (gps_on) LCD_LineStr2x(ln, gps_x,   fr, gps_str, gps_col,       UI_HDR_BG);
-      LCD_LineStr2x(ln, volt_x, fr, vstr, vcol, UI_HDR_BG);
+      ln_medstr(ln, agc_x, fr, agc_str, UI_STATUS_LBL, UI_HDR_BG);
+      ln_medstr(ln, att_x, fr, att_hdr, att_vc,        UI_HDR_BG);
+      if (clk_on) ln_medstr(ln, clock_x, fr, clk_str, UI_STATUS_VAL, UI_HDR_BG);
+      if (gps_on) ln_medstr(ln, gps_x,   fr, gps_str, gps_col,       UI_HDR_BG);
+      ln_medstr(ln, volt_x, fr, vstr, vcol, UI_HDR_BG);
       if (warn_on && warn_2x) {
-        LCD_LineStr2x(ln, warn_x, fr, warn_str, UI_STATUS_WARN, UI_HDR_BG);
+        ln_medstr(ln, warn_x, fr, warn_str, UI_STATUS_WARN, UI_HDR_BG);
       }
     }
     if (warn_on && !warn_2x &&
-        row >= txt_y8 && row < txt_y8 + Font8x10.height) {
-      LCD_LineStrW(ln, warn_x, (uint16_t)(row - txt_y8), warn_str, &Font8x10,
-                   UI_STATUS_WARN, UI_HDR_BG);
+        row >= txt_y8 && row < txt_y8 + AA_SmallB.height) {
+      (void)LCD_LineText(ln, warn_x, (uint16_t)(row - txt_y8), warn_str, &AA_SmallB,
+                         UI_STATUS_WARN, UI_HDR_BG);
     }
   }
 
@@ -1092,8 +1071,8 @@ void SDR_UI_DrawSidebarLeft(const SDR_UI_State_t *ui)
             LCD_LineFill(ln, cap ? 45U : 44U, cw, nb_bg);
             if (row >= val_off && row < val_off + MED_H) {
               uint16_t fr = row - val_off;
-              ln_medstr(ln,  7U, fr, "NR", UI_BG, nr_bg);
-              ln_medstr(ln, 49U, fr, "NB", UI_BG, nb_bg);
+              ln_medstr(ln, (uint16_t)(19U - med_str_w("NR") / 2U), fr, "NR", UI_BG, nr_bg);
+              ln_medstr(ln, (uint16_t)(61U - med_str_w("NB") / 2U), fr, "NB", UI_BG, nb_bg);
             }
           }
           break;
@@ -1274,8 +1253,8 @@ static void vfo_push_x_band(uint16_t x_lo, uint16_t x_hi,
 /* ════════════════════════════════════════════════════════════════════════════
  *  SDR_UI_DrawVFO  (VFO_W × VFO_H)
  *
- *  64 px: 7-seg digits rows 2..25, gap, divider row 33,
- *         sub-line rows 41..50 (Font8x10).  VFO_SPLIT=28.
+ *  64 px: frequency digits rows 2..25, gap, divider row 33,
+ *         sub-line rows 41..50.  VFO_SPLIT=28.
  * ════════════════════════════════════════════════════════════════════════════ */
 void SDR_UI_DrawVFO(const SDR_UI_State_t *ui)
 {
@@ -1329,27 +1308,27 @@ void SDR_UI_DrawVFO(const SDR_UI_State_t *ui)
   /* Gap between primary and secondary VFO.  Secondary uses MED (12x16 px). */
   const uint16_t sub_y  = (uint16_t)(freq_top + BIG_H + 10U);  /* row 36: below divider */
   const uint16_t div_y  = (uint16_t)(freq_top + BIG_H + 7U);   /* row 33, centred in gap */
-  /* RX/TX badge: same height as the 7-seg digits (rows freq_top..+BIG_H-1),
+  /* RX/TX badge: same height as the frequency digits (rows freq_top..+BIG_H-1),
    * right edge on the S-meter readout column (MTR_W-4) so the VFO row and
    * the meter row below share one right margin.  RX = rounded outline,
    * TX = filled red with white text. */
-  const uint16_t rt_bad_w = (uint16_t)(2U * MED_W + 16U);           /* 40 */
+  const uint16_t rt_bad_w = 40U;
   const uint16_t rt_bad_h = BIG_H;                                    /* 24 */
-  const uint16_t rt_bx    = (uint16_t)(VFO_W - 4U - rt_bad_w);        /* 268 */
+  const uint16_t rt_bx    = (uint16_t)(VFO_W - 4U - rt_bad_w);        /* 266 */
   const uint16_t rt_by    = freq_top;
-  const uint16_t rt_tx    = (uint16_t)(rt_bx + (rt_bad_w - 2U * MED_W) / 2U);
+  const uint16_t rt_tx    = (uint16_t)(rt_bx + (rt_bad_w - med_str_w(rt_str)) / 2U);
   const uint16_t rt_ty    = (uint16_t)((rt_bad_h - MED_H) / 2U);
 
   /* Frequency: fixed right edge (digits never jump as the MHz part grows)
    * chosen so the widest normal reading "xx.xxx.xxx" sits centred between
    * the A/B indicator and the badge. */
   const uint16_t vfoi_end  = (uint16_t)(2U + MED_W);
-  const uint16_t freq_maxw = (uint16_t)(8U * BIG_W + 2U * 6U);         /* 156 */
+  const uint16_t freq_maxw = (uint16_t)(8U * BIG_W + 2U * BIG_DOT_W);  /* 182 */
   const uint16_t vfo_right_edge =
-      (uint16_t)(vfoi_end + (rt_bx - vfoi_end + freq_maxw) / 2U);      /* 219 */
+      (uint16_t)(vfoi_end + (rt_bx - vfoi_end + freq_maxw) / 2U);      /* 231 */
   uint16_t total_w = 0U;
   for (const char *p = full_freq; *p; p++)
-    total_w += (*p == '.') ? 6U : BIG_W;
+    total_w += (*p == '.') ? BIG_DOT_W : BIG_W;
   uint16_t fx_base = (total_w < vfo_right_edge)
       ? (uint16_t)(vfo_right_edge - total_w) : 2U;
 
@@ -1361,9 +1340,9 @@ void SDR_UI_DrawVFO(const SDR_UI_State_t *ui)
   for (uint16_t row = 0; row < VFO_H; row++) {
     uint16_t *ln = s_vfo_buf + (uint32_t)row * VFO_W;
 
-    /* 7-segment frequency — single color */
+    /* Frequency digits — anti-aliased bold sans, single colour */
     if (row >= freq_top && (row - freq_top) < BIG_H) {
-      ln_segstr(ln, fx_base, row - freq_top, full_freq, UI_FREQ_FG, UI_VFO_BG);
+      ln_bigstr(ln, fx_base, row - freq_top, full_freq, UI_FREQ_FG, UI_VFO_BG);
     }
 
     /* Active VFO indicator (2× medium, top-left) */
@@ -1412,7 +1391,7 @@ void SDR_UI_DrawVFO(const SDR_UI_State_t *ui)
       const uint16_t pw_by = VFO_SPLIT;
       if (row >= pw_by && (row - pw_by) < MED_H) {
         uint16_t med_row = row - pw_by;
-        uint16_t pw_len  = (uint16_t)(strlen(pw_str) * MED_W);
+        uint16_t pw_len  = med_str_w(pw_str);
         uint16_t pw_x    = (uint16_t)(rt_bx + rt_bad_w - pw_len);
         ln_medstr(ln, pw_x, med_row, pw_str, UI_TX_BG, UI_VFO_BG);
       }
@@ -1485,7 +1464,7 @@ void SDR_UI_DrawVFO(const SDR_UI_State_t *ui)
       if (khz_g || hz_g) {
         uint16_t mhz_len = (uint16_t)strlen(mhz_s);
         uint16_t band_x0 = (uint16_t)(fx_base + (uint32_t)mhz_len * BIG_W);
-        uint16_t band_x1 = (uint16_t)(band_x0 + 6U + 3U * BIG_W + 6U + 3U * BIG_W - 1U);
+        uint16_t band_x1 = (uint16_t)(band_x0 + 2U * BIG_DOT_W + 6U * BIG_W - 1U);
         if (band_x1 >= VFO_W) band_x1 = VFO_W - 1U;
         vfo_push_x_band(band_x0, band_x1, freq_top, (uint16_t)(freq_top + BIG_H - 1U));
         s_vfo_glyph_count++;
@@ -1521,9 +1500,9 @@ void SDR_UI_DrawVFO(const SDR_UI_State_t *ui)
 /* ── RX S-meter / TX meter — shared bar layout (MTR zone, 310×32) ────────── *
  *
  *  Row map:
- *    rows  0– 9   scale labels (Font8x10)                 │ right readout:
+ *    rows  0– 9   scale labels (AA_SmallB)                │ right readout:
  *    rows 11–12   ticks                                   │  rows  0–15 big value (2×)
- *    rows 14–27   bar: dark track, coloured fill, peak    │  rows 20–27 small line (Font6x8)
+ *    rows 14–27   bar: dark track, coloured fill, peak    │  rows 20–27 small line (AA_Small)
  *    rows 28–31   blank
  *
  *  Scale (RX) follows IARU Region 1: S9 = −73 dBm, 6 dB per S-unit, so the
@@ -1535,14 +1514,14 @@ void SDR_UI_DrawVFO(const SDR_UI_State_t *ui)
  *  Partial redraw: every row is composed by one row renderer from cached
  *  state, and only the row band that changed is pushed —
  *    bar band   (SM_BAR_R0..+SM_BAR_H-1, includes the small readout line)
- *    value band (0..LCD_CH2X_H-1, labels + big readout).
+ *    value band (0..AA_Large.height-1, labels + big readout).
  */
 #define SM_LBL_R0      0U
 #define SM_TICK_R0    11U
 #define SM_TICK_H      2U
 #define SM_BAR_R0     14U
 #define SM_BAR_H      14U
-#define SM_SMALL_R0   20U                       /* Font6x8 readout line: rows 20-27 */
+#define SM_SMALL_R0   20U                       /* AA_Small readout line: rows 20-27 */
 #define SM_RD_RIGHT   ((uint16_t)(MTR_W - 4U))  /* readout right edge (exclusive)   */
 #define SM_RULER_END  ((uint16_t)(SM_START_X + SM_RULER_W))
 #define SM_PEAK_HOLD_MS    1000U
@@ -1551,8 +1530,9 @@ void SDR_UI_DrawVFO(const SDR_UI_State_t *ui)
 #if (SM_SMALL_R0 + 8U) > (SM_BAR_R0 + SM_BAR_H)
 #  error "S-meter: small readout line must stay inside the bar row band"
 #endif
-#if (SM_START_X + SM_RULER_W + 8U) > (MTR_W - 4U - 5U * LCD_CH2X_W)
-#  error "S-meter: ruler labels collide with the 2x readout"
+#define SM_RD_MAX_W   80U   /* widest readout: "S9+60" in AA_Large = 73 px */
+#if (SM_START_X + SM_RULER_W + 8U) > (MTR_W - 4U - SM_RD_MAX_W)
+#  error "S-meter: ruler labels collide with the large readout"
 #endif
 
 /* RX meter state (what s_mtr_buf currently shows) */
@@ -1583,14 +1563,14 @@ static void mtr_scale_row(uint16_t *ln, uint16_t row,
                           const char *const *lbl, const uint16_t *lx,
                           const uint16_t *lcol, uint8_t n)
 {
-  if (row >= SM_LBL_R0 && row < (uint16_t)(SM_LBL_R0 + Font8x10.height)) {
+  if (row >= SM_LBL_R0 && row < (uint16_t)(SM_LBL_R0 + AA_SmallB.height)) {
     uint16_t fr = (uint16_t)(row - SM_LBL_R0);
     for (uint8_t t = 0U; t < n; t++) {
-      uint16_t hw = (uint16_t)(strlen(lbl[t]) * Font8x10.width / 2U);
+      uint16_t hw = (uint16_t)(LCD_TextWidth(lbl[t], &AA_SmallB) / 2U);
       uint16_t x  = (lx[t] >= hw) ? (uint16_t)(lx[t] - hw) : 0U;
       if (x + hw * 2U > SM_RULER_END + 8U)          /* last label: keep off readout */
         x = (uint16_t)(SM_RULER_END + 8U - hw * 2U);
-      LCD_LineStrW(ln, x, fr, lbl[t], &Font8x10, lcol[t], UI_MTR_BG);
+      (void)LCD_LineText(ln, x, fr, lbl[t], &AA_SmallB, lcol[t], UI_MTR_BG);
     }
   }
   if (row >= SM_TICK_R0 && row < (uint16_t)(SM_TICK_R0 + SM_TICK_H)) {
@@ -1642,8 +1622,8 @@ static void rx_meter_render_rows(uint16_t row0, uint16_t row1)
     UI_SMETER_TICK, UI_SMETER_TICK, UI_SMETER_TICK, UI_SMETER_TICK, UI_SMETER_TICK,
     UI_S9P, UI_S9P, UI_S9P
   };
-  uint16_t sx = (uint16_t)(SM_RD_RIGHT - strlen(s_sm_sstr) * LCD_CH2X_W);
-  uint16_t dx = (uint16_t)(SM_RD_RIGHT - strlen(s_sm_dstr) * Font6x8.width);
+  uint16_t sx = (uint16_t)(SM_RD_RIGHT - LCD_TextWidth(s_sm_sstr, &AA_Large));
+  uint16_t dx = (uint16_t)(SM_RD_RIGHT - LCD_TextWidth(s_sm_dstr, &AA_Small));
 
   if (row1 >= MTR_H) row1 = (uint16_t)(MTR_H - 1U);
   for (uint16_t row = row0; row <= row1; row++) {
@@ -1657,11 +1637,11 @@ static void rx_meter_render_rows(uint16_t row0, uint16_t row1)
     }
     if (row >= SM_BAR_R0 && row < (uint16_t)(SM_BAR_R0 + SM_BAR_H))
       mtr_bar_row(ln, s_sm_fill_x, SM_S9_X, UI_SMETER_ACT, UI_S9P, s_sm_peak_x);
-    if (row < LCD_CH2X_H)
-      LCD_LineStr2x(ln, sx, row, s_sm_sstr, s_sm_scol, UI_MTR_BG);
-    if (row >= SM_SMALL_R0 && row < (uint16_t)(SM_SMALL_R0 + Font6x8.height))
-      LCD_LineStr(ln, dx, (uint16_t)(row - SM_SMALL_R0), s_sm_dstr,
-                  &Font6x8, UI_SMETER_TICK, UI_MTR_BG);
+    if (row < AA_Large.height)
+      (void)LCD_LineText(ln, sx, row, s_sm_sstr, &AA_Large, s_sm_scol, UI_MTR_BG);
+    if (row >= SM_SMALL_R0 && row < (uint16_t)(SM_SMALL_R0 + AA_Small.height))
+      (void)LCD_LineText(ln, dx, (uint16_t)(row - SM_SMALL_R0), s_sm_dstr,
+                         &AA_Small, UI_SMETER_TICK, UI_MTR_BG);
   }
 }
 
@@ -1767,7 +1747,7 @@ void SDR_UI_UpdateSMeter(float signal_db)
     mtr_push_rows(SM_BAR_R0, r1);
   }
   if (chg & SM_CHG_VAL) {
-    uint16_t r1 = (uint16_t)(LCD_CH2X_H - 1U);
+    uint16_t r1 = (uint16_t)(AA_Large.height - 1U);
     rx_meter_render_rows(0U, r1);
     mtr_push_rows(0U, r1);
   }
@@ -1799,10 +1779,10 @@ static void tx_meter_render_rows(uint16_t row0, uint16_t row1,
   char alc_str[16];
   snprintf(alc_str, sizeof(alc_str), "ALC %ld%%", (long)alc_pct);
 
-  uint16_t vx   = (uint16_t)(SM_RD_RIGHT - strlen(swr_val) * LCD_CH2X_W);
-  uint16_t tagx = (uint16_t)(vx - 4U - 3U * Font6x8.width);
-  uint16_t tagr = (uint16_t)((LCD_CH2X_H - Font6x8.height) / 2U);
-  uint16_t ax   = (uint16_t)(SM_RD_RIGHT - strlen(alc_str) * Font6x8.width);
+  uint16_t vx   = (uint16_t)(SM_RD_RIGHT - LCD_TextWidth(swr_val, &AA_Large));
+  uint16_t tagx = (uint16_t)(vx - 4U - LCD_TextWidth("SWR", &AA_Small));
+  uint16_t tagr = (uint16_t)((AA_Large.height - AA_Small.height) / 2U);
+  uint16_t ax   = (uint16_t)(SM_RD_RIGHT - LCD_TextWidth(alc_str, &AA_Small));
   uint16_t split_x = (uint16_t)(SM_START_X + SM_RULER_W * SM_TX_ALC_RED / 100U);
 
   if (row1 >= MTR_H) row1 = (uint16_t)(MTR_H - 1U);
@@ -1812,14 +1792,14 @@ static void tx_meter_render_rows(uint16_t row0, uint16_t row1,
     mtr_scale_row(ln, row, lbl, lx, lcol, 5U);
     if (row >= SM_BAR_R0 && row < (uint16_t)(SM_BAR_R0 + SM_BAR_H))
       mtr_bar_row(ln, fill_x, split_x, UI_SMETER_ACT, UI_S9P, 0U);
-    if (row < LCD_CH2X_H)
-      LCD_LineStr2x(ln, vx, row, swr_val, swr_col, UI_MTR_BG);
-    if (row >= tagr && row < (uint16_t)(tagr + Font6x8.height))
-      LCD_LineStr(ln, tagx, (uint16_t)(row - tagr), "SWR",
-                  &Font6x8, UI_SMETER_TICK, UI_MTR_BG);
-    if (row >= SM_SMALL_R0 && row < (uint16_t)(SM_SMALL_R0 + Font6x8.height))
-      LCD_LineStr(ln, ax, (uint16_t)(row - SM_SMALL_R0), alc_str,
-                  &Font6x8, UI_SMETER_TICK, UI_MTR_BG);
+    if (row < AA_Large.height)
+      (void)LCD_LineText(ln, vx, row, swr_val, &AA_Large, swr_col, UI_MTR_BG);
+    if (row >= tagr && row < (uint16_t)(tagr + AA_Small.height))
+      (void)LCD_LineText(ln, tagx, (uint16_t)(row - tagr), "SWR",
+                         &AA_Small, UI_SMETER_TICK, UI_MTR_BG);
+    if (row >= SM_SMALL_R0 && row < (uint16_t)(SM_SMALL_R0 + AA_Small.height))
+      (void)LCD_LineText(ln, ax, (uint16_t)(row - SM_SMALL_R0), alc_str,
+                         &AA_Small, UI_SMETER_TICK, UI_MTR_BG);
   }
 }
 
@@ -1849,7 +1829,7 @@ void SDR_UI_UpdateTXMeters(int32_t alc_pct, int32_t swr_x10)
       mtr_push_rows(SM_BAR_R0, r1);
     }
     if (swr_x10 != s_tx_swr_x10) {
-      uint16_t r1 = (uint16_t)(LCD_CH2X_H - 1U);
+      uint16_t r1 = (uint16_t)(AA_Large.height - 1U);
       tx_meter_render_rows(0U, r1, fill_x, alc_pct, swr_x10);
       mtr_push_rows(0U, r1);
     }
@@ -1897,25 +1877,25 @@ void SDR_UI_UpdatePAWarn(PA_State_t state, PA_Fault_t fault)
                       :                                    "";
   uint16_t fg = (state >= PA_STATE_TRIP) ? UI_STATUS_OFF : UI_STATUS_WARN;
 
-  /* Two Font5x8 lines inside INFO_H (24 px on ST7796):
-   *   line 1 — fault : rows 2..9
-   *   line 2 — state : rows 11..18   (4 px gap at bottom)
+  /* Two AA_Small lines inside INFO_H (24 px on ST7796):
+   *   line 1 — fault : cell rows 1..10
+   *   line 2 — state : cell rows 12..21
    *
    * Only columns [0..SBR_X-1] are written — [SBR_X..LCD_W-1] is left blank
    * (the dBm readout moved into the S-meter zone). */
   const uint16_t WARN_W = (uint16_t)SBR_X;   /* 392 px for ST7796 */
-  const uint16_t L1 = 2U;
-  const uint16_t L2 = 11U;
-  const uint16_t FH = (uint16_t)Font5x8.height;  /* = 8 */
+  const uint16_t L1 = 1U;
+  const uint16_t L2 = 12U;
+  const uint16_t FH = (uint16_t)AA_Small.height;  /* = 10 */
 
   for (uint16_t r = 0U; r < (uint16_t)INFO_H; r++) {
     uint16_t *ln = s_info_buf[r];
     LCD_LineFill(ln, 0U, WARN_W, UI_MTR_BG);
     if (active) {
       if (r >= L1 && r < L1 + FH)
-        LCD_LineStr(ln, 8U, r - L1, fault_s, &Font5x8, fg, UI_MTR_BG);
+        (void)LCD_LineText(ln, 8U, r - L1, fault_s, &AA_Small, fg, UI_MTR_BG);
       if (r >= L2 && r < L2 + FH)
-        LCD_LineStr(ln, 8U, r - L2, state_s, &Font5x8, fg, UI_MTR_BG);
+        (void)LCD_LineText(ln, 8U, r - L2, state_s, &AA_Small, fg, UI_MTR_BG);
     }
     LCD_PushWindow(0U, (uint16_t)(INFO_Y + r),
                    (uint16_t)(WARN_W - 1U), (uint16_t)(INFO_Y + r),
@@ -2392,7 +2372,7 @@ void SDR_UI_GetSpecSkipStats(uint32_t *skip_hits, uint32_t *draw_hits)
  *  SDR_UI_DrawCWText  –  INFO strip (Y=120..144, 24 px × LCD_W)
  *
  *  Renders decoded CW text in amber (UI_MODE_CW = 0x07FF) centred vertically
- *  in the 24-row INFO zone, using Font6x8 (6×8 px).  Right-fills with spaces
+ *  in the 24-row INFO zone, using AA_Mono (6-px columns).  Right-fills with spaces
  *  so leftover characters from a previous longer string are erased.
  *
  *  Uses the shared line buffer (LCD_GetLineBuf) to avoid a dedicated 23 KB
@@ -2405,7 +2385,8 @@ static void cw_text_draw_rows(const char *text)
 {
   if (s_ui_overlay) return;   /* full-screen overlay (menu) owns the LCD */
   uint16_t *ln    = LCD_GetLineBuf();
-  uint16_t  txt_y = (uint16_t)((INFO_H - Font6x8.height) / 2U);
+  uint16_t  txt_y = (uint16_t)((INFO_H - AA_Mono.height) / 2U);
+  const uint16_t cwc = 6U;   /* AA_Mono column width (csdr_app counts 6-px columns) */
   /* Decode armed: persistent dim "[DEC] " prefix, decoded text follows in
    * amber.  Not armed (e.g. FT8 status line): text drawn plain, no prefix. */
   const char *prefix = s_cw_dec_active ? SDR_UI_CW_PREFIX : NULL;
@@ -2415,20 +2396,16 @@ static void cw_text_draw_rows(const char *text)
 
   for (uint16_t row = 0U; row < INFO_H; row++) {
     LCD_LineFill(ln, 0U, cw_w, UI_BG);
-    if ((prefix || text) && row >= txt_y && row < txt_y + Font6x8.height) {
+    if ((prefix || text) && row >= txt_y && row < txt_y + AA_Mono.height) {
       uint16_t fr = row - txt_y;
       uint16_t x  = 4U;
       if (prefix) {
-        for (const char *p = prefix; *p && x + Font6x8.width <= cw_w; p++) {
-          LCD_LineChar(ln, x, fr, *p, &Font6x8, UI_STATUS_LBL, UI_BG);
-          x = (uint16_t)(x + Font6x8.width);
-        }
+        for (const char *p = prefix; *p && x + cwc <= cw_w; p++)
+          x = LCD_LineTextN(ln, x, fr, p, 1U, &AA_Mono, UI_STATUS_LBL, UI_BG);
       }
       if (text) {
-        for (const char *p = text; *p && x + Font6x8.width <= cw_w; p++) {
-          LCD_LineChar(ln, x, fr, *p, &Font6x8, UI_MODE_CW, UI_BG);
-          x = (uint16_t)(x + Font6x8.width);
-        }
+        for (const char *p = text; *p && x + cwc <= cw_w; p++)
+          x = LCD_LineTextN(ln, x, fr, p, 1U, &AA_Mono, UI_MODE_CW, UI_BG);
       }
     }
     LCD_PushWindow(0U, (uint16_t)(INFO_Y + row),

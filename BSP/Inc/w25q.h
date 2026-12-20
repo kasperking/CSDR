@@ -100,7 +100,7 @@ extern "C" {
                                                * frozen BandCalBlock_t never changes size. */
 #define FLASH_ADDR_LOGO          0x008000UL   /* 300KB max: boot logo up to 480×320 RGB565 */
 #define FLASH_ADDR_LOGO_END      0x053000UL   /* first byte AFTER max logo area */
-#define FLASH_ADDR_FONT_DATA     0x058000UL   /* 32KB zone (0x058000–0x05FFFF): font bitmaps  */
+#define FLASH_ADDR_FONT_DATA     0x058000UL   /* 32KB zone (0x058000–0x05FFFF): unused (fonts now compiled in) */
 #define FLASH_ADDR_FFT_TWIDDLE   0x060000UL   /* 16KB zone (0x060000–0x063FFF): twiddle tables */
 #define FLASH_ADDR_FFT_BITREV    0x064000UL   /* 16KB zone (0x064000–0x067FFF): bitrev tables  */
 #define FLASH_ADDR_TX_UNLOCK     0x068000UL   /* 4KB: out-of-band TX unlock audit log

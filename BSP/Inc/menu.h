@@ -26,14 +26,17 @@
   *   ├─ [RTTY]   → Decode / Baud / Shift
   *   ├─ FT8       (root action — full-screen app; FT8 decode runs only inside it)
   *   ├─ SWR Scan  (root action)
-  *   └─ [System] → Clock / Backlight / USB / USB Stream / PA / ATU / Calibration
-  *                 / About / Factory Reset
-  *                    ├─ [Clock] → Set Time / Time Zone
-  *                    ├─ [PA]    → External PA / PA Key Delay / PA Drive Max / External ALC
-  *                    │            / ALC Input Range / Bias Source / Bias 1 / Bias 2 / PA Current Monitor
-  *                    │            / Idq Target / Bias Calibration
-  *                    ├─ [ATU]   → Antenna Tuner / Auto on TUNE Key / Bypass / Tune Now / Clear ATU Memory
-  *                    └─ [About] → Version / Build Date / Terms & Disclaimer
+  *   └─ [System] → Clock / Backlight / USB / USB Stream / External PA / ATU
+  *                 / Calibration / About / Factory Reset
+  *                    ├─ [Clock]       → Set Time / Time Zone
+  *                    ├─ [External PA] → Enable / Key Delay / Drive Max / ALC Input
+  *                    │                  / ALC Input Range
+  *                    ├─ [ATU]         → Antenna Tuner / Auto Tune / Bypass / Tune Now
+  *                    │                  / Clear ATU Memory
+  *                    ├─ Calibration   (action → cal.c full-screen; PA bias, Idq target,
+  *                    │                 PA Current Monitor, Bias Calibration live in its
+  *                    │                 "PA Bias" section)
+  *                    └─ [About]       → Version / Build Date / Terms & Disclaimer
   *
   *  Renderer: TOÀN MÀN HÌNH (0,0..LCD_W×LCD_H); khi mở gọi
   *  SDR_UI_SetOverlayActive(true) để mọi zone UI khác ngừng vẽ đè.
@@ -58,10 +61,10 @@ extern "C" {
 
 /* Exported defines ----------------------------------------------------------*/
 
-#define MENU_ITEM_COUNT      82U   /* slots 0..81, ALL must be assigned in Menu_Init (a hole = ghost item, hard fault) */
-/* Full-screen layout, text = Font6x8 scaled 2× (12×16 px, menu.c menu_str):
+#define MENU_ITEM_COUNT      76U   /* slots 0..75, ALL must be assigned in Menu_Init (a hole = ghost item, hard fault) */
+/* Full-screen layout, text = AA_Med (anti-aliased bold, 16-px cell, menu.c mtxt):
  * header + MENU_VISIBLE_ROWS items + hint row = LCD_H
- * (480×320: 30 + 10×27 + 20 = 320; 40 chars per line). */
+ * (480×320: 30 + 10×27 + 20 = 320). */
 #define MENU_X                0U   /* Left edge             */
 #define MENU_W            LCD_W    /* Full panel width      */
 #define MENU_Y                0U   /* Top of screen         */
@@ -189,8 +192,6 @@ void Menu_LoadFromSDR(Menu_Handle_t *m,
                        uint8_t bc_mode,
                        uint8_t marker_track,
                        int8_t bass_db, int8_t treble_db,
-                       uint8_t pa_bias_src, uint8_t pa_bias1, uint8_t pa_bias2,
-                       uint16_t pa_idq_ma,
                        MenuApplyFn apply_cb);
 
 /**
@@ -221,9 +222,7 @@ void Menu_SaveToSDR(Menu_Handle_t *m,
                      uint8_t *nr_level,
                      uint8_t *bc_mode,
                      uint8_t *marker_track,
-                     int8_t *bass_db, int8_t *treble_db,
-                     uint8_t *pa_bias_src, uint8_t *pa_bias1, uint8_t *pa_bias2,
-                     uint16_t *pa_idq_ma);
+                     int8_t *bass_db, int8_t *treble_db);
 
 #ifdef __cplusplus
 }

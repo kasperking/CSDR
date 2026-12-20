@@ -32,6 +32,7 @@
 #include "runtime_diag.h"
 #include "tx_dc_trim.h"  /* Carrier I/Q — QSE carrier-leak DC trim */
 #include "atu.h"         /* g_atu / ATU_SetBypass — coupler cal measures with the network out */
+#include "pa_bias.h"     /* PA_BIAS_SRC_* — section "PA Bias" */
 #include <string.h>
 #include <stdio.h>
 #include <stdbool.h>
@@ -51,7 +52,8 @@ static DSP_State_t *s_dsp;
 #define LN   LCD_GetLineBuf()
 
 /* Full-screen layout, same geometry as the main menu (menu.h): text =
- * Font6x8 scaled 2× (LCD_LineStr2x, 12×16 px).  480×320: 30 + 10×27 + 20. */
+ * anti-aliased Sans Bold 15 px (AA_Med, 16-row cell, proportional).
+ * 480×320: 30 + 10×27 + 20. */
 #define CAL_X         0U
 #define CAL_W        LCD_W
 #define CAL_Y         0U
@@ -60,8 +62,9 @@ static DSP_State_t *s_dsp;
 #define CAL_ITEM_H   27U              /* px per row               */
 #define CAL_PAD       8U              /* text inset               */
 #define CAL_VISIBLE  ((uint8_t)((LCD_H - CAL_HDR_H - CAL_HINT_H) / CAL_ITEM_H))
-#define CAL_CH_W     LCD_CH2X_W
-#define CAL_CH_H     LCD_CH2X_H
+#define CAL_FONT     (&AA_Med)
+#define CAL_CH_W     12U              /* indent step for non-section items */
+#define CAL_CH_H     16U              /* = AA_Med.height           */
 /* Toast box (progress / result / live status): 2 text lines, centred */
 #define CAL_TOAST_X   8U
 #define CAL_TOAST_W  (LCD_W - 2U * CAL_TOAST_X)
@@ -169,6 +172,14 @@ static int32_t v_lo_offset;
 static int32_t v_pa_idx;
 static int32_t v_oc_idx;    /* 0=2.0A  1=2.5A  2=3.0A  3=3.5A  4=4.0A */
 static int32_t v_pwr_scale; /* tandem-match FWD power cal 50..200 %   */
+static int32_t v_bias_src;  /* PA_BIAS_SRC_FIXED / PA_BIAS_SRC_DAC      */
+static int32_t v_bias1;     /* DAC level 0..200 (Q302)                  */
+static int32_t v_bias2;     /* DAC level 0..200 (Q301)                  */
+static int32_t v_idq_ma;    /* Bias Calibration target, mA              */
+
+/* PA Bias tool picked inside a section → Cal_Run saves and returns so the
+ * caller can start it (both run non-blocking in CSDR_Loop). */
+static uint8_t s_post_action = CAL_POST_NONE;
 
 /* ── Section item tables ────────────────────────────────────────────────── */
 static const CalItem_t items_freq[] = {
@@ -225,6 +236,19 @@ static const CalItem_t items_hw[] = {
   { "Exit",      CAL_T_BACK,    0,   0, 0, NULL,           NULL       },
 };
 
+/* Bias levels/target are edited here and applied on Save; the two tools
+ * save + leave Calibration and start in the main loop (s_post_action). */
+static const char *const bias_src_choices[] = { "FIXED", "DAC" };
+static const CalItem_t items_bias[] = {
+  { "Bias Source",        CAL_T_ENUM,   0,    1,  1, &v_bias_src, bias_src_choices },
+  { "Bias 1",             CAL_T_INT,    0,  200,  1, &v_bias1,    NULL },
+  { "Bias 2",             CAL_T_INT,    0,  200,  1, &v_bias2,    NULL },
+  { "Idq Target mA",      CAL_T_INT,   50, 2000, 50, &v_idq_ma,   NULL },
+  { "PA Current Monitor", CAL_T_ACTION, 0,    0,  0, NULL,        NULL, "OPEN" },
+  { "Bias Calibration",   CAL_T_ACTION, 0,    0,  0, NULL,        NULL, "RUN" },
+  { "Exit",               CAL_T_BACK,   0,    0,  0, NULL,        NULL },
+};
+
 static const CalItem_t items_band[] = {
   { "RX Gain Trim",  CAL_T_INT,    -20,  20,  1, &v_band_rx_gain,   NULL },
   { "Noise Flr Off", CAL_T_INT,    -20,  20,  1, &v_band_nf_off,    NULL },
@@ -244,19 +268,28 @@ static const CalItem_t items_swr[] = {
   { "Exit",          CAL_T_BACK,     0,   0,  0, NULL,              NULL },
 };
 
-/* s_sections is non-const so the band entry title can be updated at runtime */
-static CalSection_t s_sections[] = {
-  { "Frequency Cal",   items_freq,  4U },
-  { "IQ Calibration",  items_iq,    4U },
-  { s_txiq_title,      items_txiq,  7U },
-  { "DC Offset",       items_dc,    4U },
-  { "Audio Cal",       items_audio, 3U },
-  { "RF / Display Cal",items_rf,    6U },
-  { "PA Hardware",     items_hw,    4U },
-  { s_band_cal_title,  items_band,  7U },
-  { s_swr_title,       items_swr,   6U },
+/* Section index = row in s_top[] (the first SECTION_COUNT rows). */
+enum {
+  SEC_FREQ = 0, SEC_IQ, SEC_TXIQ, SEC_DC, SEC_AUDIO, SEC_RF,
+  SEC_PA_HW, SEC_PA_BIAS, SEC_BAND, SEC_SWR,
+  SECTION_COUNT
 };
-#define SECTION_COUNT  9U
+
+#define CAL_N(a)  ((uint8_t)(sizeof(a) / sizeof((a)[0])))
+
+/* s_sections is non-const so the band entry title can be updated at runtime */
+static CalSection_t s_sections[SECTION_COUNT] = {
+  [SEC_FREQ]    = { "Frequency Cal",   items_freq,  CAL_N(items_freq)  },
+  [SEC_IQ]      = { "IQ Calibration",  items_iq,    CAL_N(items_iq)    },
+  [SEC_TXIQ]    = { s_txiq_title,      items_txiq,  CAL_N(items_txiq)  },
+  [SEC_DC]      = { "DC Offset",       items_dc,    CAL_N(items_dc)    },
+  [SEC_AUDIO]   = { "Audio Cal",       items_audio, CAL_N(items_audio) },
+  [SEC_RF]      = { "RF / Display Cal",items_rf,    CAL_N(items_rf)    },
+  [SEC_PA_HW]   = { "PA Hardware",     items_hw,    CAL_N(items_hw)    },
+  [SEC_PA_BIAS] = { "PA Bias",         items_bias,  CAL_N(items_bias)  },
+  [SEC_BAND]    = { s_band_cal_title,  items_band,  CAL_N(items_band)  },
+  [SEC_SWR]     = { s_swr_title,       items_swr,   CAL_N(items_swr)   },
+};
 
 /* Top-level item types */
 #define TOP_SECT   0   /* enter section submenu */
@@ -274,6 +307,7 @@ static const TopItem_t s_top[] = {
   { "Audio Cal",        TOP_SECT  },
   { "RF / Display Cal", TOP_SECT  },
   { "PA Hardware",      TOP_SECT  },
+  { "PA Bias",          TOP_SECT  },
   { "Band Cal",         TOP_SECT  },
   { "SWR Coupler",      TOP_SECT  },
   { "Save Settings",    TOP_SAVE  },
@@ -281,7 +315,7 @@ static const TopItem_t s_top[] = {
   { "Reset Default",    TOP_RESET },
   { "Exit Calibration", TOP_EXIT  },
 };
-#define TOP_COUNT  13U
+#define TOP_COUNT  CAL_N(s_top)
 
 /* ── Rendering ──────────────────────────────────────────────────────────── */
 
@@ -291,14 +325,14 @@ static const TopItem_t s_top[] = {
 static void render_header(const char *title)
 {
   const uint16_t t0 = (uint16_t)((CAL_HDR_H - CAL_CH_H) / 2U);
-  uint16_t tw = (uint16_t)(strlen(title) * CAL_CH_W);
+  uint16_t tw = LCD_TextWidth(title, CAL_FONT);
   uint16_t tx = (tw < CAL_W) ? (uint16_t)(CAL_X + (CAL_W - tw) / 2U) : CAL_X;
   for (uint16_t fr = 0U; fr < CAL_HDR_H; fr++) {
     uint16_t *ln = LN;
     bool bot = (fr == CAL_HDR_H - 1U);
     LCD_LineFill(ln, CAL_X, CAL_W, bot ? CAL_BORDER : CAL_HDR_BG);
     if (!bot && fr >= t0 && fr < t0 + CAL_CH_H)
-      LCD_LineStr2x(ln, tx, fr - t0, title, 0xFFFFU, CAL_HDR_BG);
+      (void)LCD_LineText(ln, tx, fr - t0, title, CAL_FONT, 0xFFFFU, CAL_HDR_BG);
     push_ln((uint16_t)(CAL_Y + fr));
   }
 }
@@ -318,13 +352,13 @@ static void render_hint(const char *hint, uint8_t pos, uint8_t count)
   const uint16_t y  = (uint16_t)(LCD_H - CAL_HINT_H);
   char cnt[12];
   snprintf(cnt, sizeof(cnt), "%u/%u", (unsigned)pos, (unsigned)count);
-  uint16_t cnt_x = (uint16_t)(CAL_X + CAL_W - CAL_PAD - strlen(cnt) * CAL_CH_W);
+  uint16_t cnt_x = (uint16_t)(CAL_X + CAL_W - CAL_PAD - LCD_TextWidth(cnt, CAL_FONT));
   for (uint16_t fr = 0U; fr < CAL_HINT_H; fr++) {
     uint16_t *ln = LN;
     LCD_LineFill(ln, 0U, LCD_W, UI_BG);
     if (fr >= t0 && fr < t0 + CAL_CH_H) {
-      LCD_LineStr2x(ln, (uint16_t)(CAL_X + CAL_PAD), fr - t0, hint, CAL_LBL, UI_BG);
-      LCD_LineStr2x(ln, cnt_x, fr - t0, cnt, CAL_LBL, UI_BG);
+      (void)LCD_LineText(ln, (uint16_t)(CAL_X + CAL_PAD), fr - t0, hint, CAL_FONT, CAL_LBL, UI_BG);
+      (void)LCD_LineText(ln, cnt_x, fr - t0, cnt, CAL_FONT, CAL_LBL, UI_BG);
     }
     push_ln((uint16_t)(y + fr));
   }
@@ -350,10 +384,10 @@ static void render_top_item(uint8_t idx, uint8_t cursor, uint16_t abs_y)
       uint16_t row = fr - CAL_TXT_R0;
       /* Indent non-section items */
       uint16_t lx = (uint16_t)(CAL_X + CAL_PAD + (it->kind == TOP_SECT ? 0U : CAL_CH_W));
-      LCD_LineStr2x(ln, lx, row, it->label, fg, bg);
+      (void)LCD_LineText(ln, lx, row, it->label, CAL_FONT, fg, bg);
       if (it->kind == TOP_SECT) {
-        LCD_LineStr2x(ln, (uint16_t)(CAL_X + CAL_W - CAL_PAD - 2U * CAL_CH_W), row,
-                      "->", sel ? 0xFFFFU : CAL_LBL, bg);
+        (void)LCD_LineText(ln, (uint16_t)(CAL_X + CAL_W - CAL_PAD - LCD_TextWidth("->", CAL_FONT)), row,
+                      "->", CAL_FONT, sel ? 0xFFFFU : CAL_LBL, bg);
       }
     }
     push_ln((uint16_t)(abs_y + fr));
@@ -384,7 +418,7 @@ static void render_sub_item(const CalItem_t *it, uint8_t idx,
     snprintf(val_s, sizeof(val_s), "< Back");
 
   /* Value column right-aligned inside the right padding */
-  uint16_t val_w = (uint16_t)(strlen(val_s) * CAL_CH_W);
+  uint16_t val_w = LCD_TextWidth(val_s, CAL_FONT);
   uint16_t val_x = (val_w + 2U * CAL_PAD < CAL_W)
                  ? (uint16_t)(CAL_X + CAL_W - CAL_PAD - val_w) : (uint16_t)(CAL_X + CAL_PAD);
   /* Selected row: label in white so it stays readable on the red/blue bar */
@@ -400,13 +434,13 @@ static void render_sub_item(const CalItem_t *it, uint8_t idx,
           it->type == CAL_T_ACTION) {
         /* Action cũng vẽ label + ">> <verb>" bên phải (RUN/APPLY/MEAS/SAVE
          * theo it->act) — nhiều action liền nhau phải phân biệt được. */
-        LCD_LineStr2x(ln, (uint16_t)(CAL_X + CAL_PAD), row, it->label, lc, bg);
+        (void)LCD_LineText(ln, (uint16_t)(CAL_X + CAL_PAD), row, it->label, CAL_FONT, lc, bg);
         uint16_t vc = (it->type == CAL_T_ACTION) ? CAL_ACTION
                       : (edit ? CAL_EDIT_VAL : CAL_VAL);
-        LCD_LineStr2x(ln, val_x, row, val_s, vc, bg);
+        (void)LCD_LineText(ln, val_x, row, val_s, CAL_FONT, vc, bg);
       } else {
         uint16_t tx = (val_w < CAL_W) ? (uint16_t)(CAL_X + (CAL_W - val_w) / 2U) : CAL_X;
-        LCD_LineStr2x(ln, tx, row, val_s, 0xFFFFU, bg);
+        (void)LCD_LineText(ln, tx, row, val_s, CAL_FONT, 0xFFFFU, bg);
       }
     }
     push_ln((uint16_t)(abs_y + fr));
@@ -442,12 +476,12 @@ static void render_toast(uint16_t bg, const char *l1, uint16_t c1,
       ln[x0] = sw16(CAL_BORDER);
       ln[x1] = sw16(CAL_BORDER);
       if (l1 && fr >= CAL_TOAST_L1 && fr < CAL_TOAST_L1 + CAL_CH_H)
-        LCD_LineStr2x(ln, (uint16_t)(x0 + CAL_PAD), fr - CAL_TOAST_L1, l1, c1, bg);
+        (void)LCD_LineText(ln, (uint16_t)(x0 + CAL_PAD), fr - CAL_TOAST_L1, l1, CAL_FONT, c1, bg);
       if (bar_w != 0xFFFFU) {
         if (fr >= CAL_TOAST_L2 + 4U && fr < CAL_TOAST_L2 + 14U)   /* green bar */
           LCD_LineFill(ln, (uint16_t)(x0 + CAL_PAD), bar_w, 0x07E0U);
       } else if (l2 && fr >= CAL_TOAST_L2 && fr < CAL_TOAST_L2 + CAL_CH_H) {
-        LCD_LineStr2x(ln, (uint16_t)(x0 + CAL_PAD), fr - CAL_TOAST_L2, l2, c2, bg);
+        (void)LCD_LineText(ln, (uint16_t)(x0 + CAL_PAD), fr - CAL_TOAST_L2, l2, CAL_FONT, c2, bg);
       }
     }
     uint16_t y = (uint16_t)(CAL_TOAST_Y + fr);
@@ -1270,20 +1304,31 @@ static void run_section(uint8_t sect_idx)
       } else if (it->type == CAL_T_BACK) {
         return;
       } else if (it->type == CAL_T_ACTION) {
-        if (sect_idx == 0U && cursor == 1U) gps_cal_run();
-        if (sect_idx == 0U && cursor == 2U) apply_xtal();
-        if (sect_idx == 1U && cursor == 2U) auto_iq_cal();
-        if (sect_idx == 2U && cursor == 4U) txiq_test_run();
-        if (sect_idx == 2U && cursor == 5U) save_txiq_band();
-        if (sect_idx == 3U && cursor == 2U) auto_dc_cal();
-        if (sect_idx == 5U && cursor == 2U) auto_smeter_zero();
-        if (sect_idx == 5U && cursor == 3U) auto_noise_floor();
-        if (sect_idx == 5U && cursor == 4U) auto_agc_ref();
-        if (sect_idx == 7U && cursor == 4U) auto_band_noise_floor();
-        if (sect_idx == 7U && cursor == 5U) save_band_cal();
-        if (sect_idx == 8U && cursor == 2U) swr_cal_open();
-        if (sect_idx == 8U && cursor == 3U) swr_cal_load();
-        if (sect_idx == 8U && cursor == 4U) save_swr_band();
+        if (sect_idx == SEC_FREQ  && cursor == 1U) gps_cal_run();
+        if (sect_idx == SEC_FREQ  && cursor == 2U) apply_xtal();
+        if (sect_idx == SEC_IQ    && cursor == 2U) auto_iq_cal();
+        if (sect_idx == SEC_TXIQ  && cursor == 4U) txiq_test_run();
+        if (sect_idx == SEC_TXIQ  && cursor == 5U) save_txiq_band();
+        if (sect_idx == SEC_DC    && cursor == 2U) auto_dc_cal();
+        if (sect_idx == SEC_RF    && cursor == 2U) auto_smeter_zero();
+        if (sect_idx == SEC_RF    && cursor == 3U) auto_noise_floor();
+        if (sect_idx == SEC_RF    && cursor == 4U) auto_agc_ref();
+        if (sect_idx == SEC_BAND  && cursor == 4U) auto_band_noise_floor();
+        if (sect_idx == SEC_BAND  && cursor == 5U) save_band_cal();
+        if (sect_idx == SEC_SWR   && cursor == 2U) swr_cal_open();
+        if (sect_idx == SEC_SWR   && cursor == 3U) swr_cal_load();
+        if (sect_idx == SEC_SWR   && cursor == 4U) save_swr_band();
+        if (sect_idx == SEC_PA_BIAS && cursor == 4U) {
+          s_post_action = CAL_POST_IDQ_MONITOR;
+          return;                       /* cal_run_inner saves + exits */
+        }
+        if (sect_idx == SEC_PA_BIAS && cursor == 5U) {
+          if (v_bias_src == (int32_t)PA_BIAS_SRC_DAC) {
+            s_post_action = CAL_POST_BIAS_CAL;
+            return;
+          }
+          render_cal_result("Bias Calibration:", "Set Bias Source = DAC");
+        }
         /* Actions block for seconds (measure + toast): drop any key press
          * or knob turn made during that time. */
         Key_Sync(&k_enc); Key_Sync(&k_f1); Key_Sync(&k_f2); Key_Sync(&k_f4);
@@ -1340,26 +1385,61 @@ static void render_toplevel(uint8_t cursor, uint8_t scroll)
 }
 
 /* ── Cal_Run ────────────────────────────────────────────────────────────── */
+/* Params → working storage (entry, Load Settings, Reset Default) */
+static void load_working(const Cal_Params_t *p)
+{
+  v_xtal_ppb   = p->xtal_ppb;
+  xtal_sync_ppm_display();
+  v_iq_gain    = (int32_t)p->iq_gain;
+  v_iq_phase   = (int32_t)p->iq_phase;
+  v_dc_i       = p->dc_i_offset;
+  v_dc_q       = p->dc_q_offset;
+  v_audio_gain = (int32_t)p->audio_gain_db;
+  v_mic_gain   = (int32_t)p->mic_gain;
+  v_smeter_off = (int32_t)p->smeter_offset_db;
+  v_lo_offset  = (int32_t)p->lo_offset_hz;
+  v_pa_idx     = pa_watts_to_idx(p->pa_watts);
+  v_oc_idx     = (p->pa_oc_limit_idx >= 10U && p->pa_oc_limit_idx <= 200U)
+                 ? (int32_t)p->pa_oc_limit_idx : (int32_t)PA_OC_LIMIT_DEFAULT_IDX;
+  v_pwr_scale  = (p->pwr_scale >= 50U && p->pwr_scale <= 200U)
+                 ? (int32_t)p->pwr_scale : 100;
+  v_bias_src   = (p->pa_bias_src == (uint8_t)PA_BIAS_SRC_DAC)
+                 ? (int32_t)PA_BIAS_SRC_DAC : (int32_t)PA_BIAS_SRC_FIXED;
+  v_bias1      = (p->pa_bias1 <= 200U) ? (int32_t)p->pa_bias1 : 0;
+  v_bias2      = (p->pa_bias2 <= 200U) ? (int32_t)p->pa_bias2 : 0;
+  v_idq_ma     = (p->pa_idq_ma >= 50U && p->pa_idq_ma <= 2000U)
+                 ? (int32_t)p->pa_idq_ma : 500;
+}
+
+/* Working storage → params (Save Settings, PA Bias tools) */
+static void commit_working(Cal_Params_t *p)
+{
+  xtal_reconcile();
+  p->xtal_ppb        = v_xtal_ppb;
+  p->iq_gain         = (int16_t)v_iq_gain;
+  p->iq_phase        = (int16_t)v_iq_phase;
+  p->dc_i_offset     = v_dc_i;
+  p->dc_q_offset     = v_dc_q;
+  p->audio_gain_db   = (int16_t)v_audio_gain;
+  p->mic_gain        = (int16_t)v_mic_gain;
+  p->smeter_offset_db= (int16_t)v_smeter_off;
+  p->lo_offset_hz    = (uint32_t)v_lo_offset;
+  p->pa_watts        = pa_idx_to_watts(v_pa_idx);
+  p->pa_oc_limit_idx = (uint8_t)v_oc_idx;
+  p->pwr_scale       = (uint8_t)v_pwr_scale;
+  p->pa_bias_src     = (uint8_t)v_bias_src;
+  p->pa_bias1        = (uint8_t)v_bias1;
+  p->pa_bias2        = (uint8_t)v_bias2;
+  p->pa_idq_ma       = (uint16_t)v_idq_ma;
+}
+
 static bool cal_run_inner(Cal_Params_t *params, DSP_State_t *dsp)
 {
   s_dsp = dsp;   /* expose to all auto-cal routines */
 
-  /* Copy params into working storage */
-  v_xtal_ppb   = params->xtal_ppb;
-  xtal_sync_ppm_display();
-  v_iq_gain    = (int32_t)params->iq_gain;
-  v_iq_phase   = (int32_t)params->iq_phase;
-  v_dc_i       = params->dc_i_offset;
-  v_dc_q       = params->dc_q_offset;
-  v_audio_gain = (int32_t)params->audio_gain_db;
-  v_mic_gain   = (int32_t)params->mic_gain;
-  v_smeter_off = (int32_t)params->smeter_offset_db;
-  v_lo_offset  = (int32_t)params->lo_offset_hz;
-  v_pa_idx     = pa_watts_to_idx(params->pa_watts);
-  v_oc_idx     = (params->pa_oc_limit_idx >= 10U && params->pa_oc_limit_idx <= 200U)
-                 ? (int32_t)params->pa_oc_limit_idx : (int32_t)PA_OC_LIMIT_DEFAULT_IDX;
-  v_pwr_scale  = (params->pwr_scale >= 50U && params->pwr_scale <= 200U)
-                 ? (int32_t)params->pwr_scale : 100;
+  load_working(params);
+  params->post_action = CAL_POST_NONE;
+  s_post_action       = CAL_POST_NONE;
 
   uint8_t cursor = 0U;
   uint8_t scroll = 0U;
@@ -1392,7 +1472,7 @@ static bool cal_run_inner(Cal_Params_t *params, DSP_State_t *dsp)
       const TopItem_t *it = &s_top[cursor];
 
       if (it->kind == TOP_SECT) {
-        if (cursor == 2U) {
+        if (cursor == SEC_TXIQ) {
           /* TX IQ is per band too: load the current band's pair */
           uint8_t bi = g_sdr.band_idx;
           v_txiq_gain  = (int32_t)g_tx_iq_cal[bi].gain_millis;
@@ -1402,7 +1482,7 @@ static bool cal_run_inner(Cal_Params_t *params, DSP_State_t *dsp)
           snprintf(s_txiq_title, sizeof(s_txiq_title),
                    "TX IQ [%s]", BPF_BandName(bi));
         }
-        if (cursor == 7U) {
+        if (cursor == SEC_BAND) {
           /* Load current band's cal into working vars and update section title */
           uint8_t bi = g_sdr.band_idx;
           v_band_rx_gain   = (int32_t)g_band_cal[bi].rx_gain_trim;
@@ -1411,9 +1491,9 @@ static bool cal_run_inner(Cal_Params_t *params, DSP_State_t *dsp)
           v_band_swr_scale = (int32_t)g_band_cal[bi].swr_scale;
           snprintf(s_band_cal_title, sizeof(s_band_cal_title),
                    "Band Cal [%s]", BPF_BandName(bi));
-          s_sections[7U].title = s_band_cal_title;
+          s_sections[SEC_BAND].title = s_band_cal_title;
         }
-        if (cursor == 8U) {
+        if (cursor == SEC_SWR) {
           /* SWR coupler cal is per band: load the current band's pair */
           uint8_t bi = g_sdr.band_idx;
           int16_t l  = g_swr_cal[bi].leak_x1e4;
@@ -1426,7 +1506,14 @@ static bool cal_run_inner(Cal_Params_t *params, DSP_State_t *dsp)
         run_section((uint8_t)cursor);
         /* Test Carrier leaves the working carrier trim on the pins — drop
          * it back to the saved band value (no-op if it was saved). */
-        if (cursor == 2U) TxDcTrim_FollowBand(g_sdr.band_idx);
+        if (cursor == SEC_TXIQ) TxDcTrim_FollowBand(g_sdr.band_idx);
+        /* PA Current Monitor / Bias Calibration: keep what was edited
+         * (they use the new Bias Source/levels/target) and hand off. */
+        if (s_post_action != CAL_POST_NONE) {
+          commit_working(params);
+          params->post_action = s_post_action;
+          return true;
+        }
         /* F4/BACK that closed the section is likely still held — swallow it
          * so it does not re-fire here and exit the whole Cal menu. */
         Key_Sync(&k_enc); Key_Sync(&k_f4);
@@ -1434,68 +1521,22 @@ static bool cal_run_inner(Cal_Params_t *params, DSP_State_t *dsp)
         render_toplevel(cursor, scroll);
 
       } else if (it->kind == TOP_SAVE) {
-        xtal_reconcile();
-        params->xtal_ppb        = v_xtal_ppb;
-        params->iq_gain         = (int16_t)v_iq_gain;
-        params->iq_phase        = (int16_t)v_iq_phase;
-        params->dc_i_offset     = v_dc_i;
-        params->dc_q_offset     = v_dc_q;
-        params->audio_gain_db   = (int16_t)v_audio_gain;
-        params->mic_gain        = (int16_t)v_mic_gain;
-        params->smeter_offset_db= (int16_t)v_smeter_off;
-        params->lo_offset_hz    = (uint32_t)v_lo_offset;
-        params->pa_watts        = pa_idx_to_watts(v_pa_idx);
-        params->pa_oc_limit_idx = (uint8_t)v_oc_idx;
-        params->pwr_scale       = (uint8_t)v_pwr_scale;
+        commit_working(params);
         return true;
 
       } else if (it->kind == TOP_LOAD) {
         /* Restore caller-supplied values (reload from flash is caller's job) */
-        v_xtal_ppb   = params->xtal_ppb;
-        xtal_sync_ppm_display();
-        v_iq_gain    = (int32_t)params->iq_gain;
-        v_iq_phase   = (int32_t)params->iq_phase;
-        v_dc_i       = params->dc_i_offset;
-        v_dc_q       = params->dc_q_offset;
-        v_audio_gain = (int32_t)params->audio_gain_db;
-        v_mic_gain   = (int32_t)params->mic_gain;
-        v_smeter_off = (int32_t)params->smeter_offset_db;
-        v_lo_offset  = (int32_t)params->lo_offset_hz;
-        v_pa_idx     = pa_watts_to_idx(params->pa_watts);
-        v_oc_idx     = (params->pa_oc_limit_idx >= 10U && params->pa_oc_limit_idx <= 200U)
-                 ? (int32_t)params->pa_oc_limit_idx : (int32_t)PA_OC_LIMIT_DEFAULT_IDX;
-        v_pwr_scale  = (params->pwr_scale >= 50U && params->pwr_scale <= 200U)
-                 ? (int32_t)params->pwr_scale : 100;
+        load_working(params);
         render_toplevel(cursor, scroll);
 
       } else if (it->kind == TOP_RESET) {
         Cal_Params_t def = CAL_PARAMS_DEFAULT;
-        params->xtal_ppb         = def.xtal_ppb;
-        params->iq_gain          = def.iq_gain;
-        params->iq_phase         = def.iq_phase;
-        params->dc_i_offset      = def.dc_i_offset;
-        params->dc_q_offset      = def.dc_q_offset;
-        params->audio_gain_db    = def.audio_gain_db;
-        params->mic_gain         = def.mic_gain;
-        params->smeter_offset_db = def.smeter_offset_db;
-        params->lo_offset_hz     = def.lo_offset_hz;
-        params->pa_watts         = def.pa_watts;
-        params->pa_oc_limit_idx  = def.pa_oc_limit_idx;
-        params->pwr_scale        = def.pwr_scale;
+        /* Bias Source is the PA board build (trimmer vs MCP4822), not a
+         * calibration value — keep it; levels go to 0 (lowest Idq). */
+        def.pa_bias_src = params->pa_bias_src;
+        *params = def;
         /* Sync working vars so UI reflects reset values on any re-entry */
-        v_xtal_ppb   = def.xtal_ppb;
-        xtal_sync_ppm_display();
-        v_iq_gain    = (int32_t)def.iq_gain;
-        v_iq_phase   = (int32_t)def.iq_phase;
-        v_dc_i       = def.dc_i_offset;
-        v_dc_q       = def.dc_q_offset;
-        v_audio_gain = (int32_t)def.audio_gain_db;
-        v_mic_gain   = (int32_t)def.mic_gain;
-        v_smeter_off = (int32_t)def.smeter_offset_db;
-        v_lo_offset  = (int32_t)def.lo_offset_hz;
-        v_pa_idx     = pa_watts_to_idx(def.pa_watts);
-        v_oc_idx     = (int32_t)def.pa_oc_limit_idx;
-        v_pwr_scale  = (int32_t)def.pwr_scale;
+        load_working(&def);
         /* Reset all per-band cal to defaults and save immediately */
         for (uint8_t bi = 0U; bi < BAND_COUNT; bi++) {
           g_band_cal[bi].rx_gain_trim    = 0;

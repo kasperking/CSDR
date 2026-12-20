@@ -20,8 +20,8 @@ from flash_tool import (
     MAX_PAGE, SECTOR_SIZE, BLOCK64_SIZE,
     FLASH_ADDR_LOGO, FLASH_ADDR_LOGO_END, LOGO_W, LOGO_H,
     FLASH_ADDR_FREE, regions_touched,
-    FLASH_ADDR_FONT_DATA, FLASH_ADDR_FFT_TWIDDLE, FLASH_ADDR_FFT_BITREV,
-    FONT_BLOB_SIZE, FFT_TWIDDLE_SIZE, FFT_BITREV_SIZE, ASSETS_TOTAL_SIZE,
+    FLASH_ADDR_FFT_TWIDDLE, FLASH_ADDR_FFT_BITREV,
+    FFT_TWIDDLE_SIZE, FFT_BITREV_SIZE, ASSETS_TOTAL_SIZE,
 )
 
 try:
@@ -106,29 +106,14 @@ class GUIFlashTool(FlashTool):
             # Simplest: call parent write_assets which calls our overridden
             # erase_range/write_binary (already scoped), but progress resets
             # per-asset.  Instead, do it manually here.
-            lcd_path    = os.path.join(source_dir, "BSP", "Src", "lcd_render.c")
             tables_path = os.path.join(
                 source_dir, "Middlewares", "ST", "ARM", "DSP",
                 "Src", "arm_common_tables.c")
 
-            for path in (lcd_path, tables_path):
-                if not os.path.isfile(path):
-                    raise FileNotFoundError(f"Source file not found: {path}")
+            if not os.path.isfile(tables_path):
+                raise FileNotFoundError(f"Source file not found: {tables_path}")
 
-            # Parse
-            _asset_log("Parsing fonts ...")
-            with open(lcd_path, encoding="utf-8") as fh:
-                lcd_src = fh.read()
-            f6x8  = self._parse_uint8_body(
-                self._extract_array_body(lcd_src, "uint8_t",  "s_f6x8"))
-            f5x8  = self._parse_uint8_body(
-                self._extract_array_body(lcd_src, "uint8_t",  "s_f5x8"))
-            f8x10 = self._parse_uint16_body(
-                self._extract_array_body(lcd_src, "uint16_t", "s_f8x10"))
-            font_blob = f6x8 + f5x8 + f8x10
-            _asset_log(f"  Font blob: {len(font_blob)} B "
-                       f"(6x8={len(f6x8)}, 5x8={len(f5x8)}, 8x10={len(f8x10)})")
-
+            # Parse (fonts are compiled into the firmware — FFT tables only)
             _asset_log("Parsing FFT tables ...")
             with open(tables_path, encoding="utf-8") as fh:
                 tables_src = fh.read()
@@ -142,7 +127,6 @@ class GUIFlashTool(FlashTool):
 
             # Program each asset, advancing the cumulative progress offset
             for label, addr, data in [
-                ("fonts",       FLASH_ADDR_FONT_DATA,   font_blob),
                 ("FFT twiddle", FLASH_ADDR_FFT_TWIDDLE,  twiddle),
                 ("FFT bitrev",  FLASH_ADDR_FFT_BITREV,   bitrev),
             ]:
@@ -470,8 +454,7 @@ class App(tk.Tk):
                    command=self._browse_asset_dir
                    ).grid(row=0, column=2)
 
-        hint = ("Reads BSP/Src/lcd_render.c  and  "
-                "Middlewares/ST/ARM/DSP/Src/arm_common_tables.c")
+        hint = "Reads Middlewares/ST/ARM/DSP/Src/arm_common_tables.c"
         ttk.Label(src_frame, text=hint, foreground="#666666",
                   font=("TkDefaultFont", 8)).grid(
             row=1, column=0, columnspan=3, sticky="w", pady=(4, 0))
@@ -482,10 +465,6 @@ class App(tk.Tk):
         info_frame.pack(fill="x", pady=(0, 8))
 
         assets_info = [
-            ("Font bitmaps",
-             "Font6x8 + Font5x8 + Font8x10",
-             f"0x{FLASH_ADDR_FONT_DATA:06X}",
-             f"{FONT_BLOB_SIZE} B"),
             ("FFT twiddle",
              "twiddleCoef_512[1024] float32",
              f"0x{FLASH_ADDR_FFT_TWIDDLE:06X}",

@@ -700,7 +700,6 @@ void CSDR_Init(void)
      * survives Factory Reset).  Blank/invalid sector → locked, no history. */
     TxUnlock_Init(&g_flash);
   }
-  LCD_Render_Init();
   SDR_UI_Init();
 
   /* Boot splash — logo ảnh từ SPI flash nếu có (flash_tool.py logo-upload),
@@ -1215,62 +1214,33 @@ static void csdr_draw_hw_fault_warning(void)
   if (clen > 0U) components[clen - 1U] = '\0';
 
   static uint16_t s_ln[LCD_W];
-  /* Raw RGB565 — LCD_LineStr/LCD_LineFill apply SWAP16 internally.
+  /* Raw RGB565 — LCD_LineText/LCD_LineFill apply SWAP16 internally.
    * Do NOT pre-wrap with SWAP16 here; double-SWAP produces wrong colours. */
   const uint16_t FG1 = 0xF800U;   /* red      */
   const uint16_t FG2 = 0xF040U;   /* dark red */
   const uint16_t BG  = 0x0000U;
 
-  const char *line1 = "! HARDWARE NOT FOUND";
-  const char *line2 = components;
-  const char *line3 = "TRY REBOOT TO FIX";
-  const char *line4 = "IF NOT DONE CHECK HARDWARE";
+  const struct { const char *s; const AAFont_t *f; uint16_t fg; } ln[4] = {
+    { "! HARDWARE NOT FOUND",       &AA_Med,    FG1 },
+    { components,                   &AA_SmallB, FG2 },
+    { "TRY REBOOT TO FIX",          &AA_Small,  UI_STATUS_LBL },
+    { "IF NOT DONE CHECK HARDWARE", &AA_Small,  UI_STATUS_LBL },
+  };
+  uint16_t total_h = 0U;
+  for (uint8_t i = 0U; i < 4U; i++) total_h = (uint16_t)(total_h + ln[i].f->height + (i ? 4U : 0U));
+  uint16_t y = (uint16_t)(SPEC_Y + (SPEC_H + WF_H - total_h) / 2U);
 
-  uint16_t tw1 = (uint16_t)(strlen(line1) * Font6x8.width);
-  uint16_t tw2 = (uint16_t)(strlen(line2) * Font5x8.width);
-  uint16_t tw3 = (uint16_t)(strlen(line3) * Font5x8.width);
-  uint16_t tw4 = (uint16_t)(strlen(line4) * Font5x8.width);
-  uint16_t x1  = tw1 < SPEC_W ? (uint16_t)((SPEC_W - tw1) / 2U) : 0U;
-  uint16_t x2  = tw2 < SPEC_W ? (uint16_t)((SPEC_W - tw2) / 2U) : 0U;
-  uint16_t x3  = tw3 < SPEC_W ? (uint16_t)((SPEC_W - tw3) / 2U) : 0U;
-  uint16_t x4  = tw4 < SPEC_W ? (uint16_t)((SPEC_W - tw4) / 2U) : 0U;
-
-  uint16_t total_h = Font6x8.height + 4U
-                   + Font5x8.height + 4U
-                   + Font5x8.height + 4U
-                   + Font5x8.height;
-  uint16_t y0 = (uint16_t)(SPEC_Y + (SPEC_H + WF_H - total_h) / 2U);
-  uint16_t y1 = y0 + Font6x8.height + 4U;
-  uint16_t y2 = y1 + Font5x8.height + 4U;
-  uint16_t y3 = y2 + Font5x8.height + 4U;
-
-  for (uint16_t r = 0U; r < Font6x8.height; r++) {
-    LCD_LineFill(s_ln, 0U, SPEC_W, BG);
-    LCD_LineStr(s_ln, x1, r, line1, &Font6x8, FG1, BG);
-    LCD_PushWindow(SPEC_X, y0 + r,
-                   (uint16_t)(SPEC_X + SPEC_W - 1U), y0 + r,
-                   s_ln, SPEC_W);
-  }
-  for (uint16_t r = 0U; r < Font5x8.height; r++) {
-    LCD_LineFill(s_ln, 0U, SPEC_W, BG);
-    LCD_LineStr(s_ln, x2, r, line2, &Font5x8, FG2, BG);
-    LCD_PushWindow(SPEC_X, y1 + r,
-                   (uint16_t)(SPEC_X + SPEC_W - 1U), y1 + r,
-                   s_ln, SPEC_W);
-  }
-  for (uint16_t r = 0U; r < Font5x8.height; r++) {
-    LCD_LineFill(s_ln, 0U, SPEC_W, BG);
-    LCD_LineStr(s_ln, x3, r, line3, &Font5x8, UI_STATUS_LBL, BG);
-    LCD_PushWindow(SPEC_X, y2 + r,
-                   (uint16_t)(SPEC_X + SPEC_W - 1U), y2 + r,
-                   s_ln, SPEC_W);
-  }
-  for (uint16_t r = 0U; r < Font5x8.height; r++) {
-    LCD_LineFill(s_ln, 0U, SPEC_W, BG);
-    LCD_LineStr(s_ln, x4, r, line4, &Font5x8, UI_STATUS_LBL, BG);
-    LCD_PushWindow(SPEC_X, y3 + r,
-                   (uint16_t)(SPEC_X + SPEC_W - 1U), y3 + r,
-                   s_ln, SPEC_W);
+  for (uint8_t i = 0U; i < 4U; i++) {
+    uint16_t tw = LCD_TextWidth(ln[i].s, ln[i].f);
+    uint16_t x  = tw < SPEC_W ? (uint16_t)((SPEC_W - tw) / 2U) : 0U;
+    for (uint16_t r = 0U; r < ln[i].f->height; r++) {
+      LCD_LineFill(s_ln, 0U, SPEC_W, BG);
+      LCD_LineText(s_ln, x, r, ln[i].s, ln[i].f, ln[i].fg, BG);
+      LCD_PushWindow(SPEC_X, (uint16_t)(y + r),
+                     (uint16_t)(SPEC_X + SPEC_W - 1U), (uint16_t)(y + r),
+                     s_ln, SPEC_W);
+    }
+    y = (uint16_t)(y + ln[i].f->height + 4U);
   }
 }
 
@@ -1317,26 +1287,27 @@ void CSDR_PrepareShutdown(void)
   const uint16_t BG  = 0x0000U;
 
   const char *title = "POWERING OFF";
-  uint16_t tw = (uint16_t)(strlen(title) * Font6x8.width);
+  const AAFont_t *F = &AA_Med;
+  uint16_t tw = LCD_TextWidth(title, F);
   uint16_t x0 = tw < LCD_W ? (uint16_t)((LCD_W - tw) / 2U) : 0U;
 
-  uint16_t total_h = Font6x8.height + 8U + Font6x8.height;
+  uint16_t total_h = (uint16_t)(F->height + 8U + F->height);
   uint16_t y0 = (uint16_t)((LCD_H - total_h) / 2U);
-  uint16_t y1 = y0 + Font6x8.height + 8U;
+  uint16_t y1 = (uint16_t)(y0 + F->height + 8U);
 
-  for (uint16_t r = 0U; r < Font6x8.height; r++) {
+  for (uint16_t r = 0U; r < F->height; r++) {
     LCD_LineFill(s_ln, 0U, LCD_W, BG);
-    LCD_LineStr(s_ln, x0, r, title, &Font6x8, FG, BG);
+    LCD_LineText(s_ln, x0, r, title, F, FG, BG);
     LCD_PushWindow(0U, y0 + r, (uint16_t)(LCD_W - 1U), y0 + r, s_ln, LCD_W);
   }
 
   static const char *const dots[] = { "...", "..", "." };
   for (uint8_t i = 0U; i < 3U; i++) {
-    uint16_t dw = (uint16_t)(strlen(dots[i]) * Font6x8.width);
+    uint16_t dw = LCD_TextWidth(dots[i], F);
     uint16_t xd = dw < LCD_W ? (uint16_t)((LCD_W - dw) / 2U) : 0U;
-    for (uint16_t r = 0U; r < Font6x8.height; r++) {
+    for (uint16_t r = 0U; r < F->height; r++) {
       LCD_LineFill(s_ln, 0U, LCD_W, BG);
-      LCD_LineStr(s_ln, xd, r, dots[i], &Font6x8, DIM, BG);
+      LCD_LineText(s_ln, xd, r, dots[i], F, DIM, BG);
       LCD_PushWindow(0U, y1 + r, (uint16_t)(LCD_W - 1U), y1 + r, s_ln, LCD_W);
     }
     HAL_Delay(270U);
@@ -1474,6 +1445,86 @@ static void csdr_ft8_app_launch(void)
    * restores the rest against the caches the app already invalidated. */
   SDR_UI_DrawFrame(CSDR_AUDIO_SAMPLE_RATE, DSP_FFT_SIZE);
   SDR_UI_RedrawFooter();
+}
+
+/* System → Calibration (menu ACTION, dispatched from both the ENC and the F3
+ * path).  Runs the blocking cal.c screen, applies + persists on Save, and
+ * then starts a PA Bias tool picked inside it (PA Current Monitor / Bias
+ * Calibration run non-blocking in CSDR_Loop, so Cal hands them back here). */
+static void csdr_run_calibration(void)
+{
+  Cal_Params_t cp = {
+    .xtal_ppb        = g_sdr.xtal_ppb,
+    .iq_gain         = g_sdr.iq_gain,
+    .iq_phase        = g_sdr.iq_phase,
+    .dc_i_offset     = g_sdr.dc_i_offset,
+    .dc_q_offset     = g_sdr.dc_q_offset,
+    .audio_gain_db   = g_sdr.audio_gain_db,
+    .mic_gain        = g_sdr.mic_gain,
+    .smeter_offset_db= g_sdr.smeter_offset_db,
+    .lo_offset_hz    = g_sdr.lo_offset_hz,
+    .pa_watts        = g_sdr.pa_watts,
+    .pa_oc_limit_idx = g_sdr.pa_oc_limit_idx,
+    .pwr_scale       = g_sdr.pwr_scale,
+    .pa_bias_src     = g_sdr.pa_bias_src,
+    .pa_bias1        = g_sdr.pa_bias1,
+    .pa_bias2        = g_sdr.pa_bias2,
+    .pa_idq_ma       = g_sdr.pa_idq_ma,
+  };
+  csdr_marker_recenter();  /* full-screen overlay: LO must sit at freq_hz */
+  if (Cal_Run(&cp, &g_dsp)) {
+    g_sdr.xtal_ppb        = cp.xtal_ppb;
+    g_sdr.iq_gain         = cp.iq_gain;
+    g_sdr.iq_phase        = cp.iq_phase;
+    g_sdr.dc_i_offset     = cp.dc_i_offset;
+    g_sdr.dc_q_offset     = cp.dc_q_offset;
+    g_sdr.audio_gain_db   = cp.audio_gain_db;
+    g_sdr.mic_gain        = cp.mic_gain;
+    g_sdr.smeter_offset_db= cp.smeter_offset_db;
+    g_sdr.lo_offset_hz    = cp.lo_offset_hz;
+    g_sdr.pa_watts        = cp.pa_watts;
+    g_sdr.pa_oc_limit_idx = cp.pa_oc_limit_idx;
+    g_sdr.pwr_scale       = cp.pwr_scale;
+    { float _lim = (float)cp.pa_oc_limit_idx * 0.1f;
+      PA_OC_SetCurrentLimit(_lim);
+      g_pa_cfg.current_warn_a = _lim * 0.75f;
+      g_pa_cfg.current_trip_a = _lim * 0.90f; }
+    /* PA bias: Configure only on change (it re-targets the DAC ramp) */
+    if (cp.pa_bias_src != g_sdr.pa_bias_src || cp.pa_bias1 != g_sdr.pa_bias1 ||
+        cp.pa_bias2 != g_sdr.pa_bias2) {
+      g_sdr.pa_bias_src = cp.pa_bias_src;
+      g_sdr.pa_bias1    = cp.pa_bias1;
+      g_sdr.pa_bias2    = cp.pa_bias2;
+      PA_Bias_Configure(g_sdr.pa_bias_src, g_sdr.pa_bias1, g_sdr.pa_bias2);
+    }
+    g_sdr.pa_idq_ma = cp.pa_idq_ma;
+    DSP_SetIQCorr(&g_dsp, g_sdr.iq_gain, g_sdr.iq_phase);
+    DSP_SetDCOffset(&g_dsp, g_sdr.dc_i_offset, g_sdr.dc_q_offset);
+    DSP_SetFrequency(&g_dsp, CSDR_RxLoOffset(), CSDR_AUDIO_SAMPLE_RATE);
+    if (g_sdr.si5351_ok) {
+      SI5351_SetCorrection(&g_si5351, g_sdr.xtal_ppb);
+      SI5351_SetQSDFrequency(&g_si5351, g_sdr.freq_hz + CSDR_RxLoOffset());
+    }
+    csdr_save_settings();
+
+    if (cp.post_action == CAL_POST_IDQ_MONITOR) {
+      PA_IdqView_Open();
+    } else if (cp.post_action == CAL_POST_BIAS_CAL) {
+      if (PA_BiasCal_Start(g_sdr.pa_idq_ma))
+        SDR_UI_DrawCWText("IDQ CAL RUNNING...");
+      else
+        SDR_UI_DrawCWText("IDQ CAL: NEED DAC MODE+INA226");
+    }
+  } else {
+    /* Cancelled — restore live DSP state from saved settings.
+     * GPS Cal/Apply có thể đã nạp correction thử → trả về giá trị lưu. */
+    DSP_SetIQCorr(&g_dsp, g_sdr.iq_gain, g_sdr.iq_phase);
+    DSP_SetDCOffset(&g_dsp, g_sdr.dc_i_offset, g_sdr.dc_q_offset);
+    if (g_sdr.si5351_ok) {
+      SI5351_SetCorrection(&g_si5351, g_sdr.xtal_ppb);
+      SI5351_SetQSDFrequency(&g_si5351, g_sdr.freq_hz + CSDR_RxLoOffset());
+    }
+  }
 }
 
 /* Public wrappers for full-screen apps (CSDR_Loop-equivalent context only) */
@@ -2536,7 +2587,8 @@ static void csdr_apply_zoom(uint8_t z)
 
 static void csdr_handle_encoder(void)
 {
-  /* PA Current Monitor owns the encoder: rotate = DRIVER/ALL, push = re-zero */
+  /* PA Current Monitor owns the encoder: rotate = DRIVER/ALL or the selected
+   * Bias 1/2 level, push = re-zero */
   if (PA_IdqView_IsOpen()) {
     int32_t n = Encoder_GetSteps(&g_encoder);
     if (n != 0) PA_IdqView_OnEncoder(n);
@@ -2610,68 +2662,12 @@ static void csdr_handle_encoder(void)
         Menu_Toggle(&g_menu);
         g_sdr.display_dirty |= DIRTY_ALL;
         if (strcmp(name, "Calibration") == 0) {
-          Cal_Params_t cp = {
-            .xtal_ppb        = g_sdr.xtal_ppb,
-            .iq_gain         = g_sdr.iq_gain,
-            .iq_phase        = g_sdr.iq_phase,
-            .dc_i_offset     = g_sdr.dc_i_offset,
-            .dc_q_offset     = g_sdr.dc_q_offset,
-            .audio_gain_db   = g_sdr.audio_gain_db,
-            .mic_gain        = g_sdr.mic_gain,
-            .smeter_offset_db= g_sdr.smeter_offset_db,
-            .lo_offset_hz    = g_sdr.lo_offset_hz,
-            .pa_watts        = g_sdr.pa_watts,
-            .pa_oc_limit_idx = g_sdr.pa_oc_limit_idx,
-            .pwr_scale       = g_sdr.pwr_scale,
-          };
-          csdr_marker_recenter();  /* full-screen overlay: LO must sit at freq_hz */
-          if (Cal_Run(&cp, &g_dsp)) {
-            g_sdr.xtal_ppb        = cp.xtal_ppb;
-            g_sdr.iq_gain         = cp.iq_gain;
-            g_sdr.iq_phase        = cp.iq_phase;
-            g_sdr.dc_i_offset     = cp.dc_i_offset;
-            g_sdr.dc_q_offset     = cp.dc_q_offset;
-            g_sdr.audio_gain_db   = cp.audio_gain_db;
-            g_sdr.mic_gain        = cp.mic_gain;
-            g_sdr.smeter_offset_db= cp.smeter_offset_db;
-            g_sdr.lo_offset_hz    = cp.lo_offset_hz;
-            g_sdr.pa_watts        = cp.pa_watts;
-            g_sdr.pa_oc_limit_idx = cp.pa_oc_limit_idx;
-            g_sdr.pwr_scale       = cp.pwr_scale;
-            { float _lim = (float)cp.pa_oc_limit_idx * 0.1f;
-              PA_OC_SetCurrentLimit(_lim);
-              g_pa_cfg.current_warn_a = _lim * 0.75f;
-              g_pa_cfg.current_trip_a = _lim * 0.90f; }
-            DSP_SetIQCorr(&g_dsp, g_sdr.iq_gain, g_sdr.iq_phase);
-            DSP_SetDCOffset(&g_dsp, g_sdr.dc_i_offset, g_sdr.dc_q_offset);
-            DSP_SetFrequency(&g_dsp, CSDR_RxLoOffset(), CSDR_AUDIO_SAMPLE_RATE);
-            if (g_sdr.si5351_ok) {
-              SI5351_SetCorrection(&g_si5351, g_sdr.xtal_ppb);
-              SI5351_SetQSDFrequency(&g_si5351, g_sdr.freq_hz + CSDR_RxLoOffset());
-            }
-            csdr_save_settings();
-          } else {
-            /* Cancelled — restore live DSP state from saved settings.
-             * GPS Cal/Apply có thể đã nạp correction thử → trả về giá trị lưu. */
-            DSP_SetIQCorr(&g_dsp, g_sdr.iq_gain, g_sdr.iq_phase);
-            DSP_SetDCOffset(&g_dsp, g_sdr.dc_i_offset, g_sdr.dc_q_offset);
-            if (g_sdr.si5351_ok) {
-              SI5351_SetCorrection(&g_si5351, g_sdr.xtal_ppb);
-              SI5351_SetQSDFrequency(&g_si5351, g_sdr.freq_hz + CSDR_RxLoOffset());
-            }
-          }
+          csdr_run_calibration();
         } else if (strcmp(name, "SWR Scan") == 0) {
           csdr_marker_recenter();  /* scan retunes + restores LO to freq_hz */
           SWR_Scan_Run();
         } else if (strcmp(name, "FT8") == 0) {
           csdr_ft8_app_launch();
-        } else if (strcmp(name, "PA Current Monitor") == 0) {
-          PA_IdqView_Open();
-        } else if (strcmp(name, "Bias Calibration") == 0) {
-          if (PA_BiasCal_Start(g_sdr.pa_idq_ma))
-            SDR_UI_DrawCWText("IDQ CAL RUNNING...");
-          else
-            SDR_UI_DrawCWText("IDQ CAL: NEED DAC MODE+INA226");
         } else if (strcmp(name, "Tune Now") == 0) {
           /* Keys a low-power carrier itself and runs asynchronously —
            * ATU_Poll drives it, the result lands via ATU_PollResult. */
@@ -2911,12 +2907,15 @@ static void csdr_handle_keys(void)
     if (!fn_allowed) csdr_fn_set(false);   /* TX / menu / overlay drops FN */
   }
 
-  /* PA Current Monitor (full-screen, keyed by itself): F3 = re-zero / TX
-   * again, F4 / MENU / PTT = exit.  Every other key is swallowed so nothing
+  /* PA Current Monitor (full-screen, keyed by itself): F1 = select field
+   * (MODE / BIAS 1 / BIAS 2), F2 = save bias, F3 = re-zero / TX again,
+   * F4 / MENU / PTT = exit.  Every other key is swallowed so nothing
    * (volume, band, PTT release) acts behind the screen. */
   if (PA_IdqView_IsOpen()) {
     csdr_fn_set(false);
     bool exit_req = Key_Press(&k_f4) | Key_Press(&k_menu) | Key_Press(&k_ptt);
+    if (Key_Press(&k_f1)) PA_IdqView_OnSelect();
+    if (Key_Press(&k_f2)) PA_IdqView_OnSave();
     if (Key_Press(&k_f3)) PA_IdqView_OnButton();
     Key_t *const all[] = { &k_menu, &k_f1, &k_f2, &k_f3, &k_f4,
                            &k_band, &k_mode, &k_ptt, &k_tune };
@@ -2985,8 +2984,6 @@ static void csdr_handle_keys(void)
         g_sdr.bc_mode,
         g_sdr.marker_track ? 1U : 0U,
         g_sdr.bass_db, g_sdr.treble_db,
-        g_sdr.pa_bias_src, g_sdr.pa_bias1, g_sdr.pa_bias2,
-        g_sdr.pa_idq_ma,
         menu_apply_cb);
     Menu_Toggle(&g_menu);
     if (!Menu_IsOpen(&g_menu)) g_sdr.display_dirty |= DIRTY_ALL;
@@ -3057,66 +3054,12 @@ static void csdr_handle_keys(void)
           Menu_Toggle(&g_menu);
           g_sdr.display_dirty |= DIRTY_ALL;
           if (strcmp(name, "Calibration") == 0) {
-            Cal_Params_t cp = {
-              .xtal_ppb        = g_sdr.xtal_ppb,
-              .iq_gain         = g_sdr.iq_gain,
-              .iq_phase        = g_sdr.iq_phase,
-              .dc_i_offset     = g_sdr.dc_i_offset,
-              .dc_q_offset     = g_sdr.dc_q_offset,
-              .audio_gain_db   = g_sdr.audio_gain_db,
-              .mic_gain        = g_sdr.mic_gain,
-              .smeter_offset_db= g_sdr.smeter_offset_db,
-              .lo_offset_hz    = g_sdr.lo_offset_hz,
-              .pa_watts        = g_sdr.pa_watts,
-              .pa_oc_limit_idx = g_sdr.pa_oc_limit_idx,
-              .pwr_scale       = g_sdr.pwr_scale,
-            };
-            csdr_marker_recenter();  /* full-screen overlay: LO must sit at freq_hz */
-            if (Cal_Run(&cp, &g_dsp)) {
-              g_sdr.xtal_ppb        = cp.xtal_ppb;
-              g_sdr.iq_gain         = cp.iq_gain;
-              g_sdr.iq_phase        = cp.iq_phase;
-              g_sdr.dc_i_offset     = cp.dc_i_offset;
-              g_sdr.dc_q_offset     = cp.dc_q_offset;
-              g_sdr.audio_gain_db   = cp.audio_gain_db;
-              g_sdr.mic_gain        = cp.mic_gain;
-              g_sdr.smeter_offset_db= cp.smeter_offset_db;
-              g_sdr.lo_offset_hz    = cp.lo_offset_hz;
-              g_sdr.pa_watts        = cp.pa_watts;
-              g_sdr.pa_oc_limit_idx = cp.pa_oc_limit_idx;
-              g_sdr.pwr_scale       = cp.pwr_scale;
-              { float _lim = (float)cp.pa_oc_limit_idx * 0.1f;
-                PA_OC_SetCurrentLimit(_lim);
-                g_pa_cfg.current_warn_a = _lim * 0.75f;
-                g_pa_cfg.current_trip_a = _lim * 0.90f; }
-              DSP_SetIQCorr(&g_dsp, g_sdr.iq_gain, g_sdr.iq_phase);
-              DSP_SetDCOffset(&g_dsp, g_sdr.dc_i_offset, g_sdr.dc_q_offset);
-              DSP_SetFrequency(&g_dsp, CSDR_RxLoOffset(), CSDR_AUDIO_SAMPLE_RATE);
-              if (g_sdr.si5351_ok) {
-                SI5351_SetCorrection(&g_si5351, g_sdr.xtal_ppb);
-                SI5351_SetQSDFrequency(&g_si5351, g_sdr.freq_hz + CSDR_RxLoOffset());
-              }
-              csdr_save_settings();
-            } else {
-              DSP_SetIQCorr(&g_dsp, g_sdr.iq_gain, g_sdr.iq_phase);
-              DSP_SetDCOffset(&g_dsp, g_sdr.dc_i_offset, g_sdr.dc_q_offset);
-              if (g_sdr.si5351_ok) {
-                SI5351_SetCorrection(&g_si5351, g_sdr.xtal_ppb);
-                SI5351_SetQSDFrequency(&g_si5351, g_sdr.freq_hz + CSDR_RxLoOffset());
-              }
-            }
+            csdr_run_calibration();
           } else if (strcmp(name, "SWR Scan") == 0) {
             csdr_marker_recenter();  /* scan retunes + restores LO to freq_hz */
             SWR_Scan_Run();
           } else if (strcmp(name, "FT8") == 0) {
             csdr_ft8_app_launch();
-          } else if (strcmp(name, "PA Current Monitor") == 0) {
-            PA_IdqView_Open();
-          } else if (strcmp(name, "Bias Calibration") == 0) {
-            if (PA_BiasCal_Start(g_sdr.pa_idq_ma))
-              SDR_UI_DrawCWText("IDQ CAL RUNNING...");
-            else
-              SDR_UI_DrawCWText("IDQ CAL: NEED DAC MODE+INA226");
           } else if (strcmp(name, "Tune Now") == 0) {
             /* Keys a low-power carrier itself and runs asynchronously —
              * ATU_Poll drives it, the result lands via ATU_PollResult. */
@@ -3494,7 +3437,6 @@ static void menu_apply_cb(void)
   uint8_t nb_level, nr_level, nr, bc, marker_trk;
   bool ext_pa; uint8_t ext_pa_dly, ext_pa_drv;
   int8_t bass_db, treble_db;
-  uint8_t bias_src, bias1, bias2; uint16_t idq_ma;
   Menu_SaveToSDR(&g_menu, &agc_speed, &nb, &nr, &rit,
                   &vol, &mic, &digi, &sq, &step, &bw, &att, &band, &mode, &usb, &zoom,
                   &ext_alc, &rfpwr, &ext_pa, &ext_pa_dly, &ext_pa_drv,
@@ -3504,8 +3446,7 @@ static void menu_apply_cb(void)
                   &cw_pitch, &cw_wpm, &keyer_mode, &paddle_rev,
                   &sidetone, &cw_bkin, &cw_bk_delay, &cw_rev, &cw_filter, &iq_stream,
                   &tx_src_new, &nb_level, &nr_level, &bc, &marker_trk,
-                  &bass_db, &treble_db,
-                  &bias_src, &bias1, &bias2, &idq_ma);
+                  &bass_db, &treble_db);
   if (bass_db != g_sdr.bass_db || treble_db != g_sdr.treble_db) {
     g_sdr.bass_db   = bass_db;
     g_sdr.treble_db = treble_db;
@@ -3543,19 +3484,6 @@ static void menu_apply_cb(void)
   g_sdr.ext_pa_on        = ext_pa;
   g_sdr.ext_pa_delay_ms  = ext_pa_dly;
   g_sdr.ext_pa_max_drive = ext_pa_drv;
-  /* PA bias: Configure cập nhật target sống — chỉnh Bias 1/2 giữa TX ramp
-   * ngay tới mức mới (workflow cân Idq theo INA226). */
-  if (bias_src != g_sdr.pa_bias_src || bias1 != g_sdr.pa_bias1 ||
-      bias2 != g_sdr.pa_bias2) {
-    g_sdr.pa_bias_src = bias_src;
-    g_sdr.pa_bias1    = bias1;
-    g_sdr.pa_bias2    = bias2;
-    PA_Bias_Configure(bias_src, bias1, bias2);
-    /* Đang TX mà chưa armed (TX bắt đầu lúc còn FIXED rồi đổi sang DAC):
-     * re-arm để ramp chạy ngay, không phải nhả PTT. No-op khi FIXED/cal. */
-    if (g_sdr.tx_mode) PA_Bias_OnTxStart();
-  }
-  g_sdr.pa_idq_ma = idq_ma;
   if (rfpwr != g_sdr.tx_power) {
     g_sdr.tx_power = rfpwr;
     g_sdr.display_dirty |= DIRTY_SBR;

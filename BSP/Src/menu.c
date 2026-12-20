@@ -22,9 +22,13 @@ static inline uint16_t sw16(uint16_t c)
 #define LN  LCD_GetLineBuf()
 #define MENU_EDIT_COLOR  UI_FREQ_MHZ
 
-/* ── Menu text: Font6x8 scaled 2× (LCD_LineStr2x) → 12×16 px cells ── */
-#define MCH_W  LCD_CH2X_W
-#define MCH_H  LCD_CH2X_H
+/* ── Menu text: anti-aliased Sans Bold 15 px (AA_Med), 16-row cell.
+ * Proportional — every width comes from LCD_TextWidth(). ── */
+#define MFONT  (&AA_Med)
+#define MCH_H  16U   /* = AA_Med.height */
+static inline uint16_t mtxt(uint16_t *ln, uint16_t x, uint16_t row, const char *s,
+                            uint16_t fg, uint16_t bg)
+{ return LCD_LineText(ln, x, row, s, MFONT, fg, bg); }
 
 /* USER CODE BEGIN PV */
 Menu_Handle_t g_menu;
@@ -54,10 +58,9 @@ static int32_t _step_val, _band_val, _mode_val, _marker_val;
 static int32_t _rfpwr_val, _tx_low_val, _tx_high_val;
 static int32_t _vox_val, _voxgain_val, _voxdelay_val;
 
-/* PA group */
+/* External PA group (PA bias/Idq live in Calibration → PA Bias, cal.c) */
 static int32_t _alc_val, _extpa_val, _extpadly_val, _extpadrv_val;
 static int32_t _alcrange_val;   /* synced via Menu_Set/GetExtAlcRange, not LoadFromSDR */
-static int32_t _biassrc_val, _bias1_val, _bias2_val, _idqtgt_val;
 
 /* ATU group — values mirror g_atu, refreshed on menu open (see Menu_Toggle)
  * and pushed back by the apply_atu_* callbacks, so the tuner settings stay
@@ -87,7 +90,6 @@ static const char *iq_stream_strs[] = { "IQ","Demod" };
 static const char *tx_src_strs[]    = { "USB","MIC" };
 static const char *zoom_strs[] = { "+/-24k","+/-12k","+/-6k","+/-3k" };
 static const char *marker_strs[] = { "FIX", "TRACK" };
-static const char *bias_src_strs[] = { "FIXED", "DAC" };
 /* Keep in sync with k_ext_alc_range_mv[] (pa_protect.c) */
 static const char *alc_range_strs[] = { "-4V", "-8V", "-12V" };
 /* Keep in sync with g_rtty_baud_x100 / g_rtty_shift_hz (rtty_decode.c) */
@@ -159,15 +161,15 @@ static const uint8_t s_view_order[] = {
   /* RTTY */
   18, 60, 64,                             /* Decode Baud Shift */
   /* System: everyday → hardware → calibration → info → destructive last */
-  55, 45, 46, 47, 48, 49, 50, 72, 51,     /* Clock Backlight USB USBStream PA ATU Calibration About FactoryReset */
-  /* System → PA */
-  34, 57, 58, 59, 80, 67, 68, 69, 81, 70, 71, /* ExtPA KeyDly DrvMax ExtALC ALCRange BiasSrc B1 B2 CurMon IdqTgt BiasCal */
+  55, 45, 46, 47, 48, 49, 50, 67, 51,     /* Clock Backlight USB USBStream ExtPA ATU Calibration About FactoryReset */
+  /* System → External PA */
+  34, 57, 58, 59, 75,                     /* Enable KeyDelay DriveMax ALCInput ALCRange */
   /* System → ATU */
-  52, 75, 76, 77, 78,
+  52, 70, 71, 72, 73,
   /* System → Clock */
   61, 62,
   /* System → About */
-  73, 74, 79,
+  68, 69, 74,
 };
 
 /* ── Rebuild view[] for current_group ── */
@@ -235,7 +237,7 @@ static void render_item(Menu_Handle_t *m, uint8_t vi, uint16_t abs_y)
   }
 
   /* Right-align value with MENU_PAD margin inside the right edge */
-  uint16_t val_w = (uint16_t)(strlen(val) * MCH_W);
+  uint16_t val_w = LCD_TextWidth(val, MFONT);
   uint16_t val_x = (uint16_t)(MENU_X + MENU_W - MENU_PAD - val_w);
   if (val_x < (uint16_t)(MENU_X + MENU_PAD)) val_x = (uint16_t)(MENU_X + MENU_PAD);
 
@@ -244,7 +246,8 @@ static void render_item(Menu_Handle_t *m, uint8_t vi, uint16_t abs_y)
   {
     uint16_t lbl_end = (val_x > 8U) ? (uint16_t)(val_x - 8U) : 0U;
     uint16_t max_ch  = (lbl_end > (uint16_t)(MENU_X + MENU_PAD))
-                     ? (uint16_t)((lbl_end - (uint16_t)(MENU_X + MENU_PAD)) / MCH_W)
+                     ? LCD_TextFit(it->label, MFONT,
+                                   (uint16_t)(lbl_end - (uint16_t)(MENU_X + MENU_PAD)))
                      : 0U;
     if (max_ch > sizeof(lbl_buf) - 1U) max_ch = sizeof(lbl_buf) - 1U;
     size_t n = strlen(it->label);
@@ -264,28 +267,25 @@ static void render_item(Menu_Handle_t *m, uint8_t vi, uint16_t abs_y)
 
     if (!bot && fr >= txt_r0 && fr < txt_r0 + MCH_H) {
       uint16_t row = fr - txt_r0;
-      LCD_LineStr2x(ln, (uint16_t)(MENU_X + MENU_PAD), row, lbl_buf, lbl_clr, bg);
+      (void)mtxt(ln, (uint16_t)(MENU_X + MENU_PAD), row, lbl_buf, lbl_clr, bg);
       if (it->type == MENU_TYPE_TIME && sel && m->editing) {
-        /* Draw HH:MM:SS with active field in edit colour, others dimmed */
+        /* Draw HH:MM:SS with active field in edit colour, others dimmed.
+         * Same text as val, drawn piecewise with the running pen x. */
         uint32_t ts = (uint32_t)*it->value_ptr;
-        uint16_t fw = MCH_W;
+        uint16_t tx = val_x;
         char seg[3];
-        static const uint8_t field_off[3] = {0U, 3U, 6U};  /* char offsets */
-        static const uint8_t field_max[3] = {24U, 60U, 60U};
-        (void)field_max;
         for (uint8_t f = 0U; f < 3U; f++) {
           uint32_t fv = (f == 0U) ? (ts / 3600U) % 24U
                       : (f == 1U) ? (ts % 3600U) / 60U
                       :              ts % 60U;
           snprintf(seg, sizeof(seg), "%02u", (unsigned)fv);
           uint16_t col = (f == m->time_field) ? MENU_EDIT_COLOR : MENU_LBL_COLOR;
-          LCD_LineStr2x(ln, (uint16_t)(val_x + field_off[f] * fw), row, seg, col, bg);
-          if (f < 2U)
-            LCD_LineStr2x(ln, (uint16_t)(val_x + (field_off[f] + 2U) * fw), row, ":", MENU_LBL_COLOR, bg);
+          tx = mtxt(ln, tx, row, seg, col, bg);
+          if (f < 2U) tx = mtxt(ln, tx, row, ":", MENU_LBL_COLOR, bg);
         }
       } else {
         uint16_t vcol = (sel && m->editing) ? MENU_EDIT_COLOR : MENU_VAL_COLOR;
-        LCD_LineStr2x(ln, val_x, row, val, vcol, bg);
+        (void)mtxt(ln, val_x, row, val, vcol, bg);
       }
     }
 
@@ -413,56 +413,46 @@ void Menu_Init(Menu_Handle_t *m)
   m->items[45] = (MenuItem_t){ "Backlight",   MENU_TYPE_INT,   0,100,10,&_bl_val,        NULL,          0U,NULL,NULL,5 };
   m->items[46] = (MenuItem_t){ "USB",         MENU_TYPE_ENUM,  0,0,0,   &_usb_val,       usb_strs,      2U,NULL,NULL,5 };
   m->items[47] = (MenuItem_t){ "USB Stream",  MENU_TYPE_ENUM,  0,0,0,   &_iq_stream_val, iq_stream_strs,2U,NULL,NULL,5 };
-  m->items[48] = (MenuItem_t){ "PA",          MENU_TYPE_GROUP, 0,0,0,   NULL,NULL,           0U,NULL,NULL,5 };
+  m->items[48] = (MenuItem_t){ "External PA", MENU_TYPE_GROUP, 0,0,0,   NULL,NULL,           0U,NULL,NULL,5 };
   m->items[49] = (MenuItem_t){ "ATU",          MENU_TYPE_GROUP, 0,0,0,   NULL,NULL,           0U,NULL,NULL,5 };
   m->items[50] = (MenuItem_t){ "Calibration", MENU_TYPE_ACTION,0,0,0,   NULL,NULL,           0U,NULL,NULL,5 };
   m->items[51] = (MenuItem_t){ "Factory Reset",MENU_TYPE_ACTION,0,0,0,   NULL,NULL,           0U,NULL,NULL,5 };
   m->items[55] = (MenuItem_t){ "Clock",        MENU_TYPE_GROUP, 0,0,0,   NULL,NULL,           0U,NULL,NULL,5 };
-  m->items[72] = (MenuItem_t){ "About",        MENU_TYPE_GROUP, 0,0,0,   NULL,NULL,           0U,NULL,NULL,5 };
+  m->items[67] = (MenuItem_t){ "About",        MENU_TYPE_GROUP, 0,0,0,   NULL,NULL,           0U,NULL,NULL,5 };
 
-  /* ── PA sub-group (parent = 48, System → PA) ────────────── */
-  /* Ext-PA block: toggle + its two sub-settings + the amp's ALC input.
-   * Child slots keep old indices stable; on-screen order is s_view_order[]. */
-  m->items[34] = (MenuItem_t){ "External PA", MENU_TYPE_ENUM, 0,0,0,     &_extpa_val,   onoff_strs,2U,NULL,NULL,48 };
-  m->items[57] = (MenuItem_t){ "PA Key Delay",MENU_TYPE_INT,  0,50,5,    &_extpadly_val,NULL,      0U,NULL,"ms",48 };
-  m->items[58] = (MenuItem_t){ "PA Drive Max",MENU_TYPE_INT,  5,100,5,   &_extpadrv_val,NULL,      0U,NULL,"%", 48 };
-  m->items[59] = (MenuItem_t){ "External ALC",MENU_TYPE_ENUM, 0,0,0,     &_alc_val,     onoff_strs,2U,NULL,NULL,48 };
+  /* ── External PA sub-group (parent = 48, System → External PA) ──
+   * Only the external-amplifier interface lives here.  Internal PA bias
+   * (Bias Source / Bias 1-2 / Idq Target / PA Current Monitor / Bias
+   * Calibration) is calibration → Calibration → PA Bias (cal.c).
+   * On-screen order is s_view_order[]. */
+  m->items[34] = (MenuItem_t){ "Enable",      MENU_TYPE_ENUM, 0,0,0,     &_extpa_val,   onoff_strs,2U,NULL,NULL,48 };
+  m->items[57] = (MenuItem_t){ "Key Delay",   MENU_TYPE_INT,  0,50,5,    &_extpadly_val,NULL,      0U,NULL,"ms",48 };
+  m->items[58] = (MenuItem_t){ "Drive Max",   MENU_TYPE_INT,  5,100,5,   &_extpadrv_val,NULL,      0U,NULL,"%", 48 };
+  m->items[59] = (MenuItem_t){ "ALC Input",   MENU_TYPE_ENUM, 0,0,0,     &_alc_val,     onoff_strs,2U,NULL,NULL,48 };
   /* Amp ALC full-scale voltage (front-end R108 fixed at 51k → ADC FS −12.9 V);
    * pa_protect rescales threshold/max-cut to the selected range. */
-  m->items[80] = (MenuItem_t){ "ALC Input Range",MENU_TYPE_ENUM,0,0,0,   &_alcrange_val,alc_range_strs,3U,NULL,NULL,48 };
-  /* PA bias block (pa_bias.h): Bias 1/2 = 2 nửa push-pull (Q302/Q301), mức DAC 0..200 (0.5% FS/bước
-   * ≈ 26 mV tại gate) — chỉnh sống giữa TX để cân Idq theo INA226. */
-  m->items[67] = (MenuItem_t){ "Bias Source", MENU_TYPE_ENUM, 0,0,0,     &_biassrc_val, bias_src_strs,2U,NULL,NULL,48 };
-  m->items[68] = (MenuItem_t){ "Bias 1",      MENU_TYPE_INT,  0,200,1,   &_bias1_val,   NULL,      0U,NULL,NULL,48 };
-  m->items[69] = (MenuItem_t){ "Bias 2",      MENU_TYPE_INT,  0,200,1,   &_bias2_val,   NULL,      0U,NULL,NULL,48 };
-  /* Auto-cal Idq: đích cho closed-loop (INA226) + action khởi chạy —
-   * dispatch theo label trong csdr_handle_keys, giống SWR Scan/FT8 */
-  m->items[70] = (MenuItem_t){ "Idq Target",  MENU_TYPE_INT,  50,2000,50,&_idqtgt_val,  NULL,      0U,NULL,"mA",48 };
-  m->items[71] = (MenuItem_t){ "Bias Calibration",MENU_TYPE_ACTION,0,0,0,NULL,NULL,               0U,NULL,NULL,48 };
-  /* Màn hình đo dòng PA sống (INA226) để chỉnh biến trở RV300 / RV200-201 —
-   * pa_idq_view.c; dispatch theo label trong csdr_handle_keys. */
-  m->items[81] = (MenuItem_t){ "PA Current Monitor",MENU_TYPE_ACTION,0,0,0,NULL,NULL,             0U,NULL,NULL,48 };
+  m->items[75] = (MenuItem_t){ "ALC Input Range",MENU_TYPE_ENUM,0,0,0,   &_alcrange_val,alc_range_strs,3U,NULL,NULL,48 };
 
   /* ── ATU sub-group (parent = 49, System → ATU) ──────────────
    * Slot 52 was freed by moving the About children up, so "Antenna Tuner"
    * heads the group (s_view_order[]).  The two ACTION items are dispatched by label
-   * in csdr_handle_keys, like SWR Scan / FT8 / Bias Calibration. */
+   * in csdr_handle_keys, like SWR Scan / FT8 / Terms & Disclaimer. */
   m->items[52] = (MenuItem_t){ "Antenna Tuner",   MENU_TYPE_ENUM, 0,0,0, &_atuon_val,  onoff_strs,2U,apply_atu_on,    NULL,49 };
-  m->items[75] = (MenuItem_t){ "Auto Tune",       MENU_TYPE_ENUM, 0,0,0, &_atuauto_val,onoff_strs,2U,apply_atu_auto,  NULL,49 };
-  m->items[76] = (MenuItem_t){ "Bypass",          MENU_TYPE_ENUM, 0,0,0, &_atubyp_val, onoff_strs,2U,apply_atu_bypass,NULL,49 };
-  m->items[77] = (MenuItem_t){ "Tune Now",        MENU_TYPE_ACTION,0,0,0,NULL,NULL,           0U,NULL,NULL,49 };
-  m->items[78] = (MenuItem_t){ "Clear ATU Memory",MENU_TYPE_ACTION,0,0,0,NULL,NULL,           0U,NULL,NULL,49 };
+  m->items[70] = (MenuItem_t){ "Auto Tune",       MENU_TYPE_ENUM, 0,0,0, &_atuauto_val,onoff_strs,2U,apply_atu_auto,  NULL,49 };
+  m->items[71] = (MenuItem_t){ "Bypass",          MENU_TYPE_ENUM, 0,0,0, &_atubyp_val, onoff_strs,2U,apply_atu_bypass,NULL,49 };
+  m->items[72] = (MenuItem_t){ "Tune Now",        MENU_TYPE_ACTION,0,0,0,NULL,NULL,           0U,NULL,NULL,49 };
+  m->items[73] = (MenuItem_t){ "Clear ATU Memory",MENU_TYPE_ACTION,0,0,0,NULL,NULL,           0U,NULL,NULL,49 };
 
   /* ── Clock sub-group (parent = 55) ──────────────────────── */
   m->items[61] = (MenuItem_t){ "Set Time",  MENU_TYPE_TIME, 0,86399,1,&_clk_val,   NULL,0U,apply_clock, NULL,55 };
   m->items[62] = (MenuItem_t){ "Time Zone", MENU_TYPE_INT,  -12,14,1, &_utcofs_val,NULL,0U,apply_utcofs,"h", 55 };
 
-  /* ── About sub-group (parent = 72) ──────────────────────── */
-  m->items[73] = (MenuItem_t){ "Version",    MENU_TYPE_INFO,  0,0,0, NULL,about_ver_strs, 1U,NULL,NULL,72 };
-  m->items[74] = (MenuItem_t){ "Build Date", MENU_TYPE_INFO,  0,0,0, NULL,about_date_strs,1U,NULL,NULL,72 };
+  /* ── About sub-group (parent = 67) ──────────────────────── */
+  m->items[68] = (MenuItem_t){ "Version",    MENU_TYPE_INFO,  0,0,0, NULL,about_ver_strs, 1U,NULL,NULL,67 };
+  m->items[69] = (MenuItem_t){ "Build Date", MENU_TYPE_INFO,  0,0,0, NULL,about_date_strs,1U,NULL,NULL,67 };
   /* Dispatched by label in csdr_handle_keys, like SWR Scan / FT8 / Tune Now —
    * opens the full-screen Terms_ShowDisclaimer() viewer (see terms.c). */
-  m->items[79] = (MenuItem_t){ "Terms & Disclaimer",MENU_TYPE_ACTION,0,0,0,NULL,NULL,0U,NULL,NULL,72 };
+  m->items[74] = (MenuItem_t){ "Terms & Disclaimer",MENU_TYPE_ACTION,0,0,0,NULL,NULL,0U,NULL,NULL,67 };
 
   /* ── Root actions (parent = -1) — position set by s_view_order[] ── */
   m->items[65] = (MenuItem_t){ "SWR Scan",  MENU_TYPE_ACTION,0,0,0, NULL,NULL,0U,NULL,NULL,-1 };
@@ -671,12 +661,12 @@ void Menu_Render(Menu_Handle_t *m)
       bool bot = (fr == MENU_HDR_H - 1U);
       LCD_LineFill(ln, MENU_X, MENU_W, bot ? MENU_BORDER_COLOR : MENU_HEADER_BG);
       if (!bot && fr >= txt_hdr && fr < txt_hdr + MCH_H) {
-        uint16_t tw = (uint16_t)(strlen(title) * MCH_W);
+        uint16_t tw = LCD_TextWidth(title, MFONT);
         uint16_t tx = (tw < MENU_W) ? (uint16_t)(MENU_X + (MENU_W - tw) / 2U) : MENU_X;
-        LCD_LineStr2x(ln, tx, fr - txt_hdr, title, 0xFFFFU, MENU_HEADER_BG);
+        (void)mtxt(ln, tx, fr - txt_hdr, title, 0xFFFFU, MENU_HEADER_BG);
         if (m->editing)
-          LCD_LineStr2x(ln, (uint16_t)(MENU_X + MENU_W - MENU_PAD - 4U * MCH_W),
-                      fr - txt_hdr, "EDIT", 0xFFFFU, MENU_HEADER_BG);
+          (void)mtxt(ln, (uint16_t)(MENU_X + MENU_W - MENU_PAD - LCD_TextWidth("EDIT", MFONT)),
+                     fr - txt_hdr, "EDIT", 0xFFFFU, MENU_HEADER_BG);
       }
       push_ln((uint16_t)(MENU_Y + fr));
     }
@@ -710,15 +700,15 @@ void Menu_Render(Menu_Handle_t *m)
                      : "ENC=MOVE BTN=SEL  F4=EXIT";
     char cnt[12];
     snprintf(cnt, sizeof(cnt), "%d/%d", m->cursor + 1, m->view_count);
-    uint16_t cnt_w = (uint16_t)(strlen(cnt) * MCH_W);
+    uint16_t cnt_w = LCD_TextWidth(cnt, MFONT);
     for (uint16_t fr = 0U; fr < MENU_HINT_H; fr++) {
       uint16_t *ln = LN;
       LCD_LineFill(ln, 0U, LCD_W, UI_BG);
       if (fr >= txt_hint && fr < txt_hint + MCH_H) {
-        LCD_LineStr2x(ln, (uint16_t)(MENU_X + MENU_PAD), fr - txt_hint, hint,
-                    MENU_LBL_COLOR, UI_BG);
-        LCD_LineStr2x(ln, (uint16_t)(MENU_X + MENU_W - MENU_PAD - cnt_w), fr - txt_hint,
-                    cnt, MENU_LBL_COLOR, UI_BG);
+        (void)mtxt(ln, (uint16_t)(MENU_X + MENU_PAD), fr - txt_hint, hint,
+                   MENU_LBL_COLOR, UI_BG);
+        (void)mtxt(ln, (uint16_t)(MENU_X + MENU_W - MENU_PAD - cnt_w), fr - txt_hint,
+                   cnt, MENU_LBL_COLOR, UI_BG);
       }
       push_ln((uint16_t)(hint_y + fr));
     }
@@ -772,8 +762,6 @@ void Menu_LoadFromSDR(Menu_Handle_t *m,
                        uint8_t bc_mode,
                        uint8_t marker_track,
                        int8_t bass_db, int8_t treble_db,
-                       uint8_t pa_bias_src, uint8_t pa_bias1, uint8_t pa_bias2,
-                       uint16_t pa_idq_ma,
                        MenuApplyFn apply_cb)
 {
   /* USER CODE BEGIN Menu_LoadFromSDR_0 */
@@ -810,10 +798,6 @@ void Menu_LoadFromSDR(Menu_Handle_t *m,
   _extpadly_val = (ext_pa_delay_ms <= 50U) ? (int32_t)ext_pa_delay_ms : 25;
   _extpadrv_val = (ext_pa_max_drive >= 5U && ext_pa_max_drive <= 100U)
                   ? (int32_t)ext_pa_max_drive : 50;
-  _biassrc_val  = (pa_bias_src == 1U) ? 1 : 0;
-  _bias1_val    = (pa_bias1 <= 200U) ? (int32_t)pa_bias1 : 0;
-  _bias2_val    = (pa_bias2 <= 200U) ? (int32_t)pa_bias2 : 0;
-  _idqtgt_val   = (pa_idq_ma >= 50U && pa_idq_ma <= 2000U) ? (int32_t)pa_idq_ma : 500;
 
   _tx_low_val  = (tx_audio_low_hz  >= 100U && tx_audio_low_hz  <= 500U)  ? (int32_t)tx_audio_low_hz  : 200;
   _tx_high_val = (tx_audio_high_hz >= 2200U && tx_audio_high_hz <= 3500U) ? (int32_t)tx_audio_high_hz : 2800;
@@ -886,9 +870,7 @@ void Menu_SaveToSDR(Menu_Handle_t *m,
                      uint8_t *nr_level,
                      uint8_t *bc_mode,
                      uint8_t *marker_track,
-                     int8_t *bass_db, int8_t *treble_db,
-                     uint8_t *pa_bias_src, uint8_t *pa_bias1, uint8_t *pa_bias2,
-                     uint16_t *pa_idq_ma)
+                     int8_t *bass_db, int8_t *treble_db)
 {
   /* USER CODE BEGIN Menu_SaveToSDR_0 */
   (void)m;
@@ -923,10 +905,6 @@ void Menu_SaveToSDR(Menu_Handle_t *m,
   *ext_pa           = (_extpa_val != 0);
   *ext_pa_delay_ms  = (uint8_t)(_extpadly_val >= 0 && _extpadly_val <= 50 ? _extpadly_val : 25);
   *ext_pa_max_drive = (uint8_t)(_extpadrv_val >= 5 && _extpadrv_val <= 100 ? _extpadrv_val : 50);
-  *pa_bias_src      = (uint8_t)(_biassrc_val != 0 ? 1U : 0U);
-  *pa_bias1         = (uint8_t)(_bias1_val >= 0 && _bias1_val <= 200 ? _bias1_val : 0);
-  *pa_bias2         = (uint8_t)(_bias2_val >= 0 && _bias2_val <= 200 ? _bias2_val : 0);
-  *pa_idq_ma        = (uint16_t)(_idqtgt_val >= 50 && _idqtgt_val <= 2000 ? _idqtgt_val : 500);
   if (s_pa_watts > 0U) {
     int32_t w = (_rfpwr_val >= 1) ? _rfpwr_val : 1;
     uint32_t pct = (uint32_t)w * 100U / s_pa_watts;

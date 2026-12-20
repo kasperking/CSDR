@@ -5,7 +5,8 @@
   * @brief   PA Current Monitor — màn hình toàn phần đo dòng tĩnh PA (INA226)
   *          để chỉnh biến trở bias bằng tay
   *
-  *  Mở từ System → PA → "PA Current Monitor".  Máy tự key TX với drive = 0
+  *  Mở từ System → Calibration → PA Bias → "PA Current Monitor"
+  *  (Cal_Run lưu cài đặt, thoát rồi csdr_run_calibration gọi Open).  Máy tự key TX với drive = 0
   *  (csdr_apply_tx ép RF zero khi PA_IdqView_HoldsTx), nên chỉ còn dòng
   *  tĩnh.  Dòng nền đo lúc TX đã key nhưng PA_BIAS_EN = LOW (kẹp MỌI bias:
   *  driver qua Q303 và hai sò cuối qua Q201); sau đó nhả kẹp, màn hình hiện
@@ -17,9 +18,13 @@
   *             → Idq tổng toàn PA.  Bias Source = FIXED chỉ có chế độ này.
   *
   *  Phím:
-  *    Encoder xoay → đổi chế độ DRIVER / ALL
+  *    F1           → chọn trường encoder chỉnh: MODE → BIAS 1 → BIAS 2
+  *                   (chỉ DAC; chọn BIAS tự chuyển sang ALL)
+  *    Encoder xoay → MODE: đổi DRIVER / ALL; BIAS n: ±1 mức/nấc, áp sống
+  *                   giữa TX (PA_Bias_Configure → Tick ramp DAC)
+  *    F2           → lưu Bias 1/2 vào settings (g_sdr + flash)
   *    BTN / F3     → đo lại dòng nền (đang đo) — hoặc phát lại (đã dừng)
-  *    F4 / MENU / PTT → thoát (nhả TX)
+  *    F4 / MENU / PTT → thoát (nhả TX); Bias chưa F2 trả về mức đã lưu
   *
   *  Tự dừng phát (màn hình giữ nguyên, báo lý do, BTN để phát lại) khi:
   *  dòng tổng ≥ 80 % ngưỡng OC, Idq driver ≥ PA_IDQV_DRIVER_MAX_MA (chế độ
@@ -71,8 +76,14 @@ bool PA_IdqView_HoldsTx(void);
 /** @brief  Bơm máy trạng thái + vẽ lại — gọi mỗi vòng CSDR_Loop. */
 void PA_IdqView_Tick(void);
 
-/** @brief  Xoay encoder: đổi chế độ DRIVER/ALL. */
+/** @brief  Xoay encoder: đổi chế độ DRIVER/ALL hoặc chỉnh Bias 1/2 đang chọn. */
 void PA_IdqView_OnEncoder(int32_t delta);
+
+/** @brief  F1: chọn trường encoder chỉnh (MODE → BIAS 1 → BIAS 2). */
+void PA_IdqView_OnSelect(void);
+
+/** @brief  F2: lưu Bias 1/2 đang chỉnh vào g_sdr + flash. */
+void PA_IdqView_OnSave(void);
 
 /** @brief  BTN/F3: đo lại dòng nền (đang đo) hoặc phát lại (đã dừng). */
 void PA_IdqView_OnButton(void);

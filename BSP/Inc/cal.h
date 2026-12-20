@@ -47,13 +47,31 @@ typedef struct {
   uint8_t  pa_watts;           /* PA power rating: 0=None, 20, 45, 100 W */
   uint8_t  pa_oc_limit_idx;    /* OC limit ×10 A — range 10..200 = 1.0A..20.0A, step 0.1A */
   uint8_t  pwr_scale;          /* Tandem-match FWD power cal 50..200 % (100 = ×1.0) */
+
+  /* PA bias (section "PA Bias") — mirror g_sdr.pa_bias_* / pa_idq_ma */
+  uint8_t  pa_bias_src;        /* 0 = FIXED (trimmer), 1 = DAC (MCP4822)  */
+  uint8_t  pa_bias1;           /* DAC level 0..200, Q302 half             */
+  uint8_t  pa_bias2;           /* DAC level 0..200, Q301 half             */
+  uint16_t pa_idq_ma;          /* Bias Calibration target 50..2000 mA     */
+
+  /* OUT: tool to start after Cal_Run returns (Save is implied).  Bias
+   * Calibration / PA Current Monitor run non-blocking in CSDR_Loop, so the
+   * blocking Cal screen hands them back to the caller instead of running
+   * them itself. */
+  uint8_t  post_action;        /* CAL_POST_* */
 } Cal_Params_t;
 
-#define CAL_PARAMS_DEFAULT \
-  { 0, 0, 0, 0, 0, 0, 50, 0, 0U, 0, 100, 100 }
+#define CAL_POST_NONE         0U
+#define CAL_POST_IDQ_MONITOR  1U   /* PA_IdqView_Open()         */
+#define CAL_POST_BIAS_CAL     2U   /* PA_BiasCal_Start(idq_ma)  */
+
+#define CAL_PARAMS_DEFAULT { \
+  .mic_gain = 50, .pa_oc_limit_idx = 100U, .pwr_scale = 100U, \
+  .pa_bias_src = 1U /* PA_BIAS_SRC_DEFAULT (DAC) */, .pa_idq_ma = 500U }
 
 /* Run the calibration overlay.  Blocks until the user exits.
- * Returns true  → user chose Save; caller should apply + persist params.
+ * Returns true  → user chose Save (or a PA Bias tool, see post_action);
+ *                caller should apply + persist params, then start the tool.
  * Returns false → user cancelled; params are unchanged.
  * dsp: live DSP state; auto-cal routines read signal_power_db and arm
  *      DSP_CalStart/DSP_CalPoll via this pointer. */

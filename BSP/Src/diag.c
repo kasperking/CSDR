@@ -17,7 +17,7 @@
 #define DIAG_X          8U
 #define DIAG_Y          62U
 #define DIAG_W          112U
-#define DIAG_ROW_H      9U
+#define DIAG_ROW_H      10U   /* AA_Mono cell height */
 #define DIAG_ROWS       20U
 #define DIAG_BG         0x0000U
 #define DIAG_FG         0x07E0U
@@ -87,9 +87,7 @@ static void diag_draw_row(uint8_t row, const char *text, uint16_t fg)
     LCD_LineFill(ln, DIAG_X, DIAG_W, DIAG_BG);
     ln[DIAG_X] = SWAP16(DIAG_BORDER);
     ln[DIAG_X + DIAG_W - 1U] = SWAP16(DIAG_BORDER);
-    if (fr < (uint16_t)Font6x8.height) {
-      LCD_LineStr(ln, (uint16_t)(DIAG_X + 3U), fr, text, &Font6x8, fg, DIAG_BG);
-    }
+    LCD_LineText(ln, (uint16_t)(DIAG_X + 3U), fr, text, &AA_Mono, fg, DIAG_BG);
     LCD_PushWindow(DIAG_X, (uint16_t)(y + fr),
                    (uint16_t)(DIAG_X + DIAG_W - 1U), (uint16_t)(y + fr),
                    ln + DIAG_X, DIAG_W);

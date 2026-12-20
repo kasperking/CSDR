@@ -21,8 +21,9 @@
 extern TIM_HandleTypeDef htim4;   /* encoder timer (TIM4_CH1/CH2 = PD12/PD13) */
 
 #define LN  LCD_GetLineBuf()
-/* Full screen, 2× Font6x8 text (LCD_LineStr2x, 12×16 px).
+/* Full screen, anti-aliased Sans Bold 15 px text (AA_Med, 16-row cell).
  * 480×320: header 30 + 13 lines × 20 + footer 20 (+10 px filler). */
+#define TM_FONT       (&AA_Med)
 #define TM_X           8U
 #define TM_HDR_H      30U
 #define TM_LINE_H     20U   /* 16 px glyph + 4 px leading */
@@ -64,18 +65,16 @@ static const char *const s_paragraphs[] = {
 #define TERMS_PARA_COUNT ((uint8_t)(sizeof(s_paragraphs) / sizeof(s_paragraphs[0])))
 
 /* Wrapped-line buffer, rebuilt once per screen open for the active panel's
- * actual width. 80 cols covers the 480 px panel ((480-16)/12 = 38) with
- * margin; 64 lines leaves ample headroom for this content at 38 cols. */
+ * actual pixel width (proportional font: wrap by measured width).  80 chars
+ * per line is far more than 464 px of AA_Med holds (~55); 64 lines leaves
+ * ample headroom for this content. */
 #define TM_MAX_COLS   80U
 #define TM_MAX_LINES  64U
 static char    s_wrapped[TM_MAX_LINES][TM_MAX_COLS];
 static uint8_t s_line_count;
 
-static void wrap_build(uint8_t cols)
+static void wrap_build(uint16_t max_w)
 {
-  if (cols == 0U) cols = 1U;
-  if (cols >= TM_MAX_COLS) cols = (uint8_t)(TM_MAX_COLS - 1U);
-
   s_line_count = 0U;
   for (uint8_t p = 0U; p < TERMS_PARA_COUNT && s_line_count < TM_MAX_LINES; p++) {
     const char *s = s_paragraphs[p];
@@ -85,22 +84,18 @@ static void wrap_build(uint8_t cols)
       continue;
     }
     while (*s != '\0' && s_line_count < TM_MAX_LINES) {
-      const char *p2 = s;
-      const char *last_space = NULL;
-      uint8_t n = 0U;
-      while (*p2 != '\0' && n < cols) {
-        if (*p2 == ' ') last_space = p2;
-        p2++; n++;
-      }
-      uint8_t take;
-      const char *next = p2;
-      if (*p2 == '\0') {
-        take = n;                                   /* remainder fits fully */
-      } else if (last_space != NULL && last_space != s) {
-        take = (uint8_t)(last_space - s);
-        next = last_space + 1;                       /* skip the space      */
-      } else {
-        take = n;                                    /* hard break, no space */
+      uint16_t n = LCD_TextFit(s, TM_FONT, max_w);
+      if (n > TM_MAX_COLS - 1U) n = (uint16_t)(TM_MAX_COLS - 1U);
+      const char *end  = s + n;
+      const char *next = end;
+      uint16_t take = n;
+      if (*end == ' ') {
+        next = end + 1;                              /* break right at a space */
+      } else if (*end != '\0') {
+        const char *ls = NULL;                       /* last space in the fit  */
+        for (const char *q = s + 1; q < end; q++) if (*q == ' ') ls = q;
+        if (ls != NULL) { take = (uint16_t)(ls - s); next = ls + 1; }
+        /* else: hard break, no space in the line */
       }
       /* Guard against a stalled cursor (e.g. a stray leading space in a
        * future edit) — this loop must always make forward progress, it
@@ -134,12 +129,12 @@ static void row_header(uint16_t *y)
   static const char title[] = "TERMS OF USE / DISCLAIMER";
   for (uint16_t fr = 0U; fr < TM_HDR_H; fr++) {
     uint16_t *ln = LN;
-    const uint16_t t0 = (uint16_t)((TM_HDR_H - LCD_CH2X_H) / 2U);
+    const uint16_t t0 = (uint16_t)((TM_HDR_H - AA_Med.height) / 2U);
     LCD_LineFill(ln, 0U, LCD_W, (fr == TM_HDR_H - 1U) ? TM_BORDER : TM_HDR_BG);
-    if (fr >= t0 && fr < t0 + LCD_CH2X_H) {
-      uint16_t tw = (uint16_t)(strlen(title) * LCD_CH2X_W);
+    if (fr >= t0 && fr < t0 + AA_Med.height) {
+      uint16_t tw = LCD_TextWidth(title, TM_FONT);
       uint16_t tx = (tw < LCD_W) ? (uint16_t)((LCD_W - tw) / 2U) : 0U;
-      LCD_LineStr2x(ln, tx, fr - t0, title, TM_FG, TM_HDR_BG);
+      (void)LCD_LineText(ln, tx, fr - t0, title, TM_FONT, TM_FG, TM_HDR_BG);
     }
     push_ln((*y)++);
   }
@@ -147,12 +142,12 @@ static void row_header(uint16_t *y)
 
 static void row_text(uint16_t y, uint16_t h, const char *s, uint16_t fg)
 {
-  const uint16_t t0 = (uint16_t)((h - LCD_CH2X_H) / 2U);
+  const uint16_t t0 = (h > AA_Med.height) ? (uint16_t)((h - AA_Med.height) / 2U) : 0U;
   for (uint16_t fr = 0U; fr < h; fr++) {
     uint16_t *ln = LN;
     LCD_LineFill(ln, 0U, LCD_W, TM_BG);
-    if (s != NULL && s[0] != '\0' && fr >= t0 && fr < t0 + LCD_CH2X_H)
-      LCD_LineStr2x(ln, TM_X, fr - t0, s, fg, TM_BG);
+    if (s != NULL && s[0] != '\0' && fr >= t0 && fr < t0 + AA_Med.height)
+      (void)LCD_LineText(ln, TM_X, fr - t0, s, TM_FONT, fg, TM_BG);
     push_ln((uint16_t)(y + fr));
   }
 }
@@ -184,8 +179,7 @@ void Terms_ShowDisclaimer(void)
 {
   /* Wrap the source paragraphs to the panel's actual usable width — fixes
    * hand-wrapped text only filling the left half of a wide 480px panel. */
-  uint8_t cols = (uint8_t)((LCD_W - 2U * TM_X) / LCD_CH2X_W);
-  wrap_build(cols);
+  wrap_build((uint16_t)(LCD_W - 2U * TM_X));
 
   /* Visible content rows = whatever fits between the header and the footer
    * line, on whichever panel is active (LCD_H is 320 on every supported

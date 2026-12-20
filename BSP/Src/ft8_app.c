@@ -36,8 +36,10 @@
 #include <stdio.h>
 
 /* ── Layout ───────────────────────────────────────────────────────────────
- * Header (22 px) / decode list (18 px per row) / footer (20 px); text is the
- * 6x8 font scaled 2× (LCD_LineStr2x, 12×16 px → 39 cols at x=2).
+ * Header (22 px) / decode list (18 px per row) / footer (20 px); text is
+ * anti-aliased DejaVu Sans Mono Bold (AA_MonoMed, fixed 10-px columns →
+ * 47 cols at x=2; strings below were budgeted for 39, so they all fit).
+ * Monospace keeps the decode-list columns and the editor caret aligned.
  * Sized from LCD_W/LCD_H (480×320: 1 column-header + 14 decode rows). */
 #define APP_HDR_H   22U
 #define APP_FTR_H   20U
@@ -128,8 +130,8 @@ static void app_row_render(uint16_t y, const char *text, uint16_t fg, uint16_t b
   uint16_t *ln = LCD_GetLineBuf();
   for (uint16_t fr = 0U; fr < APP_ROW_H; fr++) {
     LCD_LineFill(ln, 0U, LCD_W, bg);
-    if (fr >= 1U && (fr - 1U) < LCD_CH2X_H && text[0] != '\0')
-      LCD_LineStr2x(ln, 2U, (uint16_t)(fr - 1U), text, fg, bg);
+    if (fr >= 1U && (fr - 1U) < AA_MonoMed.height && text[0] != '\0')
+      (void)LCD_LineText(ln, 2U, (uint16_t)(fr - 1U), text, &AA_MonoMed, fg, bg);
     LCD_PushWindow(0U, (uint16_t)(y + fr), (uint16_t)(LCD_W - 1U),
                    (uint16_t)(y + fr), ln, LCD_W);
   }
@@ -160,8 +162,8 @@ static void app_draw_header(const FT8_Status_t *st)
   uint16_t *ln = LCD_GetLineBuf();
   for (uint16_t fr = 0U; fr < APP_HDR_H; fr++) {
     LCD_LineFill(ln, 0U, LCD_W, bg);
-    if (fr >= 3U && (fr - 3U) < LCD_CH2X_H)
-      LCD_LineStr2x(ln, 2U, (uint16_t)(fr - 3U), line, fg, bg);
+    if (fr >= 3U && (fr - 3U) < AA_MonoMed.height)
+      (void)LCD_LineText(ln, 2U, (uint16_t)(fr - 3U), line, &AA_MonoMed, fg, bg);
     LCD_PushWindow(0U, fr, (uint16_t)(LCD_W - 1U), fr, ln, LCD_W);
   }
 }
@@ -177,7 +179,7 @@ static void app_draw_footer(const FT8_Status_t *st)
      * dec → LDPC+CRC · dt → slot-phase correction */
     int dt = (int)st->dt_offset_ms;
     int dta = (dt < 0) ? -dt : dt;
-    /* 39-column budget at 2× text: blk/top dropped, cand kept short */
+    /* 39-column budget (old 12-px font; 47 fit now): blk/top dropped, cand kept short */
     snprintf(line, sizeof(line), "F1:CALL F2:CQ c%u d%u/%lu dt%c%d.%02u",
              (unsigned)st->num_cand,
              (unsigned)st->num_dec, (unsigned long)s_total_dec,
@@ -207,7 +209,7 @@ static void app_draw_list(void)
 {
   /* Column marker — aligned with the "%02u%02u%02u %+03d %4u %s" data
    * format below (TIME cols 0-5, dB 7-9, FREQ 11-14, MSG 16+).  The DT column
-   * was dropped for the 2× font (39 cols); the slot dt is in the footer. */
+   * was dropped for the old 39-col font; the slot dt is in the footer. */
   app_row_render(APP_LIST_Y, "TIME    dB FREQ MESSAGE", APP_HDR_FG, APP_BG);
   CSDR_ProcessAudioPending();
 

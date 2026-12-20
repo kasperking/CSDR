@@ -186,7 +186,7 @@ Vào **Menu → RX**:
 | TX Low | 100–500 Hz | Cắt tần số thấp của audio phát (bộ lọc thoại) |
 | TX High | 2200–3500 Hz | Cắt tần số cao của audio phát |
 
-Nhấn giữ **PTT** để phát; thả ra để về thu. Khi TX, HEADER/S-meter chuyển sang hiển thị công suất phát và SWR; nếu bật **External ALC** hoặc **Power ALC**, driver tự điều chỉnh để giữ đúng công suất đã đặt (xem mục 17).
+Nhấn giữ **PTT** để phát; thả ra để về thu. Khi TX, HEADER/S-meter chuyển sang hiển thị công suất phát và SWR; nếu bật **ALC Input** (System → External PA) hoặc **Power ALC**, driver tự điều chỉnh để giữ đúng công suất đã đặt (xem mục 17).
 
 ---
 
@@ -264,11 +264,10 @@ Menu (gốc)
 ├─ CW      → CW Decode · Pitch · Speed · Keyer · Sidetone · BK-IN · BK Delay
 │            · CW Rev · Paddle Rev · Filter
 ├─ RTTY    → Decode · Baud · Shift(Hz)
-├─ System  → Backlight · USB · USB Stream · PA (nhóm con) · Calibration (action)
-│            · Factory Reset (action) · Clock (nhóm con) · About (nhóm con)
-│   ├─ PA     → External PA · PA Key Delay · PA Drive Max · External ALC
-│   │           · Bias Source · Bias 1 · Bias 2 · PA Current Monitor (action)
-│   │           · Idq Target · Bias Calibration (action)
+├─ System  → Clock (nhóm con) · Backlight · USB · USB Stream · External PA (nhóm con)
+│            · ATU (nhóm con) · Calibration (action) · About (nhóm con)
+│            · Factory Reset (action)
+│   ├─ External PA → Enable · Key Delay · Drive Max · ALC Input · ALC Input Range
 │   ├─ Clock  → Set Time (HH:MM:SS) · Time Zone (giờ UTC±)
 │   └─ About  → Version · Build Date · Terms & Disclaimer (action)
 ├─ SWR Scan   (action ở menu gốc)
@@ -282,24 +281,20 @@ Chi tiết nhóm **System**:
 | Backlight | 0–100% | Độ sáng đèn nền LCD |
 | USB | Off/On | Bật/tắt cổng USB (CDC/Audio) |
 | USB Stream | IQ / Demod | Dữ liệu audio gửi ra USB Audio: IQ thô (cho SDR#/HDSDR) hoặc audio đã giải điều chế |
-| Calibration | action | Mở wizard hiệu chuẩn — xem mục 13 |
+| Calibration | action | Mở wizard hiệu chuẩn — xem mục 13 (bias PA, Idq, PA Current Monitor, Bias Calibration nằm trong nhóm **PA Bias** của Calibration) |
 | Factory Reset | action | Đưa cài đặt vận hành về mặc định, **giữ nguyên** hiệu chuẩn phần cứng |
 | Clock → Set Time | HH:MM:SS | Xoay encoder chỉnh từng trường giờ/phút/giây, nhấn để chuyển trường, nhấn ở trường giây để lưu |
 | Clock → Time Zone | UTC −12…+14h | Múi giờ để quy đổi khi đồng bộ qua GPS/NMEA |
 
-Chi tiết nhóm con **PA** (System → PA):
+Chi tiết nhóm con **External PA** (System → External PA) — chỉ dùng khi nối ampli công suất ngoài:
 
 | Mục | Phạm vi | Ghi chú |
 |---|---|---|
-| External PA | OFF/ON | Bật giao tiếp với ampli công suất ngoài (relay keying) |
-| PA Key Delay | 0–50 ms | Trễ trước khi cấp RF, chờ relay ampli ngoài đóng ổn định |
-| PA Drive Max | 5–100% | Giới hạn trần drive khi dùng ampli ngoài |
-| External ALC | OFF/ON | Nhận điện áp ALC phản hồi từ ampli ngoài để tự hạ drive tránh quá kích |
-| Bias Source | FIXED/DAC | Phân cực PA: biến trở cố định hay DAC điều khiển được (MCP4822) |
-| Bias 1 / Bias 2 | 0–200 | Mức DAC phân cực hai nửa push-pull tầng cuối (Bias 1 = Q302, Bias 2 = Q301); driver chỉnh bằng biến trở RV300. Chỉ có tác dụng khi Bias Source = DAC |
-| PA Current Monitor | action | Màn hình đo dòng tĩnh PA sống (INA226) để chỉnh biến trở. Máy tự phát **không ra công suất** (drive = 0), đo dòng nền lúc kẹp mọi bias rồi hiện **Idq = dòng hiện tại − dòng nền** bằng số lớn + thanh, kèm dòng tổng, nhiệt độ, điện áp, thời gian phát còn lại. Xoay encoder: **DRIVER** (tắt bias tầng cuối, chỉ còn driver → vặn RV300) / **ALL** (cả PA). BTN/F3: đo lại nền; F4/MENU/PTT: thoát. Tự dừng phát khi dòng ≥ 80 % ngưỡng quá dòng, Idq driver ≥ 400 mA, INA226 lỗi hoặc sau 3 phút |
-| Idq Target | 50–2000 mA | Dòng tĩnh TỔNG của cặp sò cuối cho auto-cal vòng kín (mỗi sò được cân Idq/2; cần cảm biến INA226) |
-| Bias Calibration | action | Tự động cân Bias 1 rồi Bias 2 (mỗi sò Idq/2), sau đó đo Idq tổng và báo "IDQ OK …mA B1=… B2=…" |
+| Enable | OFF/ON | Bật giao tiếp với ampli công suất ngoài (relay keying) |
+| Key Delay | 0–50 ms | Trễ trước khi cấp RF, chờ relay ampli ngoài đóng ổn định |
+| Drive Max | 5–100% | Giới hạn trần drive khi dùng ampli ngoài |
+| ALC Input | OFF/ON | Nhận điện áp ALC phản hồi từ ampli ngoài để tự hạ drive tránh quá kích |
+| ALC Input Range | −4 V / −8 V / −12 V | Điện áp ALC toàn thang của ampli ngoài |
 
 ---
 
@@ -315,10 +310,21 @@ Vào **System → Calibration** (hoặc nhấn F3/encoder khi đang chọn mục
 | **Audio Cal** | Audio Gain dB, Mic Gain |
 | **RF / Display Cal** | S-Meter Offset, LO Offset Hz, Auto S-Meter, Meas Noise Floor, Auto AGC Ref |
 | **PA Hardware** | PA Power (None/20W/45W/100W), OC Limit (ngưỡng bảo vệ quá dòng), PWR Scale % (hiệu chuẩn cảm biến công suất thuận/phản xạ) |
+| **PA Bias** | Bias Source, Bias 1/Bias 2, Idq Target mA, PA Current Monitor, Bias Calibration — xem bảng dưới |
 | **Band Cal** *(theo từng băng đang chọn)* | RX Gain Trim, Noise Floor Offset, TX Drive Trim, SWR Scale %, Auto Noise, Save Band Cal |
 | **Save Settings / Load Settings / Reset Default / Exit Calibration** | Thao tác cấp cao nhất của wizard |
 
 > Đây là công cụ hiệu chuẩn kỹ thuật (thường chỉ cần làm một lần lúc lắp máy hoặc khi thay linh kiện RF). Mỗi mục có action "Auto…" tự động đo và tính; chỉ chỉnh tay khi không có điều kiện đo chuẩn.
+
+Chi tiết nhóm **PA Bias** (Calibration → PA Bias):
+
+| Mục | Phạm vi | Ghi chú |
+|---|---|---|
+| Bias Source | FIXED/DAC | Phân cực PA: biến trở cố định hay DAC điều khiển được (MCP4822). Theo phiên bản PA board; Reset Default không đổi mục này |
+| Bias 1 / Bias 2 | 0–200 | Mức DAC phân cực hai nửa push-pull tầng cuối (Bias 1 = Q302, Bias 2 = Q301); driver chỉnh bằng biến trở RV300. Chỉ có tác dụng khi Bias Source = DAC. Áp dụng khi Save Settings |
+| Idq Target mA | 50–2000 mA | Dòng tĩnh TỔNG của cặp sò cuối cho auto-cal vòng kín (mỗi sò được cân Idq/2; cần cảm biến INA226) |
+| PA Current Monitor | OPEN | **Lưu cài đặt, thoát Calibration** rồi mở màn hình đo dòng tĩnh PA sống (INA226) để chỉnh biến trở. Máy tự phát **không ra công suất** (drive = 0), đo dòng nền lúc kẹp mọi bias rồi hiện **Idq = dòng hiện tại − dòng nền** bằng số lớn + thanh, kèm dòng tổng, nhiệt độ, điện áp, thời gian phát còn lại. Xoay encoder: **DRIVER** (tắt bias tầng cuối, chỉ còn driver → vặn RV300) / **ALL** (cả PA). Khi Bias Source = DAC: **F1** chọn trường chỉnh (MODE → BIAS 1 → BIAS 2, chọn BIAS tự chuyển ALL), xoay encoder chỉnh Bias 1/2 ±1 mức/nấc **ngay khi đang phát**, số Idq cập nhật theo; **F2** lưu Bias 1/2 (chưa lưu thì dòng FINALS hiện `UNSAVED`, thoát sẽ trả về mức cũ). BTN/F3: đo lại nền; F4/MENU/PTT: thoát. Tự dừng phát khi dòng ≥ 80 % ngưỡng quá dòng, Idq driver ≥ 400 mA, INA226 lỗi hoặc sau 3 phút |
+| Bias Calibration | RUN | Cần Bias Source = DAC. **Lưu cài đặt, thoát Calibration** rồi tự động cân Bias 1 rồi Bias 2 (mỗi sò Idq/2), đo Idq tổng và báo "IDQ OK …mA B1=… B2=…" ở dòng INFO |
 
 ---
 
@@ -401,7 +407,7 @@ NORMAL → FOLDBACK (còn 75% → 50%) → LIMIT (còn 25%) → TRIP (cắt 0%, 
 - Ngưỡng mặc định: SWR cảnh báo 2.0 / cắt 4.0; nhiệt độ cảnh báo 75°C / cắt 90°C; dòng điện cảnh báo và cắt theo **OC Limit** đã hiệu chuẩn (Calibration → PA Hardware). OC Limit mặc định **6.0 A** (cảnh báo 75% = 4.5 A, cắt 90% = 5.4 A, ngắt cứng INA226 tại đúng 6.0 A) cho PA 20 W 2×RD16HHF1; máy đã lưu giá trị cũ (10.0 A) thì giữ nguyên — nên chỉnh tay về 6.0 A.
 - **TX BLOCKED: NTC FAULT** — cảm biến nhiệt PA hở hoặc chập (đọc ngoài dải −40…180 °C): máy chặn phát, quạt chạy 100%. Kiểm tra cáp PA và NTC RT200.
 - Khi vào **TRIP**, máy tự chuyển **COOLDOWN** và giữ TX khóa đến khi các thông số về dưới ngưỡng an toàn (~90% mức cảnh báo) rồi mới cho phát lại bình thường.
-- **External ALC** (nếu bật) giảm dần drive khi điện áp phản hồi từ ampli ngoài vượt 70%, không phụ thuộc state machine trên.
+- **ALC Input** (System → External PA, nếu bật) giảm dần drive khi điện áp phản hồi từ ampli ngoài vượt 70%, không phụ thuộc state machine trên.
 - **Power ALC** (luôn chạy khi đã khai báo PA Power khác None) tự bù để công suất ra ăng-ten đúng bằng giá trị đặt ở RF Power, bù cả khi sụt áp nguồn hay đổi băng tần.
 
 ---

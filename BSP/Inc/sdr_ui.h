@@ -37,7 +37,7 @@
 extern "C" {
 #endif
 
-#include "lcd_render.h"    /* SWAP16, Font6x8, LCD_LineFill/Str helpers, LCD_W  */
+#include "lcd_render.h"    /* SWAP16, AA fonts, LCD_LineFill/Text helpers, LCD_W */
 #include "lcd_bus_fmc.h"   /* LCD_PushWindow, LCD_Clear, LCD_FillRect            */
 #include "pa_protect.h"    /* PA_State_t, PA_Fault_t for TX warning overlay      */
 
@@ -112,16 +112,17 @@ extern "C" {
 
 /* ── S-meter bar geometry (MTR zone 310×32; layout in sdr_ui.c) ─────────── *
  *  IARU Region 1 scale: S9 = −73 dBm, 6 dB per S-unit.
- *    S0..S9      : SM_SUNIT_W px per unit           (9 × 16 = 144 px)
+ *    S0..S9      : SM_SUNIT_W px per unit           (9 × 12 = 108 px)
  *    S9..S9+60 dB: SM_OVER_W px                     (72 px, 1.2 px/dB)
- *  Ruler x = SM_START_X .. SM_START_X+SM_RULER_W (4..220); the 2× readout
+ *  Labels 1-3-5-7-9 and +20/+40/+60 sit on one even 24-px pitch.
+ *  Ruler x = SM_START_X .. SM_START_X+SM_RULER_W (4..184); the AA_Large readout
  *  (S-value / SWR) sits right-aligned at x ≤ 308.
  * ─────────────────────────────────────────────────────────────────────────── */
 #define SM_START_X    4U
-#define SM_SUNIT_W   16U
+#define SM_SUNIT_W   12U
 #define SM_OVER_W    72U
-#define SM_RULER_W   (9U * SM_SUNIT_W + SM_OVER_W)   /* 216 px */
-#define SM_S9_X      (SM_START_X + 9U * SM_SUNIT_W)  /* 148    */
+#define SM_RULER_W   (9U * SM_SUNIT_W + SM_OVER_W)   /* 180 px */
+#define SM_S9_X      (SM_START_X + 9U * SM_SUNIT_W)  /* 112    */
 #define SM_DBM_S0    (-127)                          /* S0 edge */
 #define SM_DBM_S9    (-73)
 

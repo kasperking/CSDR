@@ -24,7 +24,7 @@
  *
  *  Include order:
  *    lcd_panel_config.h  (this file, included by lcd_render.h and lcd_bus_fmc.h)
- *    lcd_render.h        (SWAP16, Font6x8, line-buffer helpers)
+ *    lcd_render.h        (SWAP16, AA fonts, line-buffer helpers)
  *    lcd_bus_fmc.h       (LCD_PushWindow, LCD_SetWindow, etc.)
  *    sdr_ui.h            (zone geometry and UI API)
  */
