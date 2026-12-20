@@ -7,15 +7,14 @@
   *  ── 480×320 wide layout (ST7796S / ILI9488) ──────────────────────────────────
   *  ┌─────────────────────────────────────────────────────────────┐  Y=0
   *  │  HEADER  480×24                              13.9V          │
-  *  ├─────────┬────────────────────────────────────┬─────────────┤  Y=24
-  *  │ SBL 80  │  VFO  320×64                       │ SBR 80      │
-  *  │ Mode    │  14.200.000                         │BW 2.7k ST1k│
-  *  │ VFO A/B │  A  USB  RX                         │MIC 25  AT6d│
-  *  │ NR  NB  ├────────────────────────────────────┤DSP  1      │
-  *  │ VOL 78  │  METER  320×32  2-px ruler style    │            │
-  *  │ SQL  0  │  S 1   3   5   7   9  +20 +40      │            │
-  *  │         │  |---|---|---|===|===|  ← 2 px act  │            │
-  *  ├─────────┴────────────────────────────────────┴─────────────┤  Y=120
+  *  ├──────────────────────────────────┬─────────┬────────────┤  Y=24
+  *  │  VFO  310×64                     │ SBL 80  │ SBR 88     │
+  *  │  A 14.200.000              RX    │ Mode    │ BW   2.7K  │
+  *  │                                  │ NR  NB  │ STP   1K   │
+  *  ├──────────────────────────────────┤ VOL 78  │ MIC  25    │
+  *  │  METER  310×32                   │ SQL  0  │ RIT   0    │
+  *  │  S 1  3  5  7  9  +20 +40        │         │            │
+  *  ├──────────────────────────────────┴─────────┴────────────┤  Y=120
   *  │  INFO STRIP  480×24  (function key labels / status text)   │
   *  ├─────────────────────────────────────────────────────────────┤  Y=144
   *  │  SPECTRUM  480×72                                          │
@@ -55,8 +54,13 @@ extern "C" {
 #define HDR_H   24U
 #define HDR_Y2  24U
 
-#define SBL_X    0U
-#define SBL_W   80U
+/* VFO + S-meter left (x 0..309), both sidebars grouped on the right:
+ * SBL x 310..391 (80-px frame + 2-px blank gap), SBR x 392..479.
+ * The gap matches the 2-px gap between vertically stacked badge cells. */
+#define SBL_X  310U          /* VFO_X + VFO_W */
+#define SBL_W   82U          /* SBL_FRAME_W + SBL_GAP */
+#define SBL_FRAME_W 80U      /* framed badge width; layout uses this */
+#define SBL_GAP      2U      /* blank columns between SBL and SBR */
 #define SBL_Y   24U
 #define SBL_H   96U
 #define SBL_Y2 120U
@@ -67,14 +71,14 @@ extern "C" {
 #define SBR_H   96U
 #define SBR_Y2 120U
 
-#define VFO_X   80U
-#define VFO_W  312U
+#define VFO_X    0U
+#define VFO_W  310U
 #define VFO_Y   24U
 #define VFO_H   64U
 #define VFO_Y2  88U
 
-#define MTR_X   80U
-#define MTR_W  312U
+#define MTR_X    0U
+#define MTR_W  310U
 #define MTR_Y   88U
 #define MTR_H   32U
 #define MTR_Y2 120U
@@ -106,7 +110,7 @@ extern "C" {
 /* ── Zoom levels: 0=±24k  1=±12k  2=±6k  3=±3k ─────────────────────────── */
 #define SPEC_ZOOM_COUNT  4U
 
-/* ── S-meter bar geometry (MTR zone 312×32; layout in sdr_ui.c) ─────────── *
+/* ── S-meter bar geometry (MTR zone 310×32; layout in sdr_ui.c) ─────────── *
  *  IARU Region 1 scale: S9 = −73 dBm, 6 dB per S-unit.
  *    S0..S9      : SM_SUNIT_W px per unit           (9 × 16 = 144 px)
  *    S9..S9+60 dB: SM_OVER_W px                     (72 px, 1.2 px/dB)
@@ -169,7 +173,8 @@ extern "C" {
 #define UI_SMETER_ACT     0x0720U   /* bar fill up to S9 — RF green (≈231/255 G, classic meter) */
 #define UI_SMETER_PEAK    0xFFFFU   /* peak-hold mark */
 
-#define UI_STATUS_LBL     0x3433U   /* dimmed label — note: has slight blue tint (B>R) */
+#define UI_STATUS_LBL     0xA514U   /* dimmed label — neutral gray ≈165/255 (was 0x3433
+                                       slate blue: blurry on black, tiring to read) */
 #define UI_STATUS_VAL     0xFFFFU
 #define UI_STATUS_ON      0x07E0U
 #define UI_STATUS_OFF     0xF800U

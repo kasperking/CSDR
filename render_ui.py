@@ -488,9 +488,9 @@ for lbl, fx3 in zip(ftr_lbl, ftr_xs):
 # ══════════════════════════════════════════════════════════════════════════════
 #  17. Zone divider lines
 # ══════════════════════════════════════════════════════════════════════════════
-vline(SBL_X + SBL_W,  SBL_Y, SBL_Y + SBL_H - 1, DIVIDER)
+vline(SBL_X - 1,      SBL_Y, SBL_Y + SBL_H - 1, DIVIDER)
 vline(SBR_X - 1,      SBR_Y, SBR_Y + SBR_H - 1, DIVIDER)
-hline(MTR_Y,          VFO_X, SBR_X - 1,          DIVIDER)
+hline(MTR_Y,          VFO_X, VFO_X + VFO_W - 1, DIVIDER)
 
 # ══════════════════════════════════════════════════════════════════════════════
 #  18. Save

@@ -84,14 +84,14 @@ Phím PW ngoài việc bật/tắt máy còn dùng như một phím **Shift có 
 ```
 ┌─────────────────────────────────────────────────────────────┐
 │ [F] AGC · ATT        HEADER 480×24           13.9V           │  ← ô F (lớp chức năng), điện áp nguồn, cảnh báo phần cứng
-├─────────┬────────────────────────────────────┬─────────────┤
-│ SBL 80  │  VFO  320×64                       │ SBR 80      │
-│ Mode    │  14.200.000                         │BW 2.7k ST1k│
-│ VFO A/B │  A  USB  RX                         │MIC 25  AT6d│
-│ NR  NB  ├────────────────────────────────────┤DSP  1      │
-│ VOL 78  │  METER  320×32 – S-meter dạng thước │            │
-│ SQL  0  │  S 1  3  5  7  9  +20  +40         │            │
-├─────────┴────────────────────────────────────┴─────────────┤
+├──────────────────────────────────┬─────────┬────────────┤
+│  VFO  310×64                     │ SBL 80  │ SBR 88     │
+│  A 14.200.000              RX    │ Mode    │ BW   2.7K  │
+│                                  │ NR  NB  │ STP   1K   │
+├──────────────────────────────────┤ VOL 78  │ MIC  25    │
+│  METER 310×32 – S-meter thước    │ SQL  0  │ RIT   0    │
+│  S 1  3  5  7  9  +20  +40       │         │            │
+├──────────────────────────────────┴─────────┴────────────┤
 │  INFO STRIP 480×24 – nhãn phím chức năng / trạng thái       │
 ├─────────────────────────────────────────────────────────────┤
 │  SPECTRUM 480×72                                            │
@@ -123,12 +123,12 @@ Ghi chú chung:
 
 ## 4. Vận hành cơ bản
 
-- **Chỉnh tần số**: xoay encoder — bước nhảy theo **Step** hiện hành (hiển thị ở sidebar phải trên panel lớn, hoặc STATUS bar trên panel nhỏ).
+- **Chỉnh tần số**: xoay encoder — bước nhảy theo **Step** hiện hành (hiển thị ở ô STP, cột ngoài cùng bên phải trên panel lớn, hoặc STATUS bar trên panel nhỏ).
 - **Đổi Step**: nhấn encoder (ngoài menu) để xoay vòng 1Hz → 10Hz → 100Hz → 1kHz → 10kHz → 100kHz; hoặc vào **Tuning → Step**.
 - **Đổi băng tần**: nhấn nhanh **BAND** để nhảy băng kế tiếp, hoặc giữ **BAND** để mở bảng chọn nhanh 2 cột (10 băng: 160m–10m). Máy tự chuyển bộ lọc BPF/LPF tương ứng. Muốn lùi băng: bật **F** (nhấn nhanh PW) rồi nhấn **BAND**.
 - **Đổi mode**: nhấn nhanh **MODE** để xoay vòng AM→FM→USB→LSB→CW→DIGU→DIGL, hoặc giữ **MODE** để mở bảng chọn nhanh. Muốn lùi mode: **F** + **MODE**.
 - **Đảo VFO A/B**: nhấn nhanh **F3** khi menu đang đóng. Chép VFO đang dùng sang VFO kia (A=B): **F** + **F3**.
-- **RIT** (Receiver Incremental Tuning): chỉnh trong **RX → RIT(Hz)**, hoặc nhanh hơn: bật **F** rồi **xoay encoder** (±10 Hz mỗi nấc), **nhấn encoder** để về 0. Phạm vi ±999 Hz — chỉ lệch tần số thu, không ảnh hưởng tần số phát. Giá trị RIT khác 0 hiển thị ở sidebar phải và dòng phụ dưới VFO. RIT **không được lưu** vào bộ nhớ khi tắt máy (luôn về 0 khi khởi động lại), theo thiết kế.
+- **RIT** (Receiver Incremental Tuning): chỉnh trong **RX → RIT(Hz)**, hoặc nhanh hơn: bật **F** rồi **xoay encoder** (±10 Hz mỗi nấc), **nhấn encoder** để về 0. Phạm vi ±999 Hz — chỉ lệch tần số thu, không ảnh hưởng tần số phát. Giá trị RIT khác 0 hiển thị ở ô RIT (cột ngoài cùng bên phải) và dòng phụ dưới VFO. RIT **không được lưu** vào bộ nhớ khi tắt máy (luôn về 0 khi khởi động lại), theo thiết kế.
   - Mỗi VFO giữ RIT riêng; khi đảo A↔B, RIT của VFO mới được áp dụng ngay. RIT vẫn còn hiệu lực sau khi rút/cắm lại cáp USB. Phần mềm CAT vẫn có thể bật/tắt RIT bằng lệnh RT; lần chỉnh RIT kế tiếp trên máy sẽ lại áp dụng theo giá trị (khác 0 = bật).
 - **RX Shift**: dịch dải nghe (IF shift) ±2000 Hz mà không đổi tần số VFO — hữu ích khi có nhiễu/đài lân cận đè lên tín hiệu cần nghe (**RX → RX Shift**).
 - **Zoom phổ**: giữ encoder để xoay vòng span ±24k → ±12k → ±6k → ±3k, hoặc vào **RX → Span**.

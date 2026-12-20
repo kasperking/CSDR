@@ -1007,7 +1007,7 @@ void SDR_UI_DrawHeader(const SDR_UI_State_t *ui)
 }
 
 /* ════════════════════════════════════════════════════════════════════════════
- *  SDR_UI_DrawSidebarLeft  (SBL_W=80 × SBL_H=96)
+ *  SDR_UI_DrawSidebarLeft  (SBL_W=82 = 80-px frame + 2-px gap × SBL_H=96)
  *
  *  4 items × 24 rows each:
  *   0: Mode   1: NR/NB   2: VOL   3: SQL
@@ -1051,11 +1051,11 @@ void SDR_UI_DrawSidebarLeft(const SDR_UI_State_t *ui)
   const char *mode_str = (ui->mode < 7U) ? sbl_mode_s[ui->mode] : "---";
   uint16_t    mode_col = (ui->mode < 7U) ? sbl_mode_col[ui->mode] : UI_STATUS_LBL;
   /* Mode value centred — "DIGU"(48 px) leaves no room for a MED label */
-  uint16_t    mode_x   = (uint16_t)((SBL_W - med_str_w(mode_str)) / 2U);
+  uint16_t    mode_x   = (uint16_t)((SBL_FRAME_W - med_str_w(mode_str)) / 2U);
   uint16_t nr_bg = ui->nr_on ? UI_STATUS_ON : UI_STATUS_OFF;
   uint16_t nb_bg = ui->nb_on ? UI_STATUS_ON : UI_STATUS_OFF;
-  uint16_t vol_x = (uint16_t)(SBL_W - 2U - med_str_w(vol_str));
-  uint16_t sql_x = (uint16_t)(SBL_W - 2U - med_str_w(sql_str));
+  uint16_t vol_x = (uint16_t)(SBL_FRAME_W - 2U - med_str_w(vol_str));
+  uint16_t sql_x = (uint16_t)(SBL_FRAME_W - 2U - med_str_w(sql_str));
 
   for (uint8_t i = 0; i < 4U; i++) {
     uint16_t y0 = (uint16_t)(i * item_h);
@@ -1071,7 +1071,7 @@ void SDR_UI_DrawSidebarLeft(const SDR_UI_State_t *ui)
        * x=2 text margin clear of the frame */
       if (row == 0U || row == (uint16_t)(item_h - 1U)) continue;
       if (row == 1U || row == (uint16_t)(item_h - 2U)) {
-        LCD_LineFill(ln, 1U, (uint16_t)(SBL_W - 2U), UI_DIVIDER);
+        LCD_LineFill(ln, 1U, (uint16_t)(SBL_FRAME_W - 2U), UI_DIVIDER);
         continue;
       }
 
@@ -1124,7 +1124,7 @@ void SDR_UI_DrawSidebarLeft(const SDR_UI_State_t *ui)
       /* 1-px side rails — drawn after content so full-width MED glyph cells
        * (e.g. a value right-aligned to x=78) can't punch through the frame */
       LCD_LineFill(ln, 0U, 1U, UI_DIVIDER);
-      LCD_LineFill(ln, (uint16_t)(SBL_W - 1U), 1U, UI_DIVIDER);
+      LCD_LineFill(ln, (uint16_t)(SBL_FRAME_W - 1U), 1U, UI_DIVIDER);
     }
   }
 
@@ -1518,7 +1518,7 @@ void SDR_UI_DrawVFO(const SDR_UI_State_t *ui)
   RuntimeDiag_VfoReport(s_vfo_glyph_count, s_vfo_skip_count, s_max_vfo_us);
 }
 
-/* ── RX S-meter / TX meter — shared bar layout (MTR zone, 312×32) ────────── *
+/* ── RX S-meter / TX meter — shared bar layout (MTR zone, 310×32) ────────── *
  *
  *  Row map:
  *    rows  0– 9   scale labels (Font8x10)                 │ right readout:
