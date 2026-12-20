@@ -183,8 +183,8 @@ static HAL_StatusTypeDef gt_write8(uint16_t reg, uint8_t val)
  *   2. scale raw → portrait pixels (LCD_H × LCD_W);
  *   3. rotate: x = LCD_W−1 − py, y = px;
  *   4. field corrections TOUCH_EXTRA_* (INV_X + INV_Y together = 180°). */
-#if HW_LCD_MADCTL != 0xE8U
-#  warning "touch_gt911: mapping assumes MADCTL 0xE8 - check map_point()"
+#if (HW_LCD_MADCTL & 0xE0U) != 0xE0U   /* MY|MX|MV; BGR bit irrelevant */
+#  warning "touch_gt911: mapping assumes MADCTL 0xE8/0xE0 - check map_point()"
 #endif
 static void map_point(uint16_t rx, uint16_t ry, uint16_t *sx, uint16_t *sy)
 {

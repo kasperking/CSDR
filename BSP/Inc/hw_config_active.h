@@ -1,7 +1,7 @@
 /* hw_config_active.h -- CSDR Hardware Configuration (auto-generated)
  * DO NOT EDIT -- regenerate with:  python tools/hw_config.py
  *
- * Generated  : 2026-09-20 17:06:39
+ * Generated  : 2026-12-20 13:45:28
  * Controller : ST7796
  * Orientation: Landscape BGR
  * FMC width  : 16-bit
@@ -12,6 +12,7 @@
  * SAI1       : 12.2881 MHz  (PLL2 M=2 N=58 P=59)
  * Storage    : W25Q NOR  W25Q64  64 Mbit
  * Encoder    : EC11 mechanical  (4 count/step)
+ * Touch      : None
  */
 
 #ifndef HW_CONFIG_ACTIVE_H
@@ -19,11 +20,14 @@
 
 /* -- Panel ---------------------------------------------------------------
  * HW_LCD_PANEL is read by lcd_panel_config.h to select the driver path.
- * LCD_W / LCD_H are provided here so portrait and landscape both resolve
- * correctly without editing lcd_panel_config.h.                          */
+ * LCD_W / LCD_H: 480x320 landscape (the only UI layout).                 */
 #define HW_LCD_PANEL        1   /* ST7796 */
 #define LCD_W               480U
 #define LCD_H               320U
+
+/* -- Display inversion ---------------------------------------------------
+ * 1 = send INVON in init (ILI9488 IPS modules).  Ignored by ST7796.   */
+#define HW_LCD_INVERT       0
 
 /* -- MADCTL (register 0x36) ----------------------------------------------
  * MY|MX|MV|BGR  landscape, BGR filter                                 */
@@ -128,5 +132,13 @@
  * between steps, so it is independent of PPR. Turn it off with
  * ENC_ACCEL_ENABLE in encoder_config.h if the knob feels too twitchy. */
 #define HW_ENC_PROFILE      1   /* EC11 mechanical */
+
+/* -- Capacitive touch panel ----------------------------------------------
+ * HW_HAS_TOUCH is read by touch_gt911.h (HAS_TOUCH_GT911).
+ *   0 = no CTP fitted (HP35006-D): driver compiled out -- no I2C probes,
+ *       no touch UI, no selftest item.
+ *   1 = GT911 CTP (HP35006-DCT) on UI_PCB J3, RST = PCA9555 P0.4,
+ *       INT = P0.3: tap/drag tuning + pinch zoom on SPEC/WF.           */
+#define HW_HAS_TOUCH        0   /* none */
 
 #endif /* HW_CONFIG_ACTIVE_H */

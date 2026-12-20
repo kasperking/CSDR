@@ -112,6 +112,14 @@ SETTINGS = OrderedDict([
         ]),
         "default": "EC11",
     }),
+    ("touch_panel", {
+        "label":   "Touch Panel",
+        "choices": OrderedDict([
+            ("NONE",  "None   (HP35006-D, no CTP; driver compiled out)"),
+            ("GT911", "GT911  (HP35006-DCT CTP on J3; RST/INT via PCA9555 P0.4/P0.3)"),
+        ]),
+        "default": "NONE",
+    }),
     ("hse_source", {
         "label":   "HSE Source",
         "choices": OrderedDict([
@@ -180,7 +188,7 @@ PRESETS = OrderedDict([
             "board_type":      "TEST",   "dma_chunk_rows":  "8",
             "hse_source":      "CRYSTAL","hse_freq_hz":     "25000000",
             "storage_type":    "W25Q_NOR", "w25q_model":    "W25Q128",
-            "encoder_type":    "EC11",
+            "encoder_type":    "EC11",    "touch_panel":     "NONE",
         },
     }),
     ("hw_prod_v1", {
@@ -191,7 +199,7 @@ PRESETS = OrderedDict([
             "board_type":      "PRODUCTION", "dma_chunk_rows": "8",
             "hse_source":      "CRYSTAL","hse_freq_hz":     "24000000",
             "storage_type":    "W25Q_NOR", "w25q_model":    "W25Q128",
-            "encoder_type":    "EC11",
+            "encoder_type":    "EC11",    "touch_panel":     "NONE",
         },
     }),
     ("hw_long_fpc_debug", {
@@ -202,7 +210,7 @@ PRESETS = OrderedDict([
             "board_type":      "LONG_FPC", "dma_chunk_rows": "8",
             "hse_source":      "CRYSTAL","hse_freq_hz":     "25000000",
             "storage_type":    "W25Q_NOR", "w25q_model":    "W25Q128",
-            "encoder_type":    "EC11",
+            "encoder_type":    "EC11",    "touch_panel":     "NONE",
         },
     }),
     ("hw_ili9488", {
@@ -214,7 +222,7 @@ PRESETS = OrderedDict([
             "board_type":      "TEST",   "dma_chunk_rows":  "8",
             "hse_source":      "CRYSTAL","hse_freq_hz":     "25000000",
             "storage_type":    "W25Q_NOR", "w25q_model":    "W25Q128",
-            "encoder_type":    "EC11",
+            "encoder_type":    "EC11",    "touch_panel":     "NONE",
         },
     }),
 ])
@@ -611,6 +619,7 @@ def resolve(cfg):
     pll2    = compute_pll2(hse_hz) or _pll_fallback()
     storage = resolve_storage(cfg)
     encoder = resolve_encoder(cfg)
+    touch   = 1 if cfg.get("touch_panel", "NONE") == "GT911" else 0
 
     fmc_16bit = cfg.get("fmc_bus_width", "8BIT") == "16BIT"
 
@@ -634,6 +643,7 @@ def resolve(cfg):
         "pll2":                 pll2,
         "storage":              storage,
         "encoder":              encoder,
+        "touch":                touch,
     }
 
 
@@ -745,6 +755,7 @@ def generate_header(cfg, r):
         f" * SAI1       : {sai_mhz:.4f} MHz  (PLL2 M={p2['m']} N={p2['n']} P={p2['p']})\n"
         f" * Storage    : {storage_comment}\n"
         f" * Encoder    : {enc['label']}  ({enc['counts_step']} count/step)\n"
+        f" * Touch      : {'GT911 CTP' if r['touch'] else 'None'}\n"
         " */\n"
         "\n"
         "#ifndef HW_CONFIG_ACTIVE_H\n"
@@ -837,6 +848,14 @@ def generate_header(cfg, r):
         " * between steps, so it is independent of PPR. Turn it off with\n"
         " * ENC_ACCEL_ENABLE in encoder_config.h if the knob feels too twitchy. */\n"
         f"#define HW_ENC_PROFILE      {enc['profile_id']}   /* {enc['label']} */\n"
+        "\n"
+        "/* -- Capacitive touch panel ----------------------------------------------\n"
+        " * HW_HAS_TOUCH is read by touch_gt911.h (HAS_TOUCH_GT911).\n"
+        " *   0 = no CTP fitted (HP35006-D): driver compiled out -- no I2C probes,\n"
+        " *       no touch UI, no selftest item.\n"
+        " *   1 = GT911 CTP (HP35006-DCT) on UI_PCB J3, RST = PCA9555 P0.4,\n"
+        " *       INT = P0.3: tap/drag tuning + pinch zoom on SPEC/WF.           */\n"
+        f"#define HW_HAS_TOUCH        {r['touch']}   /* {'GT911' if r['touch'] else 'none'} */\n"
         "\n"
         "#endif /* HW_CONFIG_ACTIVE_H */\n"
     )
@@ -1085,6 +1104,8 @@ def apply_config(cfg):
     print(f"  Board   : {BOARD_LABEL[cfg['board_type']]}")
     print(f"  Encoder : {e['label']}  ({e['counts_step']} count/step,"
           f" {e['guard_ms']} ms guard)  HW_ENC_PROFILE = {e['profile_id']}")
+    print(f"  Touch   : {'GT911 CTP' if r['touch'] else 'None'}"
+          f"  HW_HAS_TOUCH = {r['touch']}")
     print(f"  HSE     : {r['hse_hz']/1e6:.3f} MHz  {cfg['hse_source']}"
           f"  ({r['hse_rcc_mode']})")
     print(f"  PLL1    : M={p1['m']} N={p1['n']} P={p1['p']}"
@@ -1371,6 +1392,7 @@ def print_main_menu(cfg, errors, warnings):
     print(f"    Encoder: {r['encoder']['label']}"
           f"  ({r['encoder']['counts_step']} count/step,"
           f" {r['encoder']['guard_ms']} ms guard)")
+    print(f"    Touch  : {'GT911 CTP' if r['touch'] else 'None'}")
     print(f"    HSE    : {hz_str}")
     print(f"           -> {pll1_str}")
     print(f"           -> {pll2_str}")
@@ -1451,6 +1473,8 @@ def cmd_show():
           f"  ({r['encoder']['counts_step']} count/step,"
           f" {r['encoder']['guard_ms']} ms guard)"
           f"  HW_ENC_PROFILE = {r['encoder']['profile_id']}")
+    print(f"    Touch  : {'GT911 CTP' if r['touch'] else 'None'}"
+          f"  HW_HAS_TOUCH = {r['touch']}")
     print(f"    HSE    : {hz_str}")
     print(f"           -> {pll1_str}")
     print(f"           -> {pll2_str}")

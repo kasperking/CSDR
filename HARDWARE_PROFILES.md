@@ -90,6 +90,8 @@ named hardware profile, or choose **Generate** to write the header.
 | HSE Frequency | 24 / 25 / 26 MHz or custom | PLL input; determines SYSCLK and SAI1 |
 | Ext NVM Storage | None / I2C EEPROM / SPI EEPROM / W25Q NOR | Generates storage type flags and capability flags |
 | W25Q Model *(sub)* | W25Q16/32/64/128 / Custom Mbit | Geometry defines; shown only when W25Q NOR selected |
+| Front-panel Encoder | EC11 / Optical 4 cnt/det / Optical 1 cnt/det | `HW_ENC_PROFILE` → counts per step + direction guard (`encoder_config.h`) |
+| Touch Panel | None / GT911 | `HW_HAS_TOUCH`: 0 = HP35006-D without CTP, `touch_gt911.c` compiled out (no I2C probes, no touch UI); 1 = HP35006-DCT GT911 on UI_PCB J3 (RST = PCA9555 P0.4, INT = P0.3) — tap/drag tuning + pinch zoom. Default None until touch is confirmed for production. |
 
 ### MADCTL resolution table
 

@@ -28,9 +28,17 @@ extern "C" {
 #include <stdint.h>
 #include <stdbool.h>
 
-/* 0 = CTP not fitted (HP35006-D without touch): every call is a no-op. */
+/* Fitted or not comes from the hardware profile (tools/hw_config.py →
+ * "Touch Panel" → HW_HAS_TOUCH in hw_config_active.h).  0 = CTP not fitted
+ * (HP35006-D): the driver is compiled out and every call is a no-op — no
+ * I2C probes, no touch UI.  Missing from an old profile header → 0. */
+#include "hw_config_active.h"
 #ifndef HAS_TOUCH_GT911
-#  define HAS_TOUCH_GT911  1
+#  if defined(HW_HAS_TOUCH)
+#    define HAS_TOUCH_GT911  HW_HAS_TOUCH
+#  else
+#    define HAS_TOUCH_GT911  0
+#  endif
 #endif
 
 /* Orientation corrections applied AFTER the default mapping (vendor demo
