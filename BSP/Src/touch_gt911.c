@@ -7,7 +7,10 @@
   *    RST low, INT low ............. >= 10 ms   (we use 20 ms)
   *    RST high (INT still low) ..... address latched = 0x5D, wait >= 5 ms
   *    INT held low ................. 50 ms      ("INT sync")
-  *    INT -> input (GT911 drives it from here on), wait 10 ms, probe.
+  *    INT -> input (GT911 drives it from here on), wait 50 ms, probe
+  *    (~106 ms after RST rises; the vendor demo waits 100 ms).
+  *  The vendor demo selects 0x14 (INT high at RST rise); we select 0x5D and
+  *  probe() falls back to 0x14, so either strap works.
   *
   *  Audio/USB rule: every step is gated by HAL_GetTick(), no HAL_Delay.  One
   *  RUN poll = one 1-byte status read (idle) or status + 8-byte point read
@@ -49,7 +52,7 @@ extern I2C_HandleTypeDef hi2c2;
 #define T_RST_LOW_MS        20U
 #define T_RST_HIGH_MS        6U
 #define T_INT_SYNC_MS       50U
-#define T_BOOT_MS           10U
+#define T_BOOT_MS           50U      /* vendor demo waits 100 ms after RST↑ */
 #define T_BACKOFF_MS      1000U
 #define T_ABSENT_MS      10000U
 #define T_RELEASE_MS       200U      /* no report this long -> synthetic UP */
@@ -168,34 +171,36 @@ static HAL_StatusTypeDef gt_write8(uint16_t reg, uint8_t val)
 }
 
 /* Raw sensor point -> screen pixel.
- * 1. Bring the point to the panel's native portrait frame (short side = x).
- *    Some CTP configs report already-landscape; detect by res_x > res_y.
- * 2. Undo MADCTL: MX mirrors native columns, MY native rows, MV exchanges.
- * 3. Field corrections TOUCH_EXTRA_*.                                       */
+ *
+ * The CTP raw frame is the panel's upright PORTRAIT frame (short side = x):
+ * the vendor demo (EYA gt911.c, HP35006-DCT) maps portrait as x = raw_x,
+ * y = raw_y and landscape as x = W − raw_y, y = raw_x.  Our MADCTL 0xE8
+ * landscape is that same +90° rotation: 0xE8 differs from the ST7796 upright
+ * portrait 0x48 (MX) by MV·MY, i.e. a rotation — NOT a reflection.  (The
+ * 12-20 first cut derived the mapping from the MADCTL bits directly; that
+ * ignores the panel's built-in MX and produced a mirror image.)
+ *   1. transpose if the CTP config reports landscape (res_x > res_y);
+ *   2. scale raw → portrait pixels (LCD_H × LCD_W);
+ *   3. rotate: x = LCD_W−1 − py, y = px;
+ *   4. field corrections TOUCH_EXTRA_* (INV_X + INV_Y together = 180°). */
+#if HW_LCD_MADCTL != 0xE8U
+#  warning "touch_gt911: mapping assumes MADCTL 0xE8 - check map_point()"
+#endif
 static void map_point(uint16_t rx, uint16_t ry, uint16_t *sx, uint16_t *sy)
 {
-  uint32_t nx = rx, ny = ry;
+  uint32_t px = rx, py = ry;
   uint32_t rmx = s_res_x ? s_res_x : 1U;
   uint32_t rmy = s_res_y ? s_res_y : 1U;
   if (rmx > rmy) {                     /* CTP reports landscape: transpose */
-    uint32_t t = nx; nx = ny; ny = t;
+    uint32_t t = px; px = py; py = t;
     t = rmx; rmx = rmy; rmy = t;
   }
 
-  const uint8_t mad = (uint8_t)HW_LCD_MADCTL;
-  const bool mv = (mad & 0x20U) != 0U;
-  const bool mx = (mad & 0x40U) != 0U;
-  const bool my = (mad & 0x80U) != 0U;
-  const uint32_t nw = mv ? LCD_H : LCD_W;   /* native width (short side)  */
-  const uint32_t nh = mv ? LCD_W : LCD_H;   /* native height              */
+  px = (px * LCD_H) / rmx;  if (px >= LCD_H) px = LCD_H - 1U;   /* short side */
+  py = (py * LCD_W) / rmy;  if (py >= LCD_W) py = LCD_W - 1U;   /* long side  */
 
-  nx = (nx * nw) / rmx;  if (nx >= nw) nx = nw - 1U;
-  ny = (ny * nh) / rmy;  if (ny >= nh) ny = nh - 1U;
-  if (mx) nx = nw - 1U - nx;
-  if (my) ny = nh - 1U - ny;
-
-  uint32_t x = mv ? ny : nx;
-  uint32_t y = mv ? nx : ny;
+  uint32_t x = LCD_W - 1U - py;
+  uint32_t y = px;
 
 #if TOUCH_EXTRA_SWAP
   { uint32_t t = x; x = (y * LCD_W) / LCD_H; y = (t * LCD_H) / LCD_W; }

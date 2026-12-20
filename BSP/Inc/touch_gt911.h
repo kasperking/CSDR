@@ -33,8 +33,9 @@ extern "C" {
 #  define HAS_TOUCH_GT911  1
 #endif
 
-/* Orientation corrections applied AFTER the MADCTL-derived mapping.
- * Leave 0; flip one on the bench if a tap lands mirrored/rotated. */
+/* Orientation corrections applied AFTER the default mapping (vendor demo
+ * landscape: x = W − raw_y, y = raw_x).  Leave 0; if taps land rotated by
+ * 180° set INV_X and INV_Y together. */
 #ifndef TOUCH_EXTRA_SWAP
 #  define TOUCH_EXTRA_SWAP   0   /* swap x/y (then rescale) */
 #endif
