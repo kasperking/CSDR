@@ -97,6 +97,11 @@ SDR_State_t g_sdr = {
   .nb_level      = 50U,     /* moderate intensity; raise for more aggressive blanking */
   .nr_level      = 50U,     /* half dry/wet mix; 100 = pure LMS prediction */
   .display_dirty = DIRTY_ALL,
+  /* USB On: same as Factory Reset.  These defaults stand whenever the
+   * settings blob fails to load, and the next debounced save persists them;
+   * 0 (Off) here once froze USB audio into silence (every ISO IN packet an
+   * underrun) until the user re-enabled it in the menu. */
+  .usb_mode      = 1U,
   .lo_offset_hz  = LO_OFFSET_DEFAULT,
   .mic_gain      = 50,
   .digi_gain     = 70,
@@ -557,8 +562,10 @@ void CSDR_Init(void)
   HAL_TIM_PWM_Start(&htim8, TIM_CHANNEL_4);
   __HAL_TIM_SET_COMPARE(&htim8, TIM_CHANNEL_4, 800U);
 
-  /* Default: IQ stream (preserves pre-existing behavior; not persisted in Flash) */
-  g_sdr.usb_iq_stream = true;
+  /* Default when the settings blob does not load: demodulated audio, as
+   * Factory Reset sets it.  (usb_iq_stream IS persisted — a default of IQ
+   * here got saved and left WSJT-X & co. hearing raw IQ.) */
+  g_sdr.usb_iq_stream = false;
 
   /* Flash: load settings */
   bool boot_flash_ok = (W25Q_Init(&g_flash, &hspi3, FLASH_CS_GPIO_Port, FLASH_CS_Pin) == HAL_OK);
