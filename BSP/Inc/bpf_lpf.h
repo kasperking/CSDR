@@ -57,6 +57,8 @@
   *
   *  ── LPF (74HC238 3-to-8 Decoder) ────────────────────────
   *  PC0 LPF_A0, PC1 LPF_A1, PB5 LPF_A2 – decoder address (A2:A1:A0)
+  *  NOTE (PA_PCB 2026-12-23): nets LPF_A0/LPF_A2 are crossed at U400 —
+  *  LPF_A0 drives decoder A2, LPF_A2 drives A0; set_lpf_ch() swaps bit0/bit2.
   *  Decoder enable pins E1/E2/E3 are hardwired on PCB (always enabled).
   *  Enum value = decoder address: (uint8_t)lpf_band_t → A2:A1:A0 directly.
   *

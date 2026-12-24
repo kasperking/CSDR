@@ -21,7 +21,8 @@
  *       HIGH until the first word is shifted+latched.
  *       Exactly one of the 4 mux-side OE bits may be LOW at a time (never
  *       two — would join TX/RX paths, or bank A/B, through the filters).
- *  LPF: LPF_A0=PC0, LPF_A1=PC1, LPF_A2=PB5 (74HC238 address)
+ *  LPF: LPF_A0=PC0, LPF_A1=PC1, LPF_A2=PB5 (74HC238 address; A0/A2 crossed
+ *       at U400 on PA_PCB — see set_lpf_ch())
  *  T/R: T_R_SW=PB2 (relay control) */
 
 /* 74AHC595 output bit positions (QA=bit0 .. QH=bit7); see bpf_lpf.h.
@@ -141,14 +142,19 @@ static uint8_t bpf595_word(rf_mode_t mode, bpf_filter_t filter)
   return word;
 }
 
+/* PA_PCB 2026-12-23: LPF_A0/LPF_A2 are crossed at the 74HC238 (U400) for
+ * planar routing of the north corridor — net LPF_A0 lands on decoder pin A2
+ * and net LPF_A2 on pin A0 (LPF_A1 → A1 unchanged).  So the MCU pin named
+ * LPF_A0 carries address bit2 and LPF_A2 carries bit0.  The boot default
+ * 111 (Y7, all relays off) is symmetric and unaffected. */
 static void set_lpf_ch(uint8_t ch)
 {
   HAL_GPIO_WritePin(LPF_A0_GPIO_Port, LPF_A0_Pin,
-                    (ch & 0x01U) ? GPIO_PIN_SET : GPIO_PIN_RESET);
+                    (ch & 0x04U) ? GPIO_PIN_SET : GPIO_PIN_RESET);
   HAL_GPIO_WritePin(LPF_A1_GPIO_Port, LPF_A1_Pin,
                     (ch & 0x02U) ? GPIO_PIN_SET : GPIO_PIN_RESET);
   HAL_GPIO_WritePin(LPF_A2_GPIO_Port, LPF_A2_Pin,
-                    (ch & 0x04U) ? GPIO_PIN_SET : GPIO_PIN_RESET);
+                    (ch & 0x01U) ? GPIO_PIN_SET : GPIO_PIN_RESET);
 }
 
 /* USER CODE END 0 */
