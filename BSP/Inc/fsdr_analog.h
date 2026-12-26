@@ -151,9 +151,19 @@ float    Analog_SwrGammaRaw(uint16_t vfor, uint16_t vref);
  *   Temp >= FAN_TEMP_START_C → duty tuyến tính từ MIN→MAX
  *   Temp >= FAN_TEMP_FULL_C  → duty = MAX (full speed)
  *   Temp >= 75°C             → cảnh báo, giảm công suất TX
+ *   Fan_SetEnabled(false)    → duty = 0 ở mọi nhiệt độ (máy fanless);
+ *                              bảo vệ nhiệt trong pa_protect.c vẫn chạy
  * ══════════════════════════════════════════════════════════ */
 
 void Fan_Init(void);
+
+/**
+  * @brief  Bật/tắt điều khiển quạt (menu System → Cooling Fan).
+  *         false = máy không quạt: dừng ngay và Fan_Update không bật lại,
+  *         kể cả khi NTC lỗi.  true = tự động theo nhiệt độ (mặc định).
+  */
+void Fan_SetEnabled(bool on);
+bool Fan_IsEnabled(void);
 
 /**
   * @brief  Cập nhật tốc độ quạt theo nhiệt độ.

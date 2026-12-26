@@ -452,6 +452,7 @@ static void csdr_save_settings(void)
   fs.usb_iq_stream   = g_sdr.usb_iq_stream;
   fs.ext_alc_on      = g_sdr.ext_alc_on;
   fs.ext_alc_range   = g_sdr.ext_alc_range;
+  fs.fan_off         = Fan_IsEnabled() ? 0U : 1U;       /* 0 = old blob → AUTO */
   fs.ext_pa_on      = g_sdr.ext_pa_on ? 1U : 0U;
   fs.ext_pa_delay_p1 = (uint8_t)(g_sdr.ext_pa_delay_ms + 1U); /* ms+1: 0 = old blob */
   fs.ext_pa_drv      = g_sdr.ext_pa_max_drive;
@@ -603,6 +604,7 @@ void CSDR_Init(void)
       g_sdr.ext_alc_on    = fs.ext_alc_on;
       /* Carved from si5351_cal tail: old blobs read 0 → −4 V */
       g_sdr.ext_alc_range = (fs.ext_alc_range <= 2U) ? fs.ext_alc_range : 0U;
+      Fan_SetEnabled(fs.fan_off != 1U);   /* 0 = old blob → AUTO */
       /* Ext PA: fields carved from si5351_cal tail — 0 = pre-ext-pa blob */
       g_sdr.ext_pa_on       = (fs.ext_pa_on == 1U);
       g_sdr.ext_pa_delay_ms = (fs.ext_pa_delay_p1 >= 1U && fs.ext_pa_delay_p1 <= 51U)
@@ -2412,6 +2414,7 @@ static void csdr_factory_reset(void)
    * not silently discard hours of antenna tuning data. */
   ATU_SetEnabled(false);
   ATU_SetAuto(false);
+  Fan_SetEnabled(true);   /* AUTO is the safe default: harmless with no fan fitted */
   g_sdr.mic_gain         = 50;
   g_sdr.digi_gain        = 70;
   g_sdr.tx_power         = 100U;

@@ -15,6 +15,7 @@ extern TIM_HandleTypeDef htim17;   /* Fan — TIM17_CH1 = PB9 */
 FSDR_Analog_t g_analog = {0};
 
 static uint8_t  s_fan_pct   = 0U;
+static bool     s_fan_enabled = true;   /* false = máy fanless (menu Cooling Fan) */
 static bool     s_pwr_held  = false;
 static uint32_t s_btn_down_tick = 0U;
 /* USER CODE END PV */
@@ -467,6 +468,17 @@ void Fan_Stop(void)
   Fan_SetPercent(0U);
 }
 
+void Fan_SetEnabled(bool on)
+{
+  s_fan_enabled = on;
+  Fan_Update(g_analog.temp_c);   /* áp dụng ngay, không chờ nhịp 1 s */
+}
+
+bool Fan_IsEnabled(void)
+{
+  return s_fan_enabled;
+}
+
 uint8_t Fan_GetPercent(void)
 {
   return s_fan_pct;
@@ -477,6 +489,7 @@ uint8_t Fan_GetPercent(void)
   *         temp_c10 < 400  → off
   *         temp_c10 = 400  → minimum speed
   *         temp_c10 >= 650 → full speed
+  *         Quạt bị tắt trong menu (fanless) → luôn off
   */
 void Fan_Update(int16_t temp_c10)
 {
@@ -484,7 +497,9 @@ void Fan_Update(int16_t temp_c10)
   int16_t t_start = (int16_t)(FAN_TEMP_START_C * 10);
   int16_t t_full  = (int16_t)(FAN_TEMP_FULL_C  * 10);
 
-  if (g_analog.ntc_fault) {
+  if (!s_fan_enabled) {
+    Fan_SetPercent(0U);
+  } else if (g_analog.ntc_fault) {
     Fan_SetPercent(100U);   /* không biết nhiệt độ → làm mát tối đa */
   } else if (temp_c10 < t_start) {
     Fan_SetPercent(0U);

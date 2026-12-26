@@ -209,7 +209,10 @@ typedef struct {
   /* ── SI5351 per-band calibration (future) — tail carved for Ext PA
    *    (array was [32], never written → old blobs read 0 in the new
    *    fields; offsets of everything after are unchanged) ─────────── */
-  uint8_t    si5351_cal[18];
+  uint8_t    si5351_cal[17];
+  uint8_t    fan_off;            /* Cooling fan: 0=AUTO (also the pre-field blob
+                                    value) 1=OFF (fanless build).  Carved from
+                                    the si5351_cal tail — no reset           */
   uint8_t    ext_alc_range;      /* External-amp ALC input range: 0=−4 V (also
                                     the pre-field blob value) 1=−8 V 2=−12 V.
                                     Carved từ si5351_cal tail — no reset    */
