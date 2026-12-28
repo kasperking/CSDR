@@ -13,7 +13,7 @@
   *  Idq = dòng hiện tại − dòng nền, cập nhật ~5 lần/giây.
   *
   *  Chế độ (xoay encoder, chỉ khi Bias Source = DAC):
-  *    DRIVER : DAC hai sò cuối giữ 0 → Idq chỉ còn driver PD85004 → vặn RV300.
+  *    DRIVER : DAC hai sò cuối giữ 0 → Idq chỉ còn driver RD06HHF1 → vặn RV300.
   *    ALL    : sò cuối theo Bias 1/Bias 2 (DAC) hoặc RV200/RV201 (FIXED)
   *             → Idq tổng toàn PA.  Bias Source = FIXED chỉ có chế độ này.
   *
@@ -49,12 +49,12 @@ extern "C" {
 #include <stdint.h>
 #include <stdbool.h>
 
-/* Idq driver PD85004 tham chiếu (vạch trên thanh) — HD lắp ráp §4 bước I.
- * 150 mA từ mô phỏng tools/pa_sim 2026-12-28; [CẦN XÁC NHẬN] bằng đo thật. */
-#define PA_IDQV_DRIVER_REF_MA  150U
+/* Idq driver RD06HHF1 tham chiếu (vạch trên thanh) — HD lắp ráp §4 bước I.
+ * 200 mA từ mô phỏng tools/pa_sim 2026-12-28; [CẦN XÁC NHẬN] bằng đo thật. */
+#define PA_IDQV_DRIVER_REF_MA  200U
 /* Thang thanh ở chế độ DRIVER */
-#define PA_IDQV_DRIVER_FS_MA   300U
-/* Ngắt phát khi Idq driver vượt mức này (vặn nhầm chiều / PD85004 chập) */
+#define PA_IDQV_DRIVER_FS_MA   400U
+/* Ngắt phát khi Idq driver vượt mức này (vặn nhầm chiều / Q300 chập) */
 #define PA_IDQV_DRIVER_MAX_MA  400U
 /* Thời gian phát tối đa một lượt — đủ để vặn trimmer, không để quên máy phát */
 #define PA_IDQV_TX_MAX_MS   180000U

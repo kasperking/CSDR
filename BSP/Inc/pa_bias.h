@@ -17,7 +17,7 @@
   *      final (2×RD16HHF1) — PA board 2026-12 có jumper chéo:
   *        kênh A → BIAS_1 → R221 0Ω → BIAS_2G → Q302
   *        kênh B → BIAS_2 → R220 0Ω → BIAS_1G → Q301
-  *      Driver PD85004 KHÔNG do DAC điều khiển: trimmer RV300 từ 5V_PA,
+  *      Driver RD06HHF1 KHÔNG do DAC điều khiển: trimmer RV300 từ zener D302 6.8V,
   *      bị BIAS_KILL kẹp qua Q303 cùng lúc với 2 kênh trên.
   *      Firmware ramp bias khi vào TX, về 0 khi ra RX, và ghi 0
   *      trước khi xóa INA226 latch sau fault (chống slam-back).
