@@ -49,11 +49,11 @@ extern "C" {
 #include <stdint.h>
 #include <stdbool.h>
 
-/* Idq driver PD85004 tham chiếu (vạch trên thanh) — HD lắp ráp §4 bước I,
- * [CẦN XÁC NHẬN] giá trị tối ưu. */
-#define PA_IDQV_DRIVER_REF_MA   50U
+/* Idq driver PD85004 tham chiếu (vạch trên thanh) — HD lắp ráp §4 bước I.
+ * 150 mA từ mô phỏng tools/pa_sim 2026-12-28; [CẦN XÁC NHẬN] bằng đo thật. */
+#define PA_IDQV_DRIVER_REF_MA  150U
 /* Thang thanh ở chế độ DRIVER */
-#define PA_IDQV_DRIVER_FS_MA   200U
+#define PA_IDQV_DRIVER_FS_MA   300U
 /* Ngắt phát khi Idq driver vượt mức này (vặn nhầm chiều / PD85004 chập) */
 #define PA_IDQV_DRIVER_MAX_MA  400U
 /* Thời gian phát tối đa một lượt — đủ để vặn trimmer, không để quên máy phát */

@@ -4429,6 +4429,14 @@ static void csdr_apply_tx(void)
               : 0.0f;
     if (drive < 0.0f) drive = 0.0f;
     if (drive > 1.0f) drive = 1.0f;
+    /* A negative TX Drive Trim is a hard ceiling for the band: Power ALC may
+     * correct below it but must not raise drive back over it.  The 20 W PA is
+     * compressed at +17 dBm, so extra drive adds almost no power, only drain
+     * voltage (46-50 V peak on 10 m at +23..+26 dBm, tools/pa_sim s2h). */
+    if (tx_trim < 0) {
+      float drive_cap = (float)(100 + tx_trim) * (1.0f / 100.0f);
+      if (drive > drive_cap) drive = drive_cap;
+    }
     /* audio_gain = source gain only (pre-compressor); drive is applied by the
      * DSP after the modulator with a ~2 ms ramp (see DSP_ProcessTX step 5b). */
     float g = (float)gain_src_pct * (1.0f / 100.0f);
