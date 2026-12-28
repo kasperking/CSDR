@@ -28,19 +28,22 @@ static uint32_t s_btn_down_tick = 0U;
  *           2026-12-08: 202 → 2402 for size; N 10 → 15 because the hole-B
  *           winding sits across the 50 Ω line and the small core would run
  *           ~3.5× the flux density at N=10 (core loss ∝ 1/N²).
- *  Diode  : BAT46JFILM Schottky (D500/D501) — Vf ≈ 0.33V at detector current
+ *  Diode  : BAT54T1G Schottky (D500/D501, 2026-12-28; was BAT41 — it gives
+ *           3 mV out for a 0.2 V peak where the BAT54 gives 48 mV).  The drop
+ *           depends on level (0.1-0.2 V at small signal, 0.4 V at 20 W), so it
+ *           is undone with a curve, k_swr_det[], not a fixed Vf.
  *  Load   : C500/C501 100nF → R502/R503 1.5k → R504/R505 9.1k to GND
  *           (k = 9.1/10.6 = 0.858; 10.6 kΩ load ≫ 50 Ω port)
  *  Ref    : STM32H7 16-bit ADC, Vref = 3.3V
  *
  *  Transfer function (Z0=50Ω):
  *    V_secondary_peak = sqrt(2·Z0·P_fwd_watts) / N   (= 2.98 V at 20 W, N=15)
- *    V_ADC            = (V_secondary_peak − Vf) × k
- *    V_secondary_peak = V_ADC/k + Vf
- *    P_mW             = (V_ADC/k + Vf)² × N²/(2·Z0) × 1000
+ *    V_ADC            = V_det(V_secondary_peak) × k
+ *    V_secondary_peak = V_det⁻¹(V_ADC/k)            (k_swr_det[] table)
+ *    P_mW             = V_secondary_peak² × N²/(2·Z0) × 1000
  *
  *  20 W PA board headroom (N=15, R504/R505 9.1k):
- *    20 W → V_ADC ≈ 2.28 V (69 % FS);  full scale 3.3 V ≈ 39 W (+3 dB).
+ *    20 W → V_ADC ≈ 2.2 V (66 % FS);  full scale 3.3 V ≈ 43 W (+3 dB).
  *    Covers PA overshoot and an open antenna (REF ≈ FWD) without clipping.
  *
  *  Other PA tiers (no board yet) keep the formula
@@ -55,13 +58,13 @@ static uint32_t s_btn_down_tick = 0U;
  * ─────────────────────────────────────────────────────────────────────── */
 #define SWR_N           15U                /* Secondary turns (BN-43-2402) */
 #define SWR_Z0          50U                /* System impedance (Ω)         */
-#define SWR_DIODE_VF    0.33f              /* BAT46JFILM Vf, 25°C (est.; PWR Scale cal trims the rest) */
 #define SWR_K_DESIGN_VF 0.22f              /* Vf used to size the divider table — do not change */
 #define SWR_R_SER_PA20   1500.0f           /* R502/R503 (PA board 20 W)    */
 #define SWR_R_SHUNT_PA20 9100.0f           /* R504/R505 (PA board 20 W)    */
 #define SWR_ADC_SCALE   (3.3f / 65535.0f) /* 16-bit ADC, 3.3V Vref       */
-#define SWR_MIN_VADC    0.05f              /* Below this → noise floor, P=0 */
-/* P_mW = (V_ADC/k + Vf)^2 × N^2/(2×Z0) × 1000                           */
+#define SWR_MIN_VFOR    0.05f              /* FWD below this → no carrier, P=0 */
+#define SWR_MIN_VREF    0.01f              /* REF below this → noise/ground offset, Γ=0 */
+/* P_mW = V_secondary_peak^2 × N^2/(2×Z0) × 1000                          */
 #define SWR_PWR_COEFF   ((float)(SWR_N * SWR_N) * 1000.0f / (2.0f * (float)SWR_Z0))
 
 /* Divider ratio k for the fitted PA board.
@@ -94,11 +97,31 @@ static inline float swr_cal_leak(void)
     return (float)l * 0.0001f;
 }
 
-/* Diode-compensated secondary peak voltage; 0 below the noise gate. */
-static inline float swr_vcomp(uint16_t raw)
+/* Detector transfer curve: DC on C500/C501 (mV) → RF peak at the diode (mV).
+ * Nominal BAT54 (Is 100 nA, n 1.02) behind 51 Ω into 10.6 kΩ at 25 °C, from
+ * `python tools/pa_sim/s8b_det.py table`.  Part spread and temperature still
+ * move a real SWR of 1.5 to 1.3-1.7 at 5 W.  Valid for BAT54 only: a BAT41
+ * board needs its own table. */
+static const struct { uint16_t det_mv, pk_mv; } k_swr_det[] = {
+    {    0U,    0U }, {    8U,  106U }, {   12U,  121U }, {   20U,  145U },
+    {   35U,  177U }, {   60U,  219U }, {  100U,  277U }, {  170U,  367U },
+    {  300U,  522U }, {  500U,  750U }, {  800U, 1083U }, { 1300U, 1630U },
+    { 2200U, 2605U }, { 3900U, 4435U },
+};
+#define SWR_DET_N  (sizeof(k_swr_det) / sizeof(k_swr_det[0]))
+
+/* RF peak voltage at the detector (V); 0 below the noise gate vmin (V at the
+ * ADC).  Above the table the last segment is extended. */
+static float swr_vcomp(uint16_t raw, float vmin)
 {
     float v = (float)raw * SWR_ADC_SCALE;
-    return (v >= SWR_MIN_VADC) ? (v / swr_k() + SWR_DIODE_VF) : 0.0f;
+    if (v < vmin) return 0.0f;
+    float mv = v * 1000.0f / swr_k();
+    uint32_t i = 1U;
+    while (i < SWR_DET_N - 1U && mv > (float)k_swr_det[i].det_mv) i++;
+    float x0 = (float)k_swr_det[i - 1U].det_mv, x1 = (float)k_swr_det[i].det_mv;
+    float y0 = (float)k_swr_det[i - 1U].pk_mv,  y1 = (float)k_swr_det[i].pk_mv;
+    return (y0 + (mv - x0) * (y1 - y0) / (x1 - x0)) * 0.001f;
 }
 
 /* ── ADC single-shot ─────────────────────────────────────── */
@@ -315,12 +338,12 @@ uint16_t Analog_ADC_to_mV(uint16_t adc_raw, uint16_t gain_x1)
 float Analog_SwrGammaRaw(uint16_t vfor, uint16_t vref)
 {
   /* Gamma = amplitude reflection coefficient = V_ref_wave / V_fwd_wave.
-   * Both voltages are peak-detected secondary voltages minus Vf; the Vf
-   * offset must be restored before taking the ratio so that the formula
-   * stays linear (Γ ≠ raw_vref / raw_vfor when Vf is significant). */
-  float vf_comp = swr_vcomp(vfor);
+   * Both voltages are peak-detected secondary voltages minus a level-dependent
+   * diode drop, which must be restored before taking the ratio
+   * (Γ ≠ raw_vref / raw_vfor). */
+  float vf_comp = swr_vcomp(vfor, SWR_MIN_VFOR);
   if (vf_comp <= 0.0f) return -1.0f;     /* no TX signal */
-  return swr_vcomp(vref) / vf_comp;
+  return swr_vcomp(vref, SWR_MIN_VREF) / vf_comp;
 }
 
 /* Γ → SWR×100.  Γ ≥ 1 = open/short antenna. */
@@ -417,9 +440,10 @@ void Analog_Update(void)
   g_analog.swr_prot_x100 = swr_calc(g_analog.adc_swr_for,
                                      g_analog.adc_swr_ref, false);
 
-  /* Forward/reflected power (Z0=50Ω → P_mW = (V_ADC/k + Vf)² × N²/(2·Z0) × 1000) */
-  float vf_comp = swr_vcomp(g_analog.adc_swr_for);
-  float vr_comp = swr_vcomp(g_analog.adc_swr_ref) * swr_cal_gain();
+  /* Forward/reflected power (Z0=50Ω → P_mW = V_peak² × N²/(2·Z0) × 1000) */
+  float vf_comp = swr_vcomp(g_analog.adc_swr_for, SWR_MIN_VFOR);
+  float vr_comp = (vf_comp > 0.0f)   /* no carrier: REF offset is not power */
+                  ? swr_vcomp(g_analog.adc_swr_ref, SWR_MIN_VREF) * swr_cal_gain() : 0.0f;
   /* User power cal (PWR Scale %, 50-200): corrects detector-vs-theory error
    * (diode Vf spread, divider tolerance).  Applied to both fwd and ref so
    * their ratio is preserved; SWR uses its own per-band scale. */
