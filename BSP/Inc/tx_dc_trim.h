@@ -14,9 +14,11 @@
   *
   *  Tầng C/D đảo lại từ OUTB/OUTA với IN+ = TX_BIAS → cặp nút mux nhận +δ/−δ
   *  vi sai, common-mode = 0 (không kéo TX_BIAS nguồn 5 kΩ).  Tụ 22 µF sau
-  *  op-amp (C64/C66/C68/C71) PHẢI là 0 Ω — nếu lắp tụ, trim không có tác dụng.
+  *  op-amp (C79–C82, 0805) PHẢI là 0 Ω — nếu lắp tụ, trim không có tác dụng.
+  *  TX_BIAS = 5 V × R67/(R66+R67) = 5 × 10k/25k = 2.0 V (R66 = 15k từ 2026-12-28;
+  *  trước đó 10k → 2.5 V).
   *
-  *  δ mỗi nút ≈ (V_pwm − 2.5 V) × 10k/120k.  Zero ≈ duty 2.5/3.3 = code 6206
+  *  δ mỗi nút ≈ (V_pwm − 2.0 V) × 10k/120k.  Zero ≈ duty 2.0/3.3 = code 4965
   *  trên ARR 8191 (TIM1 ≈ 240 MHz → PWM ≈ 29.3 kHz, lọc 2 cực ~16/18 Hz).
   *  1 code ≈ 0.4 mV PWM ≈ 34 µV tại nút mux.  Zero thật lệch theo Vos op-amp
   *  và tỉ lệ 3V3/5VA — cal per band bù hết.
@@ -38,8 +40,8 @@ extern "C" {
 #include <stdint.h>
 
 #define TXDC_ARR        8191U   /* 13-bit PWM */
-#define TXDC_ZERO_CODE  6206    /* 2.5 V / 3.3 V × 8192 — TX_BIAS danh định */
-#define TXDC_TRIM_MAX   1985    /* ZERO + 1985 = ARR (3.3 V); đối xứng ± */
+#define TXDC_ZERO_CODE  4965    /* 2.0 V / 3.3 V × 8192 — TX_BIAS danh định (R66 15k / R67 10k) */
+#define TXDC_TRIM_MAX   1985    /* ±0.8 V PWM (≈ ±67 mV tại nút mux); ZERO ± MAX = 2980..6950, trong 0..ARR */
 
 void TxDcTrim_Init(void);
 /* Đặt trim (code lệch so với TXDC_ZERO_CODE, kẹp ±TXDC_TRIM_MAX). */
