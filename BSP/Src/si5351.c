@@ -205,7 +205,8 @@ void SI5351_CalcMS(uint32_t ms_div, SI5351_MSParams_t *params)
   * @brief  Compute optimal MS_div and R_div for the requested output frequency.
   *
   *  Even-MS_div constraint removed: the external 74LVC74 ÷4 generates
-  *  quadrature in hardware, so any integer MS_div is valid.
+  *  quadrature in hardware, so odd values are fine too — except 7, which
+  *  the chip does not support (see below).
   *  Max MS_div raised to 2047 (18-bit P1 field limit of the Si5351).
   *
   * @param  freq_hz     Desired output frequency (Hz) – already ×4 for LO use
@@ -228,8 +229,12 @@ uint32_t SI5351_CalcMSDiv(uint32_t freq_hz, uint32_t xtal_hz,
     /* MS_div nearest to VCO_TARGET */
     uint32_t ms = SI5351_VCO_TARGET_HZ / f_eff;
 
-    /* Clamp to hardware limits (min=6, max=2047 for 18-bit integer P1) */
+    /* Clamp to hardware limits (min=6 here, max=2047 for 18-bit integer P1) */
     if (ms < 6U)    { ms = 6U;    }
+    /* AN619: integer MultiSynth accepts only 4, 6, 8 or anything above 8, so 7
+     * is not a legal divider (it hits 4x LO 93.75-107.14 MHz = 12 m).  8 keeps
+     * the VCO inside its range: 750-857 MHz. */
+    if (ms == 7U)   { ms = 8U;    }
     if (ms > 2047U) { continue;   }
 
     uint32_t vco = f_eff * ms;
