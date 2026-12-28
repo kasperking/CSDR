@@ -100,6 +100,10 @@ typedef struct {
   bool temp_alarm;           /* Temp > 70°C           */
   bool ntc_fault;            /* NTC hở/chập (ADC ngoài dải hợp lệ, đã debounce) */
   bool voltage_low;          /* Voltage < 11.5V       */
+
+  /* MCU die temperature (ADC3 internal sensor, ~1 s) — display only */
+  int16_t  mcu_temp_c;       /* °C (integer)          */
+  bool     mcu_temp_valid;   /* false until the first good reading */
 } FSDR_Analog_t;
 
 extern FSDR_Analog_t g_analog;
@@ -133,6 +137,10 @@ uint16_t Analog_ReadVoltage_Raw(void);
 uint16_t Analog_ReadALC_Raw(void);
 uint16_t Analog_ReadSWR_For_Raw(void);
 uint16_t Analog_ReadSWR_Ref_Raw(void);
+
+/* MCU die temperature from the internal sensor (ADC3), read at most once a
+ * second; called by Analog_Update.  Result in g_analog.mcu_temp_c/_valid. */
+void Analog_McuTempTick(void);
 
 /* Conversions */
 int16_t  Analog_NTC_to_Temp_C10(uint16_t adc_raw);   /* °C × 10 */

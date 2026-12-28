@@ -144,6 +144,8 @@ static void apply_atu_bypass(void)
 /* About info strings */
 static const char *about_ver_strs[]  = { FW_VERSION_STR };
 static const char *about_date_strs[] = { FW_BUILD_DATE };
+static char        s_mcut_txt[8]     = "--";
+static const char *about_mcut_strs[] = { s_mcut_txt };
 /* USER CODE END PV */
 
 /* USER CODE BEGIN 0 */
@@ -179,7 +181,7 @@ static const uint8_t s_view_order[] = {
   /* System → Clock */
   61, 62,
   /* System → About */
-  68, 69, 74,
+  68, 69, 77, 74,                         /* Version BuildDate MCUTemp Terms */
 };
 
 /* ── Rebuild view[] for current_group ── */
@@ -461,6 +463,7 @@ void Menu_Init(Menu_Handle_t *m)
   /* ── About sub-group (parent = 67) ──────────────────────── */
   m->items[68] = (MenuItem_t){ "Version",    MENU_TYPE_INFO,  0,0,0, NULL,about_ver_strs, 1U,NULL,NULL,67 };
   m->items[69] = (MenuItem_t){ "Build Date", MENU_TYPE_INFO,  0,0,0, NULL,about_date_strs,1U,NULL,NULL,67 };
+  m->items[MENU_IDX_MCUTEMP] = (MenuItem_t){ "MCU Temp", MENU_TYPE_INFO, 0,0,0, NULL,about_mcut_strs,1U,NULL,NULL,67 };
   /* Dispatched by label in csdr_handle_keys, like SWR Scan / FT8 / Tune Now —
    * opens the full-screen Terms_ShowDisclaimer() viewer (see terms.c). */
   m->items[74] = (MenuItem_t){ "Terms & Disclaimer",MENU_TYPE_ACTION,0,0,0,NULL,NULL,0U,NULL,NULL,67 };
@@ -632,6 +635,28 @@ void Menu_EncoderEdit(Menu_Handle_t *m, int32_t delta)
     clamp_scroll(m);
   }
   Menu_Render(m);
+}
+
+/* MCU die temperature text; true when it changed since the last call */
+static bool mcut_text_update(void)
+{
+  char t[sizeof(s_mcut_txt)];
+  if (g_analog.mcu_temp_valid) snprintf(t, sizeof(t), "%dC", (int)g_analog.mcu_temp_c);
+  else                         snprintf(t, sizeof(t), "--");
+  if (strcmp(t, s_mcut_txt) == 0) return false;
+  memcpy(s_mcut_txt, t, sizeof(t));
+  return true;
+}
+
+void Menu_LiveRefresh(Menu_Handle_t *m)
+{
+  if (!m->open || !s_rc.valid || !mcut_text_update()) return;
+  for (uint8_t vi = 0U; vi < m->view_count; vi++) {
+    if (m->view[vi] != MENU_IDX_MCUTEMP) continue;
+    uint16_t y = row_y(m, vi);
+    if (y != 0xFFFFU) render_item(m, vi, y);
+    return;
+  }
 }
 
 /* ════ Menu_Render ════ */

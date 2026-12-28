@@ -36,7 +36,7 @@
   *                    ├─ Calibration   (action → cal.c full-screen; PA bias, Idq target,
   *                    │                 PA Current Monitor, Bias Calibration live in its
   *                    │                 "PA Bias" section)
-  *                    └─ [About]       → Version / Build Date / Terms & Disclaimer
+  *                    └─ [About]       → Version / Build Date / MCU Temp / Terms & Disclaimer
   *
   *  Renderer: TOÀN MÀN HÌNH (0,0..LCD_W×LCD_H); khi mở gọi
   *  SDR_UI_SetOverlayActive(true) để mọi zone UI khác ngừng vẽ đè.
@@ -61,7 +61,7 @@ extern "C" {
 
 /* Exported defines ----------------------------------------------------------*/
 
-#define MENU_ITEM_COUNT      77U   /* slots 0..76, ALL must be assigned in Menu_Init (a hole = ghost item, hard fault) */
+#define MENU_ITEM_COUNT      78U   /* slots 0..77, ALL must be assigned in Menu_Init (a hole = ghost item, hard fault) */
 /* Full-screen layout, text = AA_Med (anti-aliased bold, 16-px cell, menu.c mtxt):
  * header + MENU_VISIBLE_ROWS items + hint row = LCD_H
  * (480×320: 30 + 10×27 + 20 = 320). */
@@ -88,6 +88,7 @@ extern "C" {
 #define MENU_IDX_TXLOW      32U   /* TX → TX Low     */
 #define MENU_IDX_TXHIGH     33U   /* TX → TX High    */
 #define MENU_IDX_CW_GROUP    4U   /* CW root group   */
+#define MENU_IDX_MCUTEMP    77U   /* System → About → MCU Temp (live) */
 #define MENU_IDX_CWDEC      35U   /* CW → CW Decode  */
 
 /* Exported types ------------------------------------------------------------*/
@@ -152,6 +153,9 @@ void Menu_Confirm(Menu_Handle_t *m);
 void Menu_Back(Menu_Handle_t *m);
 void Menu_EncoderEdit(Menu_Handle_t *m, int32_t delta);
 void Menu_Render(Menu_Handle_t *m);
+/** Repaint live read-only rows (About → MCU Temp) when their text changed.
+ *  Cheap when nothing changed; call from the display tick while open. */
+void Menu_LiveRefresh(Menu_Handle_t *m);
 
 static inline bool Menu_IsOpen(const Menu_Handle_t *m) { return m->open; }
 

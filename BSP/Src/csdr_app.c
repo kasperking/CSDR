@@ -3380,7 +3380,9 @@ static void csdr_refresh_display(void)
         RuntimeDiag_UiSectionEnd(RUNTIME_DIAG_UI_STATUS_BAR);
       }
     }
-  } else if (!menu_open && !BandSel_IsOpen() && !ModeSel_IsOpen()) {
+  } else if (menu_open && !BandSel_IsOpen() && !ModeSel_IsOpen()) {
+    Menu_LiveRefresh(&g_menu);
+  } else if (!BandSel_IsOpen() && !ModeSel_IsOpen()) {
     if (g_sdr.tx_mode) {
       RuntimeDiag_UiSectionBegin(RUNTIME_DIAG_UI_VOLUME_MODE);
       /* Full redraw: show the last computed value — don't consume the

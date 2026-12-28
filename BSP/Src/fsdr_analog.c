@@ -7,6 +7,7 @@
 
 #include "fsdr_analog.h"
 #include "csdr_app.h"
+#include "stm32h7xx_ll_adc.h"   /* factory-calibration macros for the die sensor */
 #include <math.h>
 #include <string.h>
 
@@ -394,6 +395,80 @@ void Analog_SwrPeakTick(void)
   if (s_pk_n < 0xFFFFU) s_pk_n++;
 }
 
+/* ── MCU die temperature ──────────────────────────────────────────────────
+ * The sensor and VREFINT exist only on ADC3, which nothing else uses, so it is
+ * set up here rather than in CubeMX (HAL_ADC_MspInit knows only ADC1/2 — the
+ * clock is enabled by hand).  Kernel clock = PLL2P / 2 = 6.144 MHz; 387.5
+ * cycles = 63 us of sampling (datasheet asks >= 9 us).  VREFINT gives the real
+ * VDDA, so the 3V3 tolerance drops out.  One pass blocks the main loop for
+ * ~0.2 ms once a second; audio runs from interrupts and is not affected. */
+#define MCU_TEMP_PERIOD_MS   1000U
+#define MCU_TEMP_MIN_C       (-40)
+#define MCU_TEMP_MAX_C       150
+
+static ADC_HandleTypeDef s_hadc3;
+static enum { MCUT_NEW, MCUT_READY, MCUT_FAILED } s_mcut = MCUT_NEW;
+
+static bool mcu_temp_setup(void)
+{
+  __HAL_RCC_ADC3_CLK_ENABLE();
+  s_hadc3.Instance                      = ADC3;
+  s_hadc3.Init.ClockPrescaler           = ADC_CLOCK_ASYNC_DIV1;
+  s_hadc3.Init.Resolution               = ADC_RESOLUTION_16B;
+  s_hadc3.Init.ScanConvMode             = ADC_SCAN_DISABLE;
+  s_hadc3.Init.EOCSelection             = ADC_EOC_SINGLE_CONV;
+  s_hadc3.Init.LowPowerAutoWait         = DISABLE;
+  s_hadc3.Init.ContinuousConvMode       = DISABLE;
+  s_hadc3.Init.NbrOfConversion          = 1;
+  s_hadc3.Init.DiscontinuousConvMode    = DISABLE;
+  s_hadc3.Init.ExternalTrigConv         = ADC_SOFTWARE_START;
+  s_hadc3.Init.ExternalTrigConvEdge     = ADC_EXTERNALTRIGCONVEDGE_NONE;
+  s_hadc3.Init.ConversionDataManagement = ADC_CONVERSIONDATA_DR;
+  s_hadc3.Init.Overrun                  = ADC_OVR_DATA_OVERWRITTEN;
+  s_hadc3.Init.LeftBitShift             = ADC_LEFTBITSHIFT_NONE;
+  s_hadc3.Init.OversamplingMode         = DISABLE;
+  if (HAL_ADC_Init(&s_hadc3) != HAL_OK) return false;
+  return HAL_ADCEx_Calibration_Start(&s_hadc3, ADC_CALIB_OFFSET,
+                                     ADC_SINGLE_ENDED) == HAL_OK;
+}
+
+/* The ADC is stopped (disabled) after each read: HAL only switches an internal
+ * path on while the converter is off. */
+static uint16_t mcu_temp_adc(uint32_t channel)
+{
+  uint16_t v = adc_read_ch_st(&s_hadc3, channel, ADC_SAMPLETIME_387CYCLES_5);
+  (void)HAL_ADC_Stop(&s_hadc3);
+  return v;
+}
+
+void Analog_McuTempTick(void)
+{
+  static uint32_t s_t = 0U;
+  uint32_t now = HAL_GetTick();
+  if (s_mcut == MCUT_FAILED) return;
+  if (s_mcut == MCUT_READY && (now - s_t) < MCU_TEMP_PERIOD_MS) return;
+  s_t = now;
+  if (s_mcut == MCUT_NEW) {
+    s_mcut = mcu_temp_setup() ? MCUT_READY : MCUT_FAILED;
+    if (s_mcut == MCUT_FAILED) return;
+    (void)mcu_temp_adc(ADC_CHANNEL_TEMPSENSOR);  /* paths on; first pair discarded */
+    (void)mcu_temp_adc(ADC_CHANNEL_VREFINT);
+  }
+
+  int32_t  ts   = (int32_t)mcu_temp_adc(ADC_CHANNEL_TEMPSENSOR);
+  uint32_t vr   = mcu_temp_adc(ADC_CHANNEL_VREFINT);
+  uint32_t vcal = *VREFINT_CAL_ADDR;
+  int32_t  c1   = (int32_t)*TEMPSENSOR_CAL1_ADDR, c2 = (int32_t)*TEMPSENSOR_CAL2_ADDR;
+  if (ts == 0 || vr == 0U || c2 <= c1) { g_analog.mcu_temp_valid = false; return; }
+
+  /* Reading rescaled to the 3.3 V calibration supply, then two-point line. */
+  int32_t at3v3 = (int32_t)(((uint32_t)ts * vcal + vr / 2U) / vr);
+  int32_t t = (int32_t)TEMPSENSOR_CAL1_TEMP
+            + (at3v3 - c1) * (int32_t)(TEMPSENSOR_CAL2_TEMP - TEMPSENSOR_CAL1_TEMP) / (c2 - c1);
+  g_analog.mcu_temp_valid = (t >= MCU_TEMP_MIN_C && t <= MCU_TEMP_MAX_C);
+  if (g_analog.mcu_temp_valid) g_analog.mcu_temp_c = (int16_t)t;
+}
+
 /**
   * @brief  Đọc và cập nhật tất cả kênh analog.
   *         Gọi mỗi 100ms từ main loop.
@@ -414,6 +489,8 @@ void Analog_Update(void)
     else     { s_ntc_bad = 0U; }
     g_analog.ntc_fault = (s_ntc_bad >= NTC_FAULT_DEBOUNCE);
   }
+
+  Analog_McuTempTick();   /* self rate-limited to 1 s */
 
   /* Supply voltage (qua voltage divider 1:4) */
   g_analog.adc_voltage  = Analog_ReadVoltage_Raw();
