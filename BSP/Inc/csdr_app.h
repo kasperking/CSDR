@@ -248,10 +248,19 @@ void CSDR_RequestTX(bool tx);
  * TX for an automatic tune cycle; raising is a no-op if already in TX. */
 void CSDR_RequestTuneCarrier(bool on);
 
-/* TUNE drive cap (amplitude %), independent of tx_power (min of the two).
+/* TUNE level (amplitude %), independent of tx_power (min of the two).
  * PA_Protect's Power ALC servos tune to the matching nominal power,
- * pa_watts × (pct/100)² — see pa_protect.c. */
-#define TUNE_POWER_PCT  25U
+ * pa_watts × (pct/100)² — 50 % → 5 W on a 20 W PA (see pa_protect.c).
+ * Below ~5 W the diode SWR bridge under-reads: with the BAT54 detectors a
+ * real SWR of 1.5 can still read 1.0 at 1.25 W, but reads 1.3-1.7 at 5 W
+ * (tools/pa_sim s8b). */
+#define TUNE_POWER_PCT  50U
+/* Drive amplitude a tune STARTS with, before Power ALC has settled.  The PA is
+ * compressed at full drive, so 50 % amplitude is really 12-14 W, not 5 W, and
+ * ALC slews only 1 % per 20 ms — the ATU would switch relays at that level for
+ * the first second.  0.55 × pct lands on the nominal power directly:
+ * 28 % → 4-5 W, 14 % → 1.1-1.3 W (tools/pa_sim s2i). */
+#define TUNE_DRIVE_PCT(pct)  (((uint32_t)(pct) * 11U + 19U) / 20U)
 
 /* Frequency the TX carrier sits on: SWR-scan override, else split → VFO B,
  * else freq_hz. */

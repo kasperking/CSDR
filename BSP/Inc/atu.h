@@ -111,7 +111,7 @@
   *  than inserting loss.
   *
   *  TX is keyed through CSDR_RequestTX with g_sdr.tune_mode set, which caps
-  *  drive at TUNE_POWER_PCT (25%) and makes PA_Protect ignore SWR warn/trip
+  *  power at TUNE_POWER_PCT (5 W of 20 W) and makes PA_Protect ignore SWR warn/trip
   *  (pa_protect.c) — a bad match is the expected condition while tuning.
   *  Overcurrent and thermal protection stay fully armed, and the tuner
   *  aborts the moment PA_Protect_IsTxAllowed() goes false.

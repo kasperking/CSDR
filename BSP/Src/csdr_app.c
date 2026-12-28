@@ -3138,7 +3138,7 @@ static void csdr_handle_keys(void)
    * instead launches a full automatic tune cycle: press starts it, and the
    * cycle owns the carrier until it finishes, so the release must NOT cut it
    * short.  A second press while tuning aborts — the button stays the way out.
-   * ATU_StartTune keys TX itself (tune_mode, so the same 25% drive cap and
+   * ATU_StartTune keys TX itself (tune_mode, so the same TUNE drive cap and
    * SWR-trip suppression apply as for a manual tune). */
   if (!Menu_IsOpen(&g_menu)) {
     bool atu_key = g_atu.enabled && g_atu.auto_tune;
@@ -4206,7 +4206,7 @@ void CSDR_PollTxSequencing(void)
  * context (cat_tx_dirty path) or from the physical PTT key, never from an ISR. */
 /* A refused key-down leaves no TUNE state behind (audit 2026-12-09 F-12b):
  * "Tune Now" / CAT AC have no key release to clean up, so a stale tune_mode
- * would turn the next PTT over into a 25 % CW carrier. */
+ * would turn the next PTT over into a TUNE-level CW carrier. */
 static void csdr_clear_tune_flags(void)
 {
   if (!g_sdr.tune_mode) return;   /* keyer-owned cw_key_out left alone */
@@ -4267,7 +4267,7 @@ static void csdr_apply_tx(void)
    * (or the high-SWR watch flagged it) → this key-down becomes a low-power
    * tune cycle first; CSDR_AtuPttTuneDone hands the over back afterwards.
    * Only a PTT key press (s_tx_from_ptt_key): not VOX (would eat the first
-   * words), not CAT (WSJT-X/flrig keying — a 25 % carrier would fill the
+   * words), not CAT (WSJT-X/flrig keying — a TUNE carrier would fill the
    * FT8 slot), not BK-IN/CW (the keyer owns cw_key_out), not full-screen
    * apps (CSDR_RequestTX: FT8 slot timing, no ATU_Poll there), not a re-key
    * inside the release drain (relays still hot). */
@@ -4396,7 +4396,7 @@ static void csdr_apply_tx(void)
    * CW/TUNE use a fixed 100% base instead — carrier amplitude is governed by
    * sidetone volume (cw_sidetone_amp), not mic_gain, so mic_gain must not
    * couple into CW/TUNE drive.
-   * Scale by tx_power (0-100%, clamped to TUNE_POWER_PCT while tuning), PA
+   * Scale by tx_power (0-100%; TUNE_DRIVE_PCT() start level while tuning), PA
    * protection stepped foldback (100/75/50/25/0 %), external ALC continuous
    * multiplier (30-100% when ext_alc_on), and the Power ALC closed-loop
    * corrector (50-150%, tandem-match forward power vs pa_watts × tx_power%
@@ -4406,10 +4406,11 @@ static void csdr_apply_tx(void)
     bool digi    = (g_sdr.mode == MODE_DIGU || g_sdr.mode == MODE_DIGL);
     bool cw_like = (g_sdr.mode == MODE_CW) || g_sdr.tune_mode;
     uint8_t gain_src_pct = cw_like ? 100U : (digi ? g_sdr.digi_gain : g_sdr.mic_gain);
-    /* TUNE: fixed reduced drive (TUNE_POWER_PCT), independent of the normal
+    /* TUNE: fixed reduced drive (TUNE_DRIVE_PCT), independent of the normal
      * tx_power setting — minimizes PA stress while the antenna is mismatched. */
     uint8_t pwr_pct = g_sdr.tune_mode
-                       ? ((g_sdr.tx_power < TUNE_POWER_PCT) ? g_sdr.tx_power : TUNE_POWER_PCT)
+                       ? (uint8_t)TUNE_DRIVE_PCT((g_sdr.tx_power < TUNE_POWER_PCT)
+                                                 ? g_sdr.tx_power : TUNE_POWER_PCT)
                        : g_sdr.tx_power;
     /* Ext-PA drive cap: hard ceiling protecting the amp input stage —
      * applies over tx_power and TUNE alike. */

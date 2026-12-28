@@ -29,6 +29,7 @@
 #include "pa_overcurrent.h"   /* PA_OC_ReadCurrent(), g_pa_oc.ina_ok           */
 #include "fsdr_analog.h"      /* g_analog: swr_x100 (SWR×100), temp_c (°C×10) */
 #include "csdr_app.h"         /* g_sdr: tx_mode, cat_tx_dirty, display_dirty   */
+#include "atu.h"              /* ATU_IsTuning()                                */
 #include "hw_fault.h"         /* HW_Fault_PASensorMissing()                    */
 
 /* ─── External ALC constants (fixed, professional-radio style) ──────────── */
@@ -338,11 +339,12 @@ void PA_Protect_Update(void)
         uint32_t target_mw = (uint32_t)g_sdr.pa_watts * 1000U
                               * (uint32_t)g_sdr.tx_power / 100U;
         if (g_sdr.tune_mode) {
-            /* TUNE: csdr_apply_tx caps drive AMPLITUDE at pct = min(tx_power,
-             * TUNE_POWER_PCT); the power that cap gives nominally is
-             * pa_watts × (pct/100)² (25 % → 1.25 W on a 20 W PA).  Aiming at
+            /* TUNE: nominal level is pct = min(tx_power, TUNE_POWER_PCT) of
+             * full amplitude, i.e. pa_watts × (pct/100)² (50 % → 5 W on a
+             * 20 W PA); csdr_apply_tx starts drive at TUNE_DRIVE_PCT(pct),
+             * which lands near that on the compressed PA.  Aiming at
              * pa_watts × tx_power% instead left the corrector pinned at
-             * PWR_ALC_MAX_PCT during every tune (~2.8 W, audit 2026-12-09):
+             * PWR_ALC_MAX_PCT during every tune (audit 2026-12-09):
              * now it only trims band/supply gain spread around the nominal,
              * so tune power — and the ATU's FWD level — is repeatable. */
             uint32_t pct = (g_sdr.tx_power < TUNE_POWER_PCT)
@@ -381,7 +383,12 @@ void PA_Protect_Update(void)
                     if (step < -PWR_ALC_STEP_MAX_PCT) step = -PWR_ALC_STEP_MAX_PCT;
                     float new_corr = s_pwr_corr_pct + step;
                     if (new_corr < (float)PWR_ALC_MIN_PCT) new_corr = (float)PWR_ALC_MIN_PCT;
-                    if (new_corr > (float)PWR_ALC_MAX_PCT) new_corr = (float)PWR_ALC_MAX_PCT;
+                    /* ATU search: relays switch under RF every 12 ms, faster
+                     * than this loop.  Never boost for a combination that
+                     * reads low forward power — the next one would be switched
+                     * at up to 2× the tune power. */
+                    float max_corr = ATU_IsTuning() ? 100.0f : (float)PWR_ALC_MAX_PCT;
+                    if (new_corr > max_corr) new_corr = max_corr;
                     if ((uint8_t)new_corr != (uint8_t)s_pwr_corr_pct) request_gain_reapply();
                     s_pwr_corr_pct = new_corr;
                 }
