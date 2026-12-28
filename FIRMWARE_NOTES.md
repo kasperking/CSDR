@@ -371,12 +371,14 @@ GND).  L = TDK NLV32T-xxxJ-EF (1210, ±5 %), C = C0G 0603 ±5 %.  Values
 computed 2026-12-10 by numeric optimisation with 50 Ω ports, 5 Ω 3253 Ron
 and 12 pF switch capacitance per port, inductor Q 30 and self-resonance;
 the passband is the firmware switch range of `BPF_FilterForFreq()`.
+B3 changed 2026-12-28 (C125/C129 180 → 220 p, C127 22 → 10 p) for a better
+match: worst in-band return loss 13.5 → 20 dB in tools/main_sim.
 
 | Net | Code | Bank S1:S0 | Passband | Bands | Ls | Ca | Cs | Lm | Cm | IL in band | 3·f_lo rej. |
 |-----|------|-----------|----------|-------|----|----|----|----|----|-----------|-------------|
 | B1 | 3 | A 11 | 1.5–2.45 MHz | 160 m | 6.8 µH | 39 p | 1000 p | 2.2 µH | 3300 p | 1.6 dB | 27 dB |
 | B2 | 2 | A 10 | 2.45–4.55 MHz | 80 m | 3.3 µH | 12 p | 680 p | 1.5 µH | 1500 p | 1.5 dB | 19 dB |
-| B3 | 1 | A 01 | 4.55–7.5 MHz | 60/40 m | 2.2 µH | 180 p | 150 p | 3.9 µH | 22 p | 1.6 dB | 24 dB |
+| B3 | 1 | A 01 | 4.55–7.5 MHz | 60/40 m | 2.2 µH | 220 p | 150 p | 3.9 µH | 10 p | 1.7–1.9 dB | 27 dB |
 | B4 | 0 | A 00 | 7.5–11.6 MHz | 30 m | 1.5 µH | 82 p | 120 p | 1.2 µH | 150 p | 1.7 dB | 30 dB |
 | B5 | 5 | B 01 | 11.6–14.8 MHz | 20 m | 1.2 µH | 82 p | 39 p | 1.8 µH | 27 p | 2.0 dB | 40 dB |
 | B6 | 6 | B 10 | 14.8–20.5 MHz | 17 m | 0.82 µH | 39 p | 56 p | 0.47 µH | 120 p | 1.8 dB | 36 dB |
