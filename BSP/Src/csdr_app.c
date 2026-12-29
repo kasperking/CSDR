@@ -1233,7 +1233,9 @@ static void csdr_usb_ring_trim(uint32_t now)
     }
   }
 
-  /* ── E2. USB/SAI RX ring drift correction ────────────────────────────────
+  /* ── E2. USB/SAI RX ring hard trim (backstop) ────────────────────────────
+   * USB_Audio_WriteRX holds the level sample by sample (USB_AUDIO_RX_LOW/HIGH),
+   * so E2 and E3 should not fire in normal use; each E2 loses ≥ 4 ms of audio.
    * The RX ring (SAI→USB host) fills slightly faster than the host consumes
    * when the MCU PLL2 audio clock runs above the USB host's reference.
    * At ±50 ppm mismatch: ~9.6 bytes/sec drift → ring reaches the 40-packet
@@ -1247,7 +1249,7 @@ static void csdr_usb_ring_trim(uint32_t now)
    *   target is a peak, not a mean: 14 packets leaves ≈ 1664 B (8.7 ms)
    *   before the next WriteRX.  The former 8-packet target left 512 B
    *   (2.7 ms), less than one worst-case UI render (4.4 ms measured).
-   * Penalty: ≥ 4 ms of audio trimmed, once every few minutes at +39 ppm.
+   * Before the sample-wise control this ran every 131 s at +39 ppm.
    *
    * rx_rd is ordinarily owned by the USB OTG IRQ (ReadRXPacket).  Writing it
    * here under BASEPRI = 0x20 is safe: that IRQ (priority 2, encoded 0x20)
@@ -1274,6 +1276,7 @@ static void csdr_usb_ring_trim(uint32_t now)
             g_usb_audio.rx_rd =
               (uint16_t)((g_usb_audio.rx_rd + excess) % USB_AUDIO_RING_SIZE);
             g_usb_audio.rx_count = (uint16_t)USB_AUDIO_RX_CUSHION_BYTES;
+            g_usb_audio.rx_level_x64 = 0U;
             dbg_rx_drift_corrections++;
           }
           __set_BASEPRI(0U);
@@ -1323,6 +1326,7 @@ static void csdr_usb_ring_trim(uint32_t now)
             g_usb_audio.rx_wr    = prefill;
             g_usb_audio.rx_rd    = 0U;
             g_usb_audio.rx_count = prefill;
+            g_usb_audio.rx_level_x64 = 0U;
             dbg_rx_underdrift_corrections++;
           }
           __set_BASEPRI(0U);

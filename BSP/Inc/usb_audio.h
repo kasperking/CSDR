@@ -76,6 +76,13 @@ extern "C" {
  * refill.  14 packets leave ≥ 1664 B (8.7 ms) before the next 1024-B block. */
 #define USB_AUDIO_RX_CUSHION_BYTES   (14U * USB_AUDIO_BYTES_PER_FRAME)
 
+/* Clock drift on the RX ring: WriteRX keeps the average level seen just before a
+ * block is written between LOW and HIGH by making one block a sample longer or
+ * shorter, about twice a second at 39 ppm.  The full ring then peaks at
+ * HIGH + 1024 B = 16 packets, below the 18-packet hard trim in CSDR_Loop. */
+#define USB_AUDIO_RX_LOW_BYTES       (USB_AUDIO_RX_CUSHION_BYTES - 1024U)
+#define USB_AUDIO_RX_HIGH_BYTES      2048U
+
 /* TX ring (PC → radio) level required before the modulator starts reading.
  * 12 packets leave 1280 B (6.7 ms) after the first 1024-B block: more than the
  * worst UI render (4.7 ms).  Cost: 12 ms at key-down.
@@ -144,6 +151,13 @@ typedef struct {
    * USB_AUDIO_TX_PRIME_BYTES, and primes again after running dry.  Main loop only. */
   bool tx_primed;
   uint32_t tx_level_x64;      /* smoothed level, bytes × 64.  Main loop only */
+
+  /* RX ring drift control (WriteRX).  rx_level_x64 = 0 means "start again from
+   * the present level"; the USB IRQ clears it when the stream opens or closes. */
+  volatile uint32_t rx_level_x64;
+  int16_t  rx_hist[2][2];     /* last two I/Q frames of the previous block */
+  uint32_t rx_stretch;        /* blocks sent one sample longer             */
+  uint32_t rx_squeeze;        /* blocks sent one sample shorter            */
 } USB_Audio_Handle_t;
 
 /* Exported variables --------------------------------------------------------*/

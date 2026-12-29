@@ -59,6 +59,7 @@ void USB_Audio_SetRxStreaming(USB_Audio_Handle_t *au, bool enable)
 {
   /* USER CODE BEGIN USB_Audio_SetRxStreaming_0 */
   au->rx_streaming = enable;
+  au->rx_level_x64 = 0U;
   if (!enable) {
     /* AS-IN closed: the only consumer (ReadRXPacket, gated by s_as_in_alt)
      * has stopped.  Empty the ring so rx_count cannot sit above
@@ -85,6 +86,55 @@ void USB_Audio_SetRxStreaming(USB_Audio_Handle_t *au, bool enable)
   /* USER CODE END USB_Audio_SetRxStreaming_0 */
 }
 
+/* SAI RX: 16-bit sample right-justified in bits[15:0].  Hardware slot 0 = Q,
+ * slot 1 = I (QSD wiring); swapped here so USB Left=I, Right=Q matches the SDR
+ * software convention.  ch: 0 = I, 1 = Q.  n = -2, -1: the previous block. */
+static inline int16_t rx_frame(const USB_Audio_Handle_t *au, const int32_t *src,
+                               int32_t n, uint32_t ch)
+{
+  if (n < 0)       return au->rx_hist[n + 2][ch];
+  if (src == NULL) return 0;
+  return (int16_t)(uint16_t)src[(uint32_t)n * 2U + 1U - ch];
+}
+
+static inline void rx_put(USB_Audio_Handle_t *au, int16_t v)
+{
+  uint16_t pos = au->rx_wr;
+  au->rx_ring[pos]                              = (uint8_t)( v        & 0xFFU);
+  au->rx_ring[(pos + 1U) % USB_AUDIO_RING_SIZE] = (uint8_t)((v >> 8U) & 0xFFU);
+  au->rx_wr = (uint16_t)((pos + 2U) % USB_AUDIO_RING_SIZE);
+}
+
+/* Write n_in input frames as n_out frames.  The output instants run evenly from
+ * the last frame of the previous block to the last frame of this one, so there
+ * is no seam on either side.  4-point cubic: with USB IQ on, signals sit well
+ * above 3 kHz, where linear interpolation would dip. */
+static void rx_put_resampled(USB_Audio_Handle_t *au, const int32_t *src,
+                             int32_t n_in, int32_t n_out)
+{
+  for (int32_t k = 1; k <= n_out; k++) {
+    int32_t num = k * n_in;                       /* position + 1, × n_out */
+    int32_t n   = num / n_out - 1;
+    float   t   = (float)(num % n_out) / (float)n_out;
+    for (uint32_t ch = 0U; ch < 2U; ch++) {
+      float x1 = (float)rx_frame(au, src, n, ch);
+      if (t > 0.0f) {
+        float x0 = (float)rx_frame(au, src, n - 1, ch);
+        float x2 = (float)rx_frame(au, src, n + 1, ch);
+        /* The frame after this block is not known yet: continue the line. */
+        float x3 = (n + 2 < n_in) ? (float)rx_frame(au, src, n + 2, ch)
+                                  : 2.0f * x2 - x1;
+        x1 += 0.5f * t * ((x2 - x0) + t * ((2.0f * x0 - 5.0f * x1 + 4.0f * x2 - x3)
+                          + t * (3.0f * (x1 - x2) + x3 - x0)));
+        x1 += (x1 >= 0.0f) ? 0.5f : -0.5f;
+        if (x1 >  32767.0f) x1 =  32767.0f;
+        if (x1 < -32768.0f) x1 = -32768.0f;
+      }
+      rx_put(au, (int16_t)x1);
+    }
+  }
+}
+
 /**
   * @brief  SAI DMA callback → ring buffer.
   *
@@ -105,7 +155,17 @@ void USB_Audio_WriteRX(USB_Audio_Handle_t *au,
    * pins rx_count at the ceiling, which trips the UI ring-pressure guard. */
   if (!au->rx_streaming) return;
 
-  uint16_t bytes = (uint16_t)(samples * USB_AUDIO_CHANNELS * USB_AUDIO_BYTES_PER_SAMPLE);
+  /* Clock drift: see USB_AUDIO_RX_LOW_BYTES.  Only for full audio blocks, not
+   * for the one-packet silent top-up during TX. */
+  uint16_t frames = samples;
+  if (samples > 48U) {
+    uint32_t now = au->rx_count, lvl = au->rx_level_x64;
+    lvl = (lvl == 0U) ? now * 64U : lvl + now - lvl / 64U;
+    au->rx_level_x64 = lvl;
+    if (lvl < USB_AUDIO_RX_LOW_BYTES * 64U)       { frames++; au->rx_stretch++; }
+    else if (lvl > USB_AUDIO_RX_HIGH_BYTES * 64U) { frames--; au->rx_squeeze++; }
+  }
+  uint16_t bytes = (uint16_t)(frames * USB_AUDIO_CHANNELS * USB_AUDIO_BYTES_PER_SAMPLE);
 
   /* Critical section: read rx_count + overrun check must be atomic.
    * USB IRQ (ReadRXPacket) can decrement rx_count at any time.  A stale
@@ -124,25 +184,17 @@ void USB_Audio_WriteRX(USB_Audio_Handle_t *au,
 
   /* rx_wr is exclusively written by this function (main-loop context only).
    * USB IRQ never touches rx_wr, so the write loop needs no critical section. */
-  for (uint16_t i = 0U; i < samples; i++)
-  {
-    /* SAI RX: 16-bit sample right-justified in bits[15:0].
-     * Hardware slot 0 = Q, slot 1 = I (QSD wiring); swap here so USB
-     * Left=I, Right=Q matches SDR software convention. */
-    int16_t i_samp = (src != NULL) ? (int16_t)(uint16_t)src[i * 2U + 1U] : 0;
-    int16_t q_samp = (src != NULL) ? (int16_t)(uint16_t)src[i * 2U]      : 0;
-
-    /* Write I */
-    uint16_t pos = au->rx_wr;
-    au->rx_ring[pos]                             = (uint8_t)( i_samp        & 0xFFU);
-    au->rx_ring[(pos + 1U) % USB_AUDIO_RING_SIZE] = (uint8_t)((i_samp >> 8U) & 0xFFU);
-    au->rx_wr = (uint16_t)((pos + 2U) % USB_AUDIO_RING_SIZE);
-
-    /* Write Q */
-    pos = au->rx_wr;
-    au->rx_ring[pos]                             = (uint8_t)( q_samp        & 0xFFU);
-    au->rx_ring[(pos + 1U) % USB_AUDIO_RING_SIZE] = (uint8_t)((q_samp >> 8U) & 0xFFU);
-    au->rx_wr = (uint16_t)((pos + 2U) % USB_AUDIO_RING_SIZE);
+  if (frames == samples) {
+    for (int32_t i = 0; i < (int32_t)samples; i++) {
+      rx_put(au, rx_frame(au, src, i, 0U));
+      rx_put(au, rx_frame(au, src, i, 1U));
+    }
+  } else {
+    rx_put_resampled(au, src, samples, frames);
+  }
+  for (uint32_t ch = 0U; ch < 2U; ch++) {
+    au->rx_hist[0][ch] = rx_frame(au, src, (int32_t)samples - 2, ch);
+    au->rx_hist[1][ch] = rx_frame(au, src, (int32_t)samples - 1, ch);
   }
 
   /* Critical section: commit byte count.
