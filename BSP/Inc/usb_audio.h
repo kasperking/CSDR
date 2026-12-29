@@ -73,14 +73,19 @@ extern "C" {
   /* 48 pkts → (48-8)×192 = 7680 B (83 %);  32 pkts → (32-8)×192 = 4608 B (75 %) */
 
 /* RX ring (radio → PC) level set at stream open, after a drift trim and after a
- * refill.  12 packets leave ≥ 1280 B (6.7 ms) before the next 1024-B block. */
-#define USB_AUDIO_RX_CUSHION_BYTES   (12U * USB_AUDIO_BYTES_PER_FRAME)
+ * refill.  14 packets leave ≥ 1664 B (8.7 ms) before the next 1024-B block. */
+#define USB_AUDIO_RX_CUSHION_BYTES   (14U * USB_AUDIO_BYTES_PER_FRAME)
 
 /* TX ring (PC → radio) level required before the modulator starts reading.
  * 12 packets leave 1280 B (6.7 ms) after the first 1024-B block: more than the
- * worst UI render (4.7 ms), and the SAI clock (+39 ppm, 7.5 B/s) takes ~170 s
- * to use it up, so a 13 s FT8 over never runs dry.  Cost: 12 ms at key-down. */
+ * worst UI render (4.7 ms).  Cost: 12 ms at key-down.
+ * The SAI and PC clocks differ (+39 ppm, 7.5 B/s here): a 230 s over ran dry
+ * once.  DSP_ProcessTX therefore keeps the average level (sampled just before a
+ * block is taken) between LOW and HIGH by stretching or squeezing one block by
+ * one sample when needed, about twice a second. */
 #define USB_AUDIO_TX_PRIME_BYTES     (12U * USB_AUDIO_BYTES_PER_FRAME)
+#define USB_AUDIO_TX_LOW_BYTES       2048U
+#define USB_AUDIO_TX_HIGH_BYTES      (24U * USB_AUDIO_BYTES_PER_FRAME)
 
 #define USB_AUDIO_LATENCY_TARGET_MS  4U   /* target latency                          */
 #define USB_AUDIO_UNDERRUN_THR       2U   /* < 2 packets → underrun (documentation)  */
@@ -138,6 +143,7 @@ typedef struct {
   /* tx_primed: DSP_ProcessTX takes audio only after the ring has reached
    * USB_AUDIO_TX_PRIME_BYTES, and primes again after running dry.  Main loop only. */
   bool tx_primed;
+  uint32_t tx_level_x64;      /* smoothed level, bytes × 64.  Main loop only */
 } USB_Audio_Handle_t;
 
 /* Exported variables --------------------------------------------------------*/

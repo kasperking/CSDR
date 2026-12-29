@@ -1778,6 +1778,15 @@ float Hilbert_Process(Hilbert_t *h, float x)
 #include "usb_audio.h"
 extern USB_Audio_Handle_t g_usb_audio;
 
+/* L channel of frame k counted from byte offset base of the PC → radio ring. */
+static volatile uint32_t dbg_tx_stretch = 0U, dbg_tx_squeeze = 0U;
+static inline int16_t tx_ring_sample(uint32_t base, uint32_t k)
+{
+  uint32_t p = (base + k * 4U) % USB_AUDIO_RING_SIZE;
+  return (int16_t)((uint16_t)g_usb_audio.tx_ring[(p + 1U) % USB_AUDIO_RING_SIZE] << 8
+                   | g_usb_audio.tx_ring[p]);
+}
+
 void DSP_ProcessTX(DSP_State_t *dsp, int32_t *iq_out, uint32_t len)
 {
   /* USER CODE BEGIN DSP_ProcessTX_0 */
@@ -1799,8 +1808,10 @@ void DSP_ProcessTX(DSP_State_t *dsp, int32_t *iq_out, uint32_t len)
   if (dsp->mic_buf == NULL) {
     if (g_usb_audio.tx_primed) RuntimeDiag_TxRingLevel(tx_avail);
     if (!g_usb_audio.tx_primed) {
-      if (tx_avail >= USB_AUDIO_TX_PRIME_BYTES) g_usb_audio.tx_primed = true;
-      else tx_avail = 0U;
+      if (tx_avail >= USB_AUDIO_TX_PRIME_BYTES) {
+        g_usb_audio.tx_primed    = true;
+        g_usb_audio.tx_level_x64 = (uint32_t)tx_avail * 64U;
+      } else tx_avail = 0U;
     } else if (tx_avail < len * 4U) {
       g_usb_audio.tx_primed = false;
       if (g_usb_audio.tx_streaming) g_usb_audio.tx_underrun++;
@@ -1810,7 +1821,18 @@ void DSP_ProcessTX(DSP_State_t *dsp, int32_t *iq_out, uint32_t len)
   /* Each USB stereo frame = int16 L + int16 R = 4 bytes.  DSP uses L only. */
   uint16_t samples_avail = tx_avail / 4U;
   if (samples_avail > (uint16_t)len) { samples_avail = (uint16_t)len; }
-  uint16_t bytes_consumed = (uint16_t)(samples_avail * 4U);
+  /* Clock drift: take one sample less or more than len from the ring and spread
+   * the difference over the whole block (linear interpolation, no seam). */
+  uint16_t tx_take = samples_avail;
+  if (dsp->mic_buf == NULL && tx_avail >= (len + 2U) * 4U) {
+    g_usb_audio.tx_level_x64 += tx_avail - g_usb_audio.tx_level_x64 / 64U;
+    uint32_t level = g_usb_audio.tx_level_x64 / 64U;
+    if (level < USB_AUDIO_TX_LOW_BYTES)       { tx_take--; dbg_tx_stretch++; }
+    else if (level > USB_AUDIO_TX_HIGH_BYTES) { tx_take++; dbg_tx_squeeze++; }
+  }
+  const float    tx_step = (float)tx_take / (float)len;
+  const uint32_t tx_base = g_usb_audio.tx_rd;
+  uint16_t bytes_consumed = (uint16_t)(tx_take * 4U);
 
   /* Drive ramp: one-pole toward drive_gain, τ ≈ 2 ms at 48 kHz
    * (k = 1 − e^(−1/96)).  A zero target (PA trip, ext-PA keying gate,
@@ -1836,14 +1858,15 @@ void DSP_ProcessTX(DSP_State_t *dsp, int32_t *iq_out, uint32_t len)
       int16_t s = (int16_t)(dsp->mic_buf[n * 2U] & 0xFFFFU);
       audio = (float)s * DSP_INV_32767;
     } else if (n < (uint32_t)samples_avail) {
-      uint8_t lo = g_usb_audio.tx_ring[g_usb_audio.tx_rd];
-      g_usb_audio.tx_rd = (uint16_t)((g_usb_audio.tx_rd + 1U) % USB_AUDIO_RING_SIZE);
-      uint8_t hi = g_usb_audio.tx_ring[g_usb_audio.tx_rd];
-      g_usb_audio.tx_rd = (uint16_t)((g_usb_audio.tx_rd + 1U) % USB_AUDIO_RING_SIZE);
-      int16_t s = (int16_t)((uint16_t)hi << 8 | lo);
-      audio = (float)s * DSP_INV_32767;
-      /* Discard R channel (2 bytes) */
-      g_usb_audio.tx_rd = (uint16_t)((g_usb_audio.tx_rd + 2U) % USB_AUDIO_RING_SIZE);
+      if (tx_take == samples_avail) {
+        audio = (float)tx_ring_sample(tx_base, n) * DSP_INV_32767;
+      } else {
+        float    pos = (float)n * tx_step;
+        uint32_t k   = (uint32_t)pos;
+        float    s0  = (float)tx_ring_sample(tx_base, k);
+        float    s1  = (float)tx_ring_sample(tx_base, k + 1U);
+        audio = (s0 + (pos - (float)k) * (s1 - s0)) * DSP_INV_32767;
+      }
     }
 
     /* ── 1b. FT8 beacon tone — replaces the mic/USB source while active.
@@ -2071,6 +2094,7 @@ void DSP_ProcessTX(DSP_State_t *dsp, int32_t *iq_out, uint32_t len)
    * tx_count_at_subtract by design, but underflow would be catastrophic
    * (uint16_t wrap makes ring appear full). */
   if (bytes_consumed > 0U) {
+    g_usb_audio.tx_rd = (uint16_t)((tx_base + bytes_consumed) % USB_AUDIO_RING_SIZE);
     __disable_irq();
     if (g_usb_audio.tx_count >= bytes_consumed)
       g_usb_audio.tx_count = (uint16_t)(g_usb_audio.tx_count - bytes_consumed);

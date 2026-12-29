@@ -90,15 +90,17 @@ HAL_StatusTypeDef INA226_SetAlertLimitAmps(const INA226_Handle_t *h,
     return write_reg(h, INA226_REG_ALERT_LIM, (uint16_t)raw);
 }
 
-float INA226_ReadCurrentAmps(const INA226_Handle_t *h)
+HAL_StatusTypeDef INA226_ReadCurrentAmps(const INA226_Handle_t *h, float *amps)
 {
     uint16_t raw = 0;
-    if (read_reg(h, INA226_REG_SHUNT_V, &raw) != HAL_OK) return 0.0f;
+    HAL_StatusTypeDef st = read_reg(h, INA226_REG_SHUNT_V, &raw);
+    if (st != HAL_OK) return st;
 
     /* Shunt Voltage Register: signed 16-bit, LSB = 2.5 µV */
     int16_t signed_raw = (int16_t)raw;
     float v_shunt_v = (float)signed_raw * (INA226_SHUNT_V_LSB_UV * 1.0e-6f);
-    return v_shunt_v / h->shunt_ohm;
+    *amps = v_shunt_v / h->shunt_ohm;
+    return HAL_OK;
 }
 
 float INA226_ReadBusVolts(const INA226_Handle_t *h)

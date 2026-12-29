@@ -62,7 +62,11 @@ void PA_OC_SetCurrentLimit(float current_a)
  * trong khi vẫn phát hiện được khi thiết bị được cắm vào hoặc bus phục hồi. */
 #define PA_OC_I2C_RETRY_MS  5000U
 
+#define PA_OC_READ_FAIL_MAX 3U
+
 static uint8_t s_ina_reinit_fail_count = 0U;
+static uint8_t s_read_fail = 0U;     /* số lần đọc lỗi liên tiếp */
+static float   s_last_a    = 0.0f;   /* trị đọc đúng gần nhất    */
 
 float PA_OC_ReadCurrent(void)
 {
@@ -89,12 +93,21 @@ float PA_OC_ReadCurrent(void)
         s_ina_reinit_fail_count = 0U;
     }
 
-    float val = INA226_ReadCurrentAmps(&g_pa_oc.ina);
-
-    /* Nếu đọc không thành công (HAL lỗi → trả 0.0f), INA226_ReadCurrentAmps
-     * không có cách báo lỗi khác.  Dựa vào lần retry tiếp theo để phát hiện
-     * offline kéo dài.  Giá trị 0.0f là an toàn: không trigger foldback/trip. */
-    return val;
+    /* Lỗi thoáng qua: giữ trị cũ (0 A giả sẽ kéo bộ lọc bảo vệ xuống).
+     * PA_OC_READ_FAIL_MAX lần liên tiếp (~60 ms ở nhịp 20 ms) = coi như mất
+     * INA226: csdr_apply_tx chặn TX mới, Idq cal / Current Monitor tự dừng.
+     * Trước 2026-12-29 ina_ok không bao giờ hạ sau lúc boot nên các chốt đó
+     * không chạy khi chip chết giữa chừng. */
+    if (INA226_ReadCurrentAmps(&g_pa_oc.ina, &s_last_a) == HAL_OK) {
+        s_read_fail = 0U;
+        return s_last_a;
+    }
+    if (++s_read_fail < PA_OC_READ_FAIL_MAX) return s_last_a;
+    s_read_fail          = 0U;
+    s_last_a             = 0.0f;
+    g_pa_oc.ina_ok       = false;
+    g_pa_oc.ina_retry_ms = now;
+    return 0.0f;
 }
 
 /* ═══════════════════════════════════════════════════════════════════════════

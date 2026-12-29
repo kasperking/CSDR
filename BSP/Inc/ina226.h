@@ -161,9 +161,9 @@ HAL_StatusTypeDef INA226_SetAlertLimitAmps(const INA226_Handle_t *h,
 
 /**
   * @brief  Đọc dòng điện hiện tại từ Shunt Voltage register (A).
-  *         Trả về 0.0f nếu I2C lỗi.
+  *         I2C lỗi: trả mã lỗi, *amps giữ nguyên (0 A giả làm mù bảo vệ dòng).
   */
-float INA226_ReadCurrentAmps(const INA226_Handle_t *h);
+HAL_StatusTypeDef INA226_ReadCurrentAmps(const INA226_Handle_t *h, float *amps);
 
 /**
   * @brief  Đọc điện áp bus (V).

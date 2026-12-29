@@ -420,6 +420,10 @@ bool SDR_UI_GetWaterfallSuppressed(void)
 /* Forward declaration — defined later in this file */
 static uint32_t spec_push_partial(uint16_t x_lo, uint16_t x_hi);
 
+static void (*s_yield)(void) = NULL;
+void SDR_UI_SetYield(void (*yield)(void)) { s_yield = yield; }
+static void ui_yield(void) { if (s_yield != NULL) s_yield(); }
+
 /* ── TX mode UI policy ───────────────────────────────────────────────────────
  * SetTXMode: called from csdr_apply_tx on every TX/RX transition.
  *   RX→TX: blank SPEC and WF zones immediately so the display switches
@@ -449,6 +453,7 @@ void SDR_UI_SetTXMode(bool tx_active)
                             (uint16_t)(SPEC_X + SPEC_W - 1U),
                             (uint16_t)(SPEC_Y + strip + rows - 1U),
                             &s_spec_buf[strip][0], (uint32_t)SPEC_W * rows * 2U);
+        ui_yield();
       }
       /* Blank WF zone */
       memset(s_wf_buf, 0, sizeof(s_wf_buf));
@@ -460,6 +465,7 @@ void SDR_UI_SetTXMode(bool tx_active)
                             (uint16_t)(WF_X + WF_W - 1U),
                             (uint16_t)(WF_Y + strip + rows - 1U),
                             &s_wf_buf[strip][0], (uint32_t)WF_W * rows * 2U);
+        ui_yield();
       }
       LCD_Wait();
       s_tx_zone_blanked = true;
@@ -2468,6 +2474,7 @@ void SDR_UI_SetOverlayActive(bool on)
   cw_text_draw_rows(NULL);          /* "[DEC]" prefix when a decoder is armed */
   if (s_pa_warn_drawn != PA_STATE_NORMAL) s_pa_warn_drawn = (PA_State_t)0xFFU;
 #endif
+  ui_yield();
   if (s_tx_zone_blanked) {          /* TX: SPEC+WF were covered → blank again */
     s_tx_zone_blanked = false;
     SDR_UI_SetTXMode(true);

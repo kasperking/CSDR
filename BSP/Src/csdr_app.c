@@ -372,6 +372,7 @@ static void csdr_handle_encoder(void);
 static void csdr_handle_keys(void);
 static void csdr_handle_touch(void);
 static void csdr_process_audio_pending(void);
+static void csdr_zone_pump(void);
 static void csdr_sai_stop(void);
 static HAL_StatusTypeDef csdr_sai_start(void);
 static void csdr_update_tx_spectrum(void);
@@ -886,6 +887,7 @@ void CSDR_Init(void)
    * LCD_Clear (~18 ms CPU) không rơi vào lúc pipeline audio/USB đã chạy. */
   BootSplash_Finish();
   SDR_UI_DrawFrame(CSDR_AUDIO_SAMPLE_RATE, DSP_FFT_SIZE, NULL);
+  SDR_UI_SetYield(csdr_zone_pump);
   SDR_UI_SetFooterFreq((uint32_t)((int32_t)g_sdr.freq_hz - g_sdr.marker_offset_hz),
                          (uint32_t)g_sdr.step);  /* footer ruler follows the LO center */
   /* Booting straight into CW/RTTY: arm the INFO-strip [DEC] placeholder (it
@@ -1145,6 +1147,14 @@ static void csdr_process_audio_half(uint8_t half)
   } else {
     DSP_Process(&g_dsp, rx, tx, CSDR_AUDIO_BLOCK_SIZE);
   }
+  /* Every codec write stops the SAI clock for 76 µs (WM8731_QuietSai), i.e. a
+   * T/R cycle takes ~58 B out of the RX ring and quick switching ran it dry.
+   * While transmitting the PC gets silence, so top the ring up here, one packet
+   * per block, where nobody hears it. */
+  if (g_sdr.tx_mode && g_usb_audio.rx_streaming && g_sdr.usb_mode != 0U
+      && g_usb_audio.rx_count < USB_AUDIO_RX_CUSHION_BYTES
+           - CSDR_AUDIO_BLOCK_SIZE * USB_AUDIO_CHANNELS * USB_AUDIO_BYTES_PER_SAMPLE)
+    USB_Audio_WriteRX(&g_usb_audio, NULL, 48U);
   /* TX: the buffer holds the modulator output, so send silence instead.  The
    * host keeps reading 1 packet/ms; skipping the write drained the ring and
    * counted ~1000 rx_underrun/s, and RX then resumed with no cushion. */
@@ -1229,12 +1239,12 @@ static void csdr_usb_ring_trim(uint32_t now)
    * At ±50 ppm mismatch: ~9.6 bytes/sec drift → ring reaches the 40-packet
    * overrun threshold in ~12 minutes, causing sustained rx_overrun events.
    *
-   * Detection: rx_count above 16 packets (3072 B) for 2 consecutive seconds
+   * Detection: rx_count above 18 packets (3456 B) for 2 consecutive seconds
    *   while the USB host is actively receiving (usb_tx_frames ≥ 900/sec).
    * Correction: under BASEPRI = 0x20, advance rx_rd to discard the excess
-   *   and restore rx_count to 12 packets (2304 B).  The trigger is only met
+   *   and restore rx_count to 14 packets (2688 B).  The trigger is only met
    *   near the top of the 1024-B sawtooth (just after a WriteRX), so the
-   *   target is a peak, not a mean: 12 packets leaves ≈ 1280 B (6.7 ms)
+   *   target is a peak, not a mean: 14 packets leaves ≈ 1664 B (8.7 ms)
    *   before the next WriteRX.  The former 8-packet target left 512 B
    *   (2.7 ms), less than one worst-case UI render (4.4 ms measured).
    * Penalty: ≥ 4 ms of audio trimmed, once every few minutes at +39 ppm.
@@ -1255,7 +1265,7 @@ static void csdr_usb_ring_trim(uint32_t now)
       s_rx_drift_last_tx_frames   = g_usb_audio.usb_tx_frames;
 
       if (tx_frames_this_sec >= 900U &&
-          g_usb_audio.rx_count > (16U * USB_AUDIO_BYTES_PER_FRAME)) {
+          g_usb_audio.rx_count > (USB_AUDIO_RX_CUSHION_BYTES + 4U * USB_AUDIO_BYTES_PER_FRAME)) {
         if (++s_rx_drift_high_streak >= 2U) {
           __set_BASEPRI(0x20U);
           if (g_usb_audio.rx_count > USB_AUDIO_RX_CUSHION_BYTES) {
@@ -1285,9 +1295,9 @@ static void csdr_usb_ring_trim(uint32_t now)
    *   The 2-second streak avoids false triggers during normal startup or a
    *   momentary main-loop stall.
    *
-   * Correction: under BASEPRI = 0x20, zero-fill the first 12 packets of the
+   * Correction: under BASEPRI = 0x20, zero-fill the first 14 packets of the
    *   ring and reset rx_wr / rx_rd / rx_count to the same state as the
-   *   SetStreaming prefill.  The 2304-B silent cushion keeps rx_count above
+   *   SetStreaming prefill.  The 2688-B silent cushion keeps rx_count above
    *   the 192-B underrun threshold until the next WriteRX block arrives.
    *
    * Why reset to offset 0: the ring is nearly empty so there is nothing
@@ -1325,6 +1335,30 @@ static void csdr_usb_ring_trim(uint32_t now)
   }
 }
 
+/* ── PTT held by the PC ───────────────────────────────────────────────────
+ * TX; over CAT keys the radio until RX; arrives.  With the cable pulled, the
+ * PC asleep or USB Mode switched off, RX; can never arrive: release the over.
+ * Only an over keyed by CAT; PTT key, VOX, keyer and TUNE have their own end.
+ * A program that hangs while the PC keeps the bus alive is NOT detected. */
+#define CAT_TX_USB_LOST_MS  1000U
+static bool              s_tx_from_cat    = false;
+static volatile bool     s_cat_link_reset = false;   /* set in the USB IRQ */
+static volatile uint32_t dbg_cat_tx_released = 0U;
+
+static void csdr_cat_ptt_guard(uint32_t now)
+{
+  static uint32_t s_sof_last = 0U, s_sof_ms = 0U;
+  uint32_t sof = dbg_usb_sof_cnt;
+  if (sof != s_sof_last) { s_sof_last = sof; s_sof_ms = now; }
+  if (!g_sdr.tx_mode || !s_tx_from_cat) { s_cat_link_reset = false; return; }
+  if (!s_cat_link_reset && g_sdr.usb_mode != 0U
+      && (now - s_sof_ms) < CAT_TX_USB_LOST_MS) return;
+  s_cat_link_reset = false;
+  dbg_cat_tx_released++;
+  cat_set_tx(false);
+  SDR_UI_DrawCWText("TX OFF: USB LOST");
+}
+
 /* CSDR_ProcessAudioPending — public wrapper around csdr_process_audio_pending.
  *
  * SAFE call sites: top-level CSDR_Loop body, or equivalent main-loop context
@@ -1351,6 +1385,7 @@ void CSDR_ProcessAudioPending(void)
   static uint32_t s_pwr_poll_ms = 0U;
   uint32_t now = HAL_GetTick();
   csdr_usb_ring_trim(now);
+  csdr_cat_ptt_guard(now);
   if ((now - s_pwr_poll_ms) >= 100U) { s_pwr_poll_ms = now; PWR_Poll(); }
 }
 
@@ -1581,8 +1616,6 @@ static void csdr_on_mode_changed(SDR_Mode_t old_mode)
         SDR_UI_SetRttyTones(0, 0);
     }
 }
-
-static void csdr_zone_pump(void);
 
 /* Launch the full-screen FT8 monitor app (menu root ACTION "FT8").
  * The decoder tap only runs in DIGU/USB, so force DIGU first when needed —
@@ -2051,6 +2084,7 @@ void CSDR_Loop(void)
     }
   }
   csdr_usb_ring_trim(now);   /* E1..E3 */
+  csdr_cat_ptt_guard(now);
 
   RuntimeDiag_ServiceSlow(now);
   RuntimeDiag_WatchdogRefreshIfHealthy(now);
@@ -2290,6 +2324,7 @@ void CSDR_CDC_ResetCAT(void)
    * the already-zeroed struct back — losing all function pointers.
    * BASEPRI = 0x20: masks USB OTG IRQ (CAT_Receive appends to rx_len);
    * SAI/DMA (priority 0) unmasked — audio continues during this copy. */
+  s_cat_link_reset = true;   /* the PC lost the port: see csdr_cat_ptt_guard */
   FlashProto_Init();
   CAT_Callbacks_t saved_cb;
   __set_BASEPRI(0x20U);
@@ -3229,6 +3264,7 @@ static void csdr_handle_keys(void)
   }
 
   if (Key_Press(&k_ptt)) {
+    s_tx_from_cat = false;       /* the operator takes over */
     g_sdr.tx_mode = true;
     g_sdr.display_dirty |= (uint8_t)(DIRTY_HDR | DIRTY_VFO | DIRTY_SBR);
     s_tx_from_ptt_key = true;    /* only this keying may start ATU Auto Tune */
@@ -4093,6 +4129,7 @@ static void cat_set_tx(bool tx)
   }
   if (g_sdr.cat_tx_dirty) dbg_cat_blocked_updates++;
   g_sdr.tx_mode    = tx;
+  s_tx_from_cat    = tx;
   g_sdr.cat_tx_dirty = true;
   g_sdr.display_dirty |= tx ? (uint8_t)(DIRTY_HDR | DIRTY_VFO | DIRTY_SBR) : (uint8_t)DIRTY_ALL;
 }
@@ -4126,8 +4163,9 @@ static void csdr_codec_reinit(uint8_t wm_vol)
 }
 
 /* PE2 MCLK, PE5 BCLK, PE6 SD_A: parked low as GPIOs for one codec write.  The
- * SAI and its DMA keep counting, so the audio blocks and the USB rings do not
- * notice; the codec misses ~4 samples.  PE4 (LRCK) must keep running: block B
+ * DMA keeps running, but the bit clock stands still for the ~76 µs of the write:
+ * no block is lost, the audio is just stretched by ~4 samples and the RX ring
+ * loses 14 B each time (topped up during TX, see csdr_process_audio_half).  PE4 (LRCK) must keep running: block B
  * takes its frame sync from that pin and stops with a sync error without it. */
 #define SAI_PINS_MODER_MSK  (GPIO_MODER_MODE2 | GPIO_MODER_MODE5 | GPIO_MODER_MODE6)
 #define SAI_PINS_MODER_OUT  (GPIO_MODER_MODE2_0 | GPIO_MODER_MODE5_0 | GPIO_MODER_MODE6_0)
@@ -4160,9 +4198,14 @@ static void csdr_apply_volume(uint8_t vol)
 
   uint8_t wm_vol = (vol == 0U) ? 0x2FU
                                 : (uint8_t)(90U + ((uint16_t)vol * 31U / 100U));
-  if (WM8731_SetVolume(&hi2c1, WM8731_I2C_ADDR, wm_vol, wm_vol) != HAL_OK) {
-    dbg_vol_reinit_cnt++;
-    csdr_codec_reinit(wm_vol);
+  /* 0..100 maps to 31 codec steps: skip writes that would change nothing. */
+  static uint8_t s_wm_vol = 0xFFU;
+  if (wm_vol != s_wm_vol) {
+    s_wm_vol = wm_vol;
+    if (WM8731_SetVolume(&hi2c1, WM8731_I2C_ADDR, wm_vol, wm_vol) != HAL_OK) {
+      dbg_vol_reinit_cnt++;
+      csdr_codec_reinit(wm_vol);
+    }
   }
 
   /* Restore DSP scale: 1.0 for vol>0 (LHPVOL handles attenuation), 0 for mute */
@@ -4202,6 +4245,7 @@ static void csdr_finish_rx_hw(void)
   WM8731_SetInputSource(&hi2c1, WM8731_I2C_ADDR, false); /* TX → RX: quay về LINE IN (QSD) */
   /* Lift the drain mute (mirrors csdr_apply_volume's mute convention) */
   g_dsp.rx_volume_scale = (g_sdr.volume == 0U) ? 0.0f : 1.0f;
+  csdr_process_audio_pending();   /* the I2C above + the redraw that follows add up */
 }
 
 /* T/R sequencing poll for full-screen apps driving TX via CSDR_RequestTX
@@ -4293,6 +4337,7 @@ static void csdr_apply_tx(void)
   /* pa_watts=0 means no PA fitted; BPF and T/R relay must not switch.
    * All other features (VOX, CW keyer, TX UI, mic spectrum) run normally. */
   bool pa_fitted = (g_sdr.pa_watts != 0U);
+  if (!g_sdr.tx_mode) s_tx_from_cat = false;
 
   /* PA protection gate removed: TRIP/COOLDOWN zeroes drive via
    * PA_Protect_GetDriveLimit()=0 in the gain block below.
@@ -4524,10 +4569,14 @@ static void csdr_apply_tx(void)
     g_dsp.tx.audio_gain = g;
     g_dsp.tx.drive_gain = drive;
   }
+  /* All T/R state is set: give the audio its turn between the I2C work above
+   * and the drawing below (together they started a block 5.9 ms late). */
+  if (tx_transition) csdr_process_audio_pending();
   /* SWR scan owns the full screen: no spectrum blank / TX meters (F-10). */
   if (s_tx_freq_override != 0U) return;
   SDR_UI_UpdateSMeter_SetTX(g_sdr.tx_mode);
   SDR_UI_SetTXMode(g_sdr.tx_mode);
+  if (tx_transition) csdr_process_audio_pending();
   /* Replace the S-meter immediately on TX start — don't wait for the 1 Hz
    * refresh tick.  UpdateTXMeters is idempotent and uses LCD_PushWindow
    * (synchronous), safe to call here in main-loop context.  Transition-gated:

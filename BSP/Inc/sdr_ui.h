@@ -338,6 +338,9 @@ bool SDR_UI_GetWaterfallSuppressed(void);
  *                      sr     : audio sample rate (e.g. 48000).
  */
 void SDR_UI_SetTXMode(bool tx_active);
+
+/** Audio pump called between the strips of long drawing jobs (NULL = none). */
+void SDR_UI_SetYield(void (*yield)(void));
 bool SDR_UI_IsTXZoneBlanked(void);
 void SDR_UI_DrawTXSpectrum(const float *fft_db, uint16_t bins,
                             uint8_t mode, uint32_t sr);
