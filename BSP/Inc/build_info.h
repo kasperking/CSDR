@@ -9,7 +9,7 @@
 #define __BUILD_INFO_H
 
 /* Firmware version string */
-#define FW_VERSION_STR   "v1.18c"
+#define FW_VERSION_STR   "v1.18d"
 
 /* Build date YYYY-MM-DD */
 #define FW_BUILD_DATE    "2026-12-29"
