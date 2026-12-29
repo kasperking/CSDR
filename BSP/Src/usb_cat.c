@@ -162,6 +162,7 @@ volatile uint32_t dbg_cat_parse_calls      = 0U;
  *  dbg_cat_last_resp[]:      last non-empty response enqueued */
 volatile uint32_t dbg_cat_unknown_cmds     = 0U;
 volatile uint32_t dbg_cat_partial_timeouts = 0U;
+static volatile uint32_t dbg_cat_stale_bytes = 0U;  /* dropped by CAT_DropPending */
 volatile uint32_t dbg_cat_max_cmd_len      = 0U;
 volatile uint32_t dbg_cat_parse_latency_us = 0U;
 char              dbg_cat_last_cmd [CAT_BUF_SIZE]    = {0};
@@ -1781,6 +1782,22 @@ static void cat_exec(CAT_Handle_t *cat, const char *cmd, char *resp)
         cat_copy(resp, "?;");
     }
 
+}
+
+/* =========================================================
+ * Drop unprocessed input
+ * ========================================================= */
+/* Commands received while a full-screen page owned the main loop are stale:
+ * the host has timed out on them, and an old TX; would key the radio.
+ * Same BASEPRI mask as CAT_Process: CAT_Receive runs in the USB ISR. */
+void CAT_DropPending(CAT_Handle_t *cat)
+{
+    if (!cat || !cat->initialized) return;
+    __set_BASEPRI(0x20U);
+    dbg_cat_stale_bytes += cat->rx_len;
+    cat->rx_len     = 0U;
+    cat->parser_len = 0U;
+    __set_BASEPRI(0U);
 }
 
 /* =========================================================

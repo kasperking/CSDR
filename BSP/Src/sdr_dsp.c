@@ -26,6 +26,7 @@
 /* USER CODE END Header */
 
 #include "sdr_dsp.h"
+#include "lcd_bus_fmc.h"   /* LCD_SHOT_ENABLE */
 /* USER CODE BEGIN Includes */
 #include <math.h>
 #include <string.h>
@@ -86,11 +87,14 @@ static arm_cfft_instance_f32        s_cfft_ram_inst; /* filled from SPI flash ta
  * RX: makeup gain reference — ±6 kHz deviation demodulates to ±1.0 audio.
  *     AGC is bypassed in FM; without makeup, NBFM (±2.5–5 kHz dev) sits
  *     14–20 dB below the AGC-normalised SSB/AM audio level.
- * TX carrier amplitude 0.7 = the "100%" envelope convention of this codebase
- * (see cw_sidetone_amp: "0.35 of 0.7 max"). */
+ * TX carrier amplitude 0.7 = the "100%" envelope of FM, CW and TUNE. */
 #define FM_TX_DEV_HZ     5000.0f
 #define FM_RX_DEV_FS_HZ  6000.0f
 #define FM_TX_AMP        0.7f
+/* CW and TUNE carrier.  Fixed: RF level is set by drive (step 5b) alone.  The
+ * sidetone level is the codec's headphone volume (csdr_apply_sidetone), which
+ * does not touch the line outputs that feed the QSE. */
+#define CW_TX_AMP        0.7f
 /* TX ALC (DSP_ProcessTX step 5c): DAC overload guard on the final IQ pair.
  * REF = peak ceiling (fraction of int16 full scale); REL_K = per-sample
  * release toward unity, 1/(0.2 s × 48 kHz) → τ ≈ 200 ms. */
@@ -916,7 +920,6 @@ void DSP_Init(DSP_State_t *dsp, uint32_t sample_rate)
   dsp->tx.clip_count   = 0U;
   dsp->tx.cw_phase_acc    = 0;
   dsp->tx.cw_bfo_inc      = (uint32_t)((int64_t)700 * (int64_t)4294967296LL / (int64_t)sample_rate);
-  dsp->tx.cw_sidetone_amp = 0.35f;  /* 50% vol default → 0.35 of 0.7 max */
   dsp->tx.cw_env_amp      = 0.0f;
   dsp->tx.audio_gain   = 1.0f;
   dsp->tx.tx_lp_hz     = 2800.0f;
@@ -945,10 +948,12 @@ void DSP_Init(DSP_State_t *dsp, uint32_t sample_rate)
 void DSP_SetFrequency(DSP_State_t *dsp, uint32_t lo_offset_hz, uint32_t sample_rate)
 {
   /* USER CODE BEGIN DSP_SetFrequency_0 */
-  /* LO = VFO + lo_offset_hz, so the ADC sees the signal at −lo_offset_hz from DC.
-   * Shift it to 0 by rotating at +lo_offset_hz, i.e. NCO at −lo_offset_hz
-   * (because NCO_Step applies exp(−j·ω·t)). */
-  NCO_SetFrequency(&dsp->nco, -(int32_t)lo_offset_hz, sample_rate);
+  /* LO = VFO + lo_offset_hz, so the wanted signal sits lo_offset_hz BELOW the LO.
+   * The QSD gives Q = -sin above the LO, i.e. exp(+j·ω·t) below it, and
+   * NCO_Step applies exp(−j·ω·t): NCO at +lo_offset_hz brings it to 0.
+   * Same convention as the marker (−offset for a signal ABOVE the LO).  Until
+   * 2026-12-29 this was negative: AM received 2 x offset above the dial. */
+  NCO_SetFrequency(&dsp->nco, (int32_t)lo_offset_hz, sample_rate);
   /* USER CODE END DSP_SetFrequency_0 */
 }
 
@@ -1135,12 +1140,6 @@ void DSP_SetCWReverse(DSP_State_t *dsp, bool reverse)
   cw_program_shift_nco(dsp, dsp->sample_rate ? dsp->sample_rate : 48000U);
 }
 
-void DSP_SetSidetoneVol(DSP_State_t *dsp, uint8_t vol_pct)
-{
-  if (vol_pct > 100U) vol_pct = 100U;
-  dsp->tx.cw_sidetone_amp = (float)vol_pct * (0.7f / 100.0f);
-}
-
 /* ── Static DC offset ───────────────────────────────────────────────────────
  * Call after loading cal from flash.  dc_i / dc_q are in ADC count units
  * (same units as the int32_t dc_i_offset stored in Flash_Settings_t). */
@@ -1241,6 +1240,11 @@ void DSP_TakeAdcLevel(DSP_State_t *dsp, DSP_AdcLevel_t *out)
  *             SAI TX non-pack: 16-bit data right-justified in bits[15:0].
  *             Write: (int32_t)(int16_t)sample
  * ============================================================ */
+#if LCD_SHOT_ENABLE
+volatile int32_t g_lcd_shot_tone_hz  = 0;   /* offset from the LO, Hz */
+volatile int32_t g_lcd_shot_tone_amp = 0;   /* ADC counts, 0 = off     */
+#endif
+
 void DSP_Process(DSP_State_t *dsp,
                   const int32_t *iq_in,
                   int32_t       *audio_out,
@@ -1274,6 +1278,15 @@ void DSP_Process(DSP_State_t *dsp,
      *           Standard IQ convention: Q = +sin(2πft) for a signal at +f (USB side). */
     int16_t adc_i = (int16_t)(uint16_t)iq_in[n * 2U + 0U];
     int16_t adc_q = (int16_t)(uint16_t)iq_in[n * 2U + 1U];
+#if LCD_SHOT_ENABLE
+    if (g_lcd_shot_tone_amp != 0) {      /* test tone instead of the ADC (SWD) */
+      static uint32_t ph = 0U;
+      ph += (uint32_t)(int32_t)((int64_t)g_lcd_shot_tone_hz * 4294967296LL / 48000);
+      float a = (float)ph * (DSP_TWO_PI * DSP_INV_4G);
+      adc_i = (int16_t)( (float)g_lcd_shot_tone_amp * cosf(a));
+      adc_q = (int16_t)(-(float)g_lcd_shot_tone_amp * sinf(a));   /* QSD: Q = -sin */
+    }
+#endif
 
     /* ── 1a. Raw ADC level, before any filter: a strong station anywhere in
      *        ±24 kHz overloads the ADC even when it is outside the passband. */
@@ -1968,7 +1981,7 @@ void DSP_ProcessTX(DSP_State_t *dsp, int32_t *iq_out, uint32_t len)
         /* Keyed CW carrier at LO+pitch Hz (USB sideband) with click-free envelope.
          * cw_key_out is written by the main-loop keyer; volatile for ISR safety.
          * PA_Protect foldback/trip and tx_power act via drive at step 5b. */
-        float env_tgt = dsp->cw_key_out ? dsp->tx.cw_sidetone_amp : 0.0f;
+        float env_tgt = dsp->cw_key_out ? CW_TX_AMP : 0.0f;
         /* Attack ~3 ms, release ~6 ms at 48 kHz (1 sample ≈ 0.021 ms) */
         float coeff = (env_tgt > dsp->tx.cw_env_amp) ? 0.9994f : 0.9988f;
         dsp->tx.cw_env_amp = dsp->tx.cw_env_amp * coeff + env_tgt * (1.0f - coeff);
@@ -2025,8 +2038,8 @@ void DSP_ProcessTX(DSP_State_t *dsp, int32_t *iq_out, uint32_t len)
      *        Peak = max(|I|, |Q after IQ pre-correction|) so Hilbert
      *        overshoot and iq_q_gain > 1 are both covered.  Instant attack
      *        (gain set so the peak lands exactly on TX_ALC_REF), release
-     *        τ ≈ 200 ms.  Only engages near full scale: low drive, CW
-     *        sidetone ≤ 0.7, etc. never touch it.  Scaling commutes with
+     *        τ ≈ 200 ms.  Only engages near full scale: low drive, the
+     *        0.7 CW/FM carrier, etc. never touch it.  Scaling commutes with
      *        the linear IQ correction, so qc is reused at step 6b. */
     float qc = dsp->tx.iq_q_gain * tx_q + dsp->tx.iq_q_xi * tx_i;
     {

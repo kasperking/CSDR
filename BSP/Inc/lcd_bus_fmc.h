@@ -181,6 +181,17 @@ void LCD_WriteDataBuffer(const uint16_t *buf, uint32_t count);
 void LCD_PushWindow(uint16_t x0, uint16_t y0, uint16_t x1, uint16_t y1,
                     const uint16_t *buf_swap16, uint32_t npix);
 
+/* ── Screen read-back for tools/lcd_shot.py (bench builds only) ──────────────
+ * 1 = copy the panel's own GRAM into RAM on request, half a screen at a time;
+ * the PC sets g_lcd_shot_req over SWD and fetches the buffer.  Costs 150 KB of
+ * RAM_D1, so it stays 0 in the repository.  16-bit bus, needs LCD_RD wired. */
+#ifndef LCD_SHOT_ENABLE
+#  define LCD_SHOT_ENABLE  0
+#endif
+#if LCD_SHOT_ENABLE
+void LCD_ShotPoll(void);   /* main loop: reads 1 row (~0.7 ms) while a request is open */
+#endif
+
 #ifdef __cplusplus
 }
 #endif

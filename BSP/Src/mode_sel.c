@@ -57,7 +57,11 @@ void ModeSel_Open(uint8_t current_mode, uint8_t active_mode)
   s_open   = true;
 }
 
-void ModeSel_Close(void) { s_open = false; }
+void ModeSel_Close(void)
+{
+  s_open = false;
+  SDR_UI_InvalidateSpectrum();   /* the panel covered part of the SPEC zone */
+}
 
 bool ModeSel_IsOpen(void) { return s_open; }
 

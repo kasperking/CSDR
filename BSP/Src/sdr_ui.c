@@ -136,10 +136,9 @@ static PA_Fault_t s_pa_wflt_drawn  = (PA_Fault_t)0xFFU;
 
 /* Clock display is driven by RTC hardware (rtc_clock.h) — no SRAM state needed */
 
-/* CPU-only: IIR smoother + colour LUT + ring head */
+/* CPU-only: IIR smoother + colour LUT */
 static float    s_wf_smooth[DSP_FFT_SIZE];
 static uint16_t s_wf_lut[256];
-static uint8_t  s_wf_head = 0;
 static int16_t  s_smeter_voltage_x10 = 0;
 
 /* Spectrum delta-skip: previous column pixel rows */
@@ -173,6 +172,7 @@ static struct {
   uint8_t  tx_power;
   uint8_t  pa_watts;
   uint32_t fwd_power_mw;
+  bool     fwd_valid;
   bool     valid;
   /* Glyph-level cache for upper-section partial push */
   char     mhz_s[6];
@@ -202,6 +202,7 @@ static struct {
   uint8_t  squelch;
   bool     nr_on;
   bool     nb_on;
+  bool     hp_inserted;   /* VOL / HP label */
   uint8_t  active_vfo;
   bool     valid;
 } s_sbl_cache;
@@ -374,7 +375,7 @@ void SDR_UI_Init(void)
   memset(s_spec_buf,  0, sizeof(s_spec_buf));
   memset(s_wf_buf,    0, sizeof(s_wf_buf));
   memset(s_wf_smooth, 0, sizeof(s_wf_smooth));
-  s_wf_head = (uint8_t)(WF_H - 1U); s_wf_fill = 0; /* wraps to 0 on first push → top row */
+  s_wf_fill = 0;
   s_spec_py_valid      = false;
   s_spec_skip_hits     = 0U;
   s_spec_draw_hits     = 0U;
@@ -406,6 +407,8 @@ void SDR_UI_InvalidateCaches(void)
   s_mtr_static_valid   = false;  /* force full meter redraw on next tick   */
 }
 
+void SDR_UI_InvalidateSpectrum(void) { s_spec_py_valid = false; }
+
 /* ── Waterfall suppression API ───────────────────────────────────────────── */
 void SDR_UI_SetWaterfallSuppressed(bool suppressed)
 {
@@ -418,7 +421,15 @@ bool SDR_UI_GetWaterfallSuppressed(void)
 }
 
 /* Forward declaration — defined later in this file */
+static void     draw_footer_rows(uint32_t half_hz);
+static uint32_t spec_half_span_hz(void);
+/* FFT bins on each side of the carrier in the TX panel; 0 = the footer shows
+ * the RX ruler.  Set by SDR_UI_DrawTXSpectrum, cleared at the end of TX. */
+static uint16_t s_tx_ruler_bins  = 0U;
+static float    s_tx_ruler_bin_hz = 0.0f;
 static uint32_t spec_push_partial(uint16_t x_lo, uint16_t x_hi);
+static uint32_t zone_push_partial(const uint16_t *buf, uint16_t y0, uint16_t h,
+                                  uint16_t x_lo, uint16_t x_hi);
 
 static void (*s_yield)(void) = NULL;
 void SDR_UI_SetYield(void (*yield)(void)) { s_yield = yield; }
@@ -439,6 +450,7 @@ void SDR_UI_SetTXMode(bool tx_active)
     /* Remember the wanted zone state; SDR_UI_SetOverlayActive(false) blanks. */
     s_tx_zone_blanked = tx_active;
     s_spec_py_valid   = false;
+    if (!tx_active) s_tx_ruler_bins = 0U;
     return;
   }
   if (tx_active) {
@@ -478,6 +490,10 @@ void SDR_UI_SetTXMode(bool tx_active)
   } else {
     s_tx_zone_blanked = false;
     s_spec_py_valid   = false;
+    if (s_tx_ruler_bins != 0U) {
+      s_tx_ruler_bins = 0U;
+      draw_footer_rows(spec_half_span_hz());
+    }
   }
 }
 
@@ -492,8 +508,8 @@ void SDR_UI_SetTXMode(bool tx_active)
  *   – Audio-band window: ±3.5 kHz (USB/LSB/CW), ±6 kHz (AM), ±8 kHz (FM).
  *   – Renders into s_spec_buf columns [TX_PANEL_X .. TX_PANEL_X+TX_PANEL_W-1].
  *   – Pushed via spec_push_partial: ≈ 2.1 ms for 128 × SPEC_H px strip.
- *   – Appends one WF ring row at panel columns only: ≈ 30 µs.
- *   – Reuses s_spec_py, s_spec_buf, s_wf_smooth, s_wf_head (mutually exclusive
+ *   – Scrolls the WF down one row at panel columns only: ≈ 1 ms.
+ *   – Reuses s_spec_py, s_spec_buf, s_wf_smooth, s_wf_buf (mutually exclusive
  *     with RX DrawSpectrum / WaterfallPush). */
 void SDR_UI_DrawTXSpectrum(const float *fft_db, uint16_t bins,
                             uint8_t mode, uint32_t sr)
@@ -518,6 +534,15 @@ void SDR_UI_DrawTXSpectrum(const float *fft_db, uint16_t bins,
   uint16_t n_vis    = (uint16_t)(b_hi - b_lo + 1U);
   const float bpp = (float)n_vis / (float)TX_PANEL_W;
 
+  /* First frame of an over, or another mode width: the ruler follows the panel.
+   * Drawn before anything reads fft_db, which the yield may refresh. */
+  if (half_span != s_tx_ruler_bins) {
+    s_tx_ruler_bins   = half_span;
+    s_tx_ruler_bin_hz = hz_per_bin;
+    draw_footer_rows(spec_half_span_hz());
+    ui_yield();
+  }
+
   /* ── Column peak rows — reuse s_spec_py (mutually exclusive with RX path) ─ */
   const uint16_t NO_SIG   = (uint16_t)(SPEC_H - 1U);
   const uint16_t fill_bot = (uint16_t)(SPEC_H - 2U);
@@ -539,7 +564,7 @@ void SDR_UI_DrawTXSpectrum(const float *fft_db, uint16_t bins,
   const uint16_t grid_sw    = SWAP16(UI_SPEC_GRID);
   const uint16_t div_sw     = SWAP16(UI_DIVIDER);
   /* DC (0 Hz) reference column — panel-local */
-  const uint16_t cx_panel   = (uint16_t)(TX_PANEL_W / 2U);
+  const uint16_t cx_panel   = (uint16_t)((float)half_span / bpp + 0.5f);
 
   /* ── Clear panel columns and render into s_spec_buf ────────────────────── */
   for (uint16_t y = 0U; y < (uint16_t)(SPEC_H - 1U); y++) {
@@ -576,18 +601,19 @@ void SDR_UI_DrawTXSpectrum(const float *fft_db, uint16_t bins,
   /* ── Compact async SPEC push: TX_PANEL_W × SPEC_H px ≈ 2.1 ms ──────────── */
   (void)spec_push_partial(TX_PANEL_X, (uint16_t)(TX_PANEL_X + TX_PANEL_W - 1U));
 
-  /* ── TX waterfall ring-row append ────────────────────────────────────────── *
-   * IIR-smooth audio band bins, advance ring head, map TX_PANEL_W px via LUT,
-   * then push a single partial WF row ≈ 30 µs of FMC traffic.               */
+  /* ── TX waterfall ────────────────────────────────────────────────────────── *
+   * Newest row on top, history moves down: same direction as the RX waterfall,
+   * which continues on this buffer when the over ends.                       */
   for (uint16_t b = b_lo; b <= b_hi; b++)
     s_wf_smooth[b] = WF_SMOOTH_ALPHA * s_wf_smooth[b]
                    + (1.0f - WF_SMOOTH_ALPHA) * fft_db[b];
 
-  s_wf_head = (s_wf_head >= (uint8_t)(WF_H - 1U)) ? 0U : (uint8_t)(s_wf_head + 1U);
-
   /* s_wf_buf must not be written while any previous WF DMA is still reading it. */
   LCD_Wait();
-  uint16_t *wf_row = &s_wf_buf[s_wf_head][TX_PANEL_X];
+  for (uint16_t y = (uint16_t)(WF_H - 1U); y > 0U; y--)
+    memcpy(&s_wf_buf[y][TX_PANEL_X], &s_wf_buf[y - 1U][TX_PANEL_X],
+           TX_PANEL_W * sizeof(uint16_t));
+  uint16_t *wf_row = &s_wf_buf[0][TX_PANEL_X];
   for (uint16_t x = 0U; x < TX_PANEL_W; x++) {
     float    fbin = (float)b_lo + (float)x * bpp;
     uint16_t bi   = (uint16_t)(fbin + 0.5f);
@@ -597,15 +623,10 @@ void SDR_UI_DrawTXSpectrum(const float *fft_db, uint16_t bins,
     wf_row[x] = s_wf_lut[(uint8_t)idx];
   }
 
-  uint16_t wf_lcd_y = (uint16_t)(WF_Y + s_wf_head);
-  LCD_PushWindowAsync((uint16_t)(WF_X + TX_PANEL_X), wf_lcd_y,
-                      (uint16_t)(WF_X + TX_PANEL_X + TX_PANEL_W - 1U), wf_lcd_y,
-                      wf_row, (uint32_t)TX_PANEL_W * 2U);
-  /* Barrier: do not exit with DMA in flight.  csdr_refresh_display fires every
-   * 1000 ms in TX mode — same loop iteration as t_tx_spec at LCM(200,1000) —
-   * and calls synchronous LCD_PushWindow.  Without this wait the two paths
-   * write to LCD_FMC_DATA_ADDR concurrently, corrupting the command stream. */
-  LCD_Wait();
+  /* Ends with LCD_Wait(): csdr_refresh_display may follow in the same loop
+   * pass with synchronous pushes, which must not overlap a DMA in flight. */
+  (void)zone_push_partial(&s_wf_buf[0][0], WF_Y, WF_H, TX_PANEL_X,
+                          (uint16_t)(TX_PANEL_X + TX_PANEL_W - 1U));
 }
 
 /* ── Spectrum zoom state ─────────────────────────────────────────────────────
@@ -634,8 +655,11 @@ static uint8_t    s_n_fmarks = 0U;
 static uint32_t pick_grid_hz(uint32_t step_hz, uint32_t half_hz)
 {
   /* Target ≤8 intermediate marks per half-span: min grid = half_hz/4.
-   * Round up to next multiple of step_hz so marks land on tuning positions. */
+   * Round up to next multiple of step_hz so marks land on tuning positions.
+   * Never finer than 1 kHz: the labels have kHz resolution, and every smaller
+   * tuning step divides 1 kHz anyway. */
   if (step_hz == 0U) return 0U;
+  if (step_hz < 1000U) step_hz = 1000U;
   uint32_t min_g = half_hz / 4U;
   if (min_g < step_hz) min_g = step_hz;
   return ((min_g + step_hz - 1U) / step_hz) * step_hz;
@@ -677,6 +701,41 @@ static void fmt_mhz(char *buf, size_t sz, uint32_t hz)
            (unsigned long)((hz % 1000000U) / 1000U));
 }
 
+/* Edge labels sit at centre ± half span, which is rarely a whole kHz while
+ * fine tuning: add the 100 Hz digit then (1 kHz = 80 px at ±3 kHz). */
+static void fmt_mhz_edge(char *buf, size_t sz, uint32_t hz)
+{
+  if (hz % 1000U == 0U) { fmt_mhz(buf, sz, hz); return; }
+  hz += 50U;
+  snprintf(buf, sz, "%lu.%04lu",
+           (unsigned long)(hz / 1000000U),
+           (unsigned long)((hz % 1000000U) / 100U));
+}
+
+/* ── tx_ruler_marks ──────────────────────────────────────────────────────────
+ * Ruler of the TX panel: a tick per kHz and three labels, as offsets from the
+ * carrier (the VFO shows its frequency).  Same column mapping as
+ * SDR_UI_DrawTXSpectrum.  Returns the carrier column. */
+static uint16_t tx_ruler_marks(void)
+{
+  const float   px_per_bin = (float)TX_PANEL_W / (float)(2U * s_tx_ruler_bins + 1U);
+  const int32_t span_khz   = (int32_t)((float)s_tx_ruler_bins * s_tx_ruler_bin_hz * 0.001f);
+  const int32_t lbl_khz    = (span_khz >= 7) ? 6 : (span_khz >= 5) ? 5 : 3;
+  const float   cx         = (float)TX_PANEL_X + (float)s_tx_ruler_bins * px_per_bin;
+
+  s_n_fmarks = 0U;
+  for (int32_t k = -span_khz; k <= span_khz && s_n_fmarks < FMARK_MAX; k++) {
+    FootMark_t *m = &s_fmarks[s_n_fmarks++];
+    m->px     = (uint16_t)(cx + (float)k * 1000.0f / s_tx_ruler_bin_hz * px_per_bin + 0.5f);
+    m->lbl_lx = 0xFFFFU;
+    if (k == 0 || k == lbl_khz || k == -lbl_khz) {
+      snprintf(m->lbl, sizeof(m->lbl), (k > 0) ? "+%dk" : (k < 0) ? "%dk" : "%d", (int)k);
+      m->lbl_lx = (uint16_t)(m->px - LCD_TextWidth(m->lbl, &AA_Small) / 2U);
+    }
+  }
+  return (uint16_t)(cx + 0.5f);
+}
+
 /* ── draw_footer_rows ────────────────────────────────────────────────────────
  * Renders FTR_H scanlines into the shared line buffer (480px) and pushes each
  * as a 1-row window.  Footer is 32 rows at 480px = 30,720 bytes total,
@@ -689,12 +748,15 @@ static void draw_footer_rows(uint32_t half_hz)
   uint16_t rx_x  = 0U;
   uint16_t cx_px = (uint16_t)(LCD_W / 2U);
 
+  if (s_tx_ruler_bins != 0U) {
+    cx_px = tx_ruler_marks();
+  } else {
   /* ── Left / right edge labels ────────────────────────────────────────────── */
   if (half_hz > 0U) {
     if (s_footer_freq_hz > 0U) {
       uint32_t f_lo = (s_footer_freq_hz > half_hz) ? (s_footer_freq_hz - half_hz) : 0U;
-      fmt_mhz(lbuf, sizeof(lbuf), f_lo);
-      fmt_mhz(rbuf, sizeof(rbuf), s_footer_freq_hz + half_hz);
+      fmt_mhz_edge(lbuf, sizeof(lbuf), f_lo);
+      fmt_mhz_edge(rbuf, sizeof(rbuf), s_footer_freq_hz + half_hz);
     } else {
       uint32_t bk = half_hz / 1000U;
       snprintf(lbuf, sizeof(lbuf), "-%luK", (unsigned long)bk);
@@ -718,7 +780,7 @@ static void draw_footer_rows(uint32_t half_hz)
     if (f_mark < f_left) f_mark += grid_hz;
     for (; f_mark <= f_right && s_n_fmarks < FMARK_MAX; f_mark += grid_hz) {
       if (f_mark == s_footer_freq_hz) continue;  /* center drawn separately */
-      uint16_t px = (uint16_t)((uint32_t)(f_mark - f_left) * LCD_W / span_hz);
+      uint16_t px = (uint16_t)(((uint32_t)(f_mark - f_left) * LCD_W + half_hz) / span_hz);
       if (px < 2U || px >= (uint16_t)(LCD_W - 1U)) continue;
       s_fmarks[s_n_fmarks].px = px;
       fmt_mhz(s_fmarks[s_n_fmarks].lbl, sizeof(s_fmarks[0].lbl), f_mark);
@@ -742,6 +804,7 @@ static void draw_footer_rows(uint32_t half_hz)
       }
     }
   }
+  }   /* RX ruler */
 
   /* ── Tick geometry ───────────────────────────────────────────────────────── */
   uint16_t fh       = AA_Small.height;
@@ -758,16 +821,16 @@ static void draw_footer_rows(uint32_t half_hz)
     uint16_t *ln = LCD_GetLineBuf();
     LCD_LineFill(ln, 0U, LCD_W, UI_BG);
 
-    /* center tick: 4-row, bright */
-    if (row >= tmaj0 && row < tick_end && cx_px < LCD_W)
-      ln[cx_px] = tick_maj;
-
     /* grid ticks: 2-row, dim */
     if (row >= tmed0 && row < tick_end) {
       for (uint8_t i = 0U; i < s_n_fmarks; i++) {
         if (s_fmarks[i].px < LCD_W) ln[s_fmarks[i].px] = tick_med;
       }
     }
+
+    /* center tick: 4-row, bright */
+    if (row >= tmaj0 && row < tick_end && cx_px < LCD_W)
+      ln[cx_px] = tick_maj;
 
     if (half_hz > 0U && row >= pad && row < pad + fh) {
       uint16_t frow = row - pad;
@@ -1020,13 +1083,15 @@ void SDR_UI_DrawSidebarLeft(const SDR_UI_State_t *ui)
       && s_sbl_cache.volume     == ui->volume
       && s_sbl_cache.squelch    == ui->squelch
       && s_sbl_cache.nr_on      == ui->nr_on
-      && s_sbl_cache.nb_on      == ui->nb_on) return;
+      && s_sbl_cache.nb_on      == ui->nb_on
+      && s_sbl_cache.hp_inserted == ui->hp_inserted) return;
 
   s_sbl_cache.mode       = ui->mode;
   s_sbl_cache.volume     = ui->volume;
   s_sbl_cache.squelch    = ui->squelch;
   s_sbl_cache.nr_on      = ui->nr_on;
   s_sbl_cache.nb_on      = ui->nb_on;
+  s_sbl_cache.hp_inserted = ui->hp_inserted;
   s_sbl_cache.valid      = true;
 
   char vol_str[6]; snprintf(vol_str, sizeof(vol_str), "%u", ui->volume);
@@ -1204,19 +1269,10 @@ void SDR_UI_DrawSidebarRight(const SDR_UI_State_t *ui)
   const uint16_t item_h  = 24U;
   const uint16_t val_off =  4U;
 
-  /* RIT: k-suffix for |rit_hz| >= 1000 keeps string ≤ 4 chars ("+9k").
-   * Budget (SBR_W=88): label(36)+"+ 500"(48)=84px exactly ✓           */
+  /* RIT in Hz.  Menu and FN stop at ±999, CAT at ±9999: "+9999" still fits
+   * next to the label (28 + 53 of 84 px). */
   char rit_str[8];
-  if (ui->rit_hz == 0) {
-    snprintf(rit_str, sizeof(rit_str), "0");
-  } else {
-    int rv = (int)ui->rit_hz;
-    int av = (rv < 0) ? -rv : rv;
-    if (av >= 1000)
-      snprintf(rit_str, sizeof(rit_str), "%+dK", rv / 1000);
-    else
-      snprintf(rit_str, sizeof(rit_str), "%+d", rv);
-  }
+  snprintf(rit_str, sizeof(rit_str), (ui->rit_hz != 0) ? "%+d" : "%d", (int)ui->rit_hz);
   uint16_t rit_vc = (ui->rit_hz != 0) ? UI_STATUS_ON : UI_STATUS_LBL;
 
   /* SBR_W=88 → budget 84px: "STP"(36)+"100K"(48)=84 ✓  "RIT"(36)+"+500"(48)=84 ✓ */
@@ -1306,17 +1362,21 @@ void SDR_UI_DrawVFO(const SDR_UI_State_t *ui)
   uint16_t    rt_color     = ui->tx_mode ? UI_TX_BG : UI_RX_BG;
 
   /* PW badge (TX only) */
-  char pw_str[8] = "";
+  char pw_str[16] = "";
   if (ui->tx_mode) {
-    /* Measured fwd power (tandem match) when a PA is fitted; falls back to
-     * the commanded setpoint while the closed-loop envelope is still settling
-     * (fwd_power_mw reads 0 for the first ~100 ms of TX) or with no PA fitted. */
-    uint16_t actual_w = (ui->pa_watts > 0U && ui->fwd_power_mw > 0U)
-      ? (uint16_t)((ui->fwd_power_mw + 500U) / 1000U)
-      : (ui->pa_watts > 0U)
-        ? (uint16_t)((uint32_t)ui->pa_watts * ui->tx_power / 100U)
-        : (uint16_t)ui->tx_power;
-    snprintf(pw_str, sizeof(pw_str), "%dW", (int)actual_w);
+    /* Measured fwd power (tandem match); the commanded setpoint only while the
+     * envelope is still settling after key-down.  A settled reading of 0 must
+     * show 0 W: no output (dead PA, open cable) is what the operator has to
+     * see.  Without a PA the drive is forced to 0 (csdr_apply_tx), so there is
+     * no power figure to show. */
+    if (ui->pa_watts == 0U) {
+      strcpy(pw_str, "NO PA");
+    } else {
+      uint32_t mw = (ui->fwd_valid || ui->fwd_power_mw > 0U)
+                  ? ui->fwd_power_mw
+                  : (uint32_t)ui->pa_watts * ui->tx_power * 10U;
+      snprintf(pw_str, sizeof(pw_str), "%dW", (int)((mw + 500U) / 1000U));
+    }
   }
 
   buf_fill(s_vfo_buf, (uint32_t)VFO_H * VFO_W, UI_VFO_BG);
@@ -1438,6 +1498,7 @@ void SDR_UI_DrawVFO(const SDR_UI_State_t *ui)
       || s_vfo_cache.tx_power   != ui->tx_power
       || s_vfo_cache.pa_watts   != ui->pa_watts
       || s_vfo_cache.fwd_power_mw != ui->fwd_power_mw
+      || s_vfo_cache.fwd_valid  != ui->fwd_valid
       ;
 
   /* Glyph-level dirty flags — compare against OLD cache values */
@@ -1458,6 +1519,7 @@ void SDR_UI_DrawVFO(const SDR_UI_State_t *ui)
   s_vfo_cache.tx_power   = ui->tx_power;
   s_vfo_cache.pa_watts   = ui->pa_watts;
   s_vfo_cache.fwd_power_mw = ui->fwd_power_mw;
+  s_vfo_cache.fwd_valid  = ui->fwd_valid;
   strncpy(s_vfo_cache.mhz_s, mhz_s, sizeof(s_vfo_cache.mhz_s) - 1U);
   s_vfo_cache.mhz_s[sizeof(s_vfo_cache.mhz_s) - 1U] = '\0';
   strncpy(s_vfo_cache.khz_s, khz_s, sizeof(s_vfo_cache.khz_s) - 1U);
@@ -1885,6 +1947,11 @@ void SDR_UI_UpdatePAWarn(PA_State_t state, PA_Fault_t fault)
   s_pa_warn_drawn = state;
   s_pa_wflt_drawn = fault;
 
+  if (!active) {                 /* warning over: back to blank / "[DEC]" */
+    SDR_UI_ClearCWText();
+    return;
+  }
+
   const char *fault_s = (fault == PA_FAULT_OVERCURRENT) ? "! OVERCURRENT"
                       : (fault == PA_FAULT_OVERTEMP)    ? "! OVERTEMP"
                       : (fault == PA_FAULT_HIGH_SWR)    ? "! HIGH SWR"
@@ -1950,36 +2017,43 @@ void SDR_UI_DrawStatusPanel(const SDR_UI_State_t *ui)
   SDR_UI_DrawSidebarRight(ui);
 }
 
-/* ── spec_push_partial ───────────────────────────────────────────────────────
- * Push only columns [x_lo..x_hi] of s_spec_buf to the LCD, chunked by
+/* ── zone_push_partial ───────────────────────────────────────────────────────
+ * Push only columns [x_lo..x_hi] of a full-width (SPEC_W) zone buffer of h
+ * rows to the LCD at row y0, chunked by
  * SPEC_CHUNK_ROWS rows.  For each strip, columns are packed into s_spec_strip
  * (a contiguous tile) and sent as a single LCD_PushWindow call, keeping the
  * window-command count the same as a full push while reducing data transfer
  * proportionally to the dirty column fraction.
  * Returns the elapsed µs for the full partial push. */
-static uint32_t spec_push_partial(uint16_t x_lo, uint16_t x_hi)
+static uint32_t zone_push_partial(const uint16_t *buf, uint16_t y0, uint16_t h,
+                                  uint16_t x_lo, uint16_t x_hi)
 {
   uint16_t w    = (uint16_t)(x_hi - x_lo + 1U);
   uint32_t cyc0 = DWT->CYCCNT;
-  for (uint16_t strip = 0U; strip < SPEC_H; strip += SPEC_CHUNK_ROWS) {
-    uint16_t rows = (uint16_t)(SPEC_H - strip);
+  for (uint16_t strip = 0U; strip < h; strip += SPEC_CHUNK_ROWS) {
+    uint16_t rows = (uint16_t)(h - strip);
     if (rows > SPEC_CHUNK_ROWS) rows = SPEC_CHUNK_ROWS;
     /* Wait for previous DMA to finish reading s_spec_strip before overwriting. */
     LCD_Wait();
     for (uint16_t r = 0U; r < rows; r++) {
       memcpy(&s_spec_strip[(uint32_t)r * w],
-             &s_spec_buf[strip + r][x_lo],
+             &buf[(uint32_t)(strip + r) * SPEC_W + x_lo],
              (uint32_t)w * 2U);
     }
-    LCD_PushWindowAsync((uint16_t)(SPEC_X + x_lo), (uint16_t)(SPEC_Y + strip),
+    LCD_PushWindowAsync((uint16_t)(SPEC_X + x_lo), (uint16_t)(y0 + strip),
                         (uint16_t)(SPEC_X + x_hi),
-                        (uint16_t)(SPEC_Y + strip + rows - 1U),
+                        (uint16_t)(y0 + strip + rows - 1U),
                         s_spec_strip, (uint32_t)w * rows * 2U);
     RuntimeDiag_MainLoopBeat();
   }
   /* Wait for the final strip DMA before returning so timing is accurate. */
   LCD_Wait();
   return ui_cyc_to_us(DWT->CYCCNT - cyc0);
+}
+
+static uint32_t spec_push_partial(uint16_t x_lo, uint16_t x_hi)
+{
+  return zone_push_partial(&s_spec_buf[0][0], SPEC_Y, SPEC_H, x_lo, x_hi);
 }
 
 /* ── vfo_push_x_band ─────────────────────────────────────────────────────────
@@ -2034,6 +2108,15 @@ void SDR_UI_DrawSpectrum(const float *fft_db, uint16_t bins,
     s_spec_py[x] = (h > 0U) ? (uint16_t)(SPEC_H - 1U - h) : NO_SIG;
   }
 
+  /* The passband shading and markers are only repainted with the trace, so a
+   * new BW / mode / CW pitch needs a full redraw even on a still spectrum. */
+  static float s_bw_lo_drawn = 0.0f, s_bw_hi_drawn = 0.0f;
+  if (bw_lo_ratio != s_bw_lo_drawn || bw_hi_ratio != s_bw_hi_drawn) {
+    s_bw_lo_drawn   = bw_lo_ratio;
+    s_bw_hi_drawn   = bw_hi_ratio;
+    s_spec_py_valid = false;
+  }
+
   /* One-pass delta scan: find max delta and dirty column bounding box.
    * Full scan (no early-break) lets us track x_lo/x_hi for partial push. */
   uint16_t dirty_x0 = SPEC_W, dirty_x1 = 0U;
@@ -2057,8 +2140,8 @@ void SDR_UI_DrawSpectrum(const float *fft_db, uint16_t bins,
     }
   }
   s_spec_draw_hits++;
-  memcpy(s_spec_py_prev, s_spec_py, sizeof(s_spec_py));
   s_spec_py_valid = true;
+  const uint16_t moved_x0 = dirty_x0, moved_x1 = dirty_x1;
 
   /* The trace links neighbouring columns, so a level change at column x also
    * repaints columns x-1 / x+1 — widen the dirty band by one column each side
@@ -2188,6 +2271,16 @@ void SDR_UI_DrawSpectrum(const float *fft_db, uint16_t bins,
    * Full:    first draw, zoom change, or wide dirty range. */
   bool do_partial = (dirty_x0 <= dirty_x1)
                   && ((uint32_t)(dirty_x1 - dirty_x0 + 1U) < (SPEC_W * 3U / 4U));
+
+  /* Remember only what reaches the LCD.  Columns outside a partial push keep
+   * their old reference: recording them as drawn let a slow drift of 1 px per
+   * frame add up unseen. */
+  if (do_partial) {
+    memcpy(&s_spec_py_prev[moved_x0], &s_spec_py[moved_x0],
+           (size_t)(moved_x1 - moved_x0 + 1U) * sizeof(s_spec_py[0]));
+  } else {
+    memcpy(s_spec_py_prev, s_spec_py, sizeof(s_spec_py));
+  }
 
   if (do_partial) {
     uint32_t us = spec_push_partial(dirty_x0, dirty_x1);
@@ -2398,7 +2491,9 @@ void SDR_UI_GetSpecSkipStats(uint32_t *skip_hits, uint32_t *draw_hits)
  *  static buffer for a 24-row zone.
  * ════════════════════════════════════════════════════════════════════════════ */
 #if INFO_H > 0
-static bool s_cw_dec_active = false;
+static bool     s_cw_dec_active = false;
+static bool     s_info_msg      = false;   /* a timed status message is shown */
+static uint32_t s_info_msg_ms   = 0U;
 
 static void cw_text_draw_rows(const char *text)
 {
@@ -2433,14 +2528,29 @@ static void cw_text_draw_rows(const char *text)
   }
 }
 
-void SDR_UI_DrawCWText(const char *text)  { cw_text_draw_rows(text); }
-void SDR_UI_ClearCWText(void)             { cw_text_draw_rows(NULL);  }
-void SDR_UI_SetCWDecActive(bool on)       { s_cw_dec_active = on; cw_text_draw_rows(NULL); }
+void SDR_UI_DrawCWText(const char *text)  { s_info_msg = false; cw_text_draw_rows(text); }
+void SDR_UI_ClearCWText(void)             { s_info_msg = false; cw_text_draw_rows(NULL);  }
+void SDR_UI_SetCWDecActive(bool on)       { s_cw_dec_active = on; SDR_UI_ClearCWText(); }
+
+void SDR_UI_ShowMessage(const char *text)
+{
+  cw_text_draw_rows(text);
+  s_info_msg    = true;
+  s_info_msg_ms = HAL_GetTick();
+}
+
+void SDR_UI_InfoTick(void)
+{
+  if (s_info_msg && !s_ui_overlay && (HAL_GetTick() - s_info_msg_ms) >= SDR_UI_INFO_MSG_MS)
+    SDR_UI_ClearCWText();
+}
 
 #else
 void SDR_UI_DrawCWText(const char *text)  { (void)text; }
 void SDR_UI_ClearCWText(void)             {}
 void SDR_UI_SetCWDecActive(bool on)       { (void)on; }
+void SDR_UI_ShowMessage(const char *text) { (void)text; }
+void SDR_UI_InfoTick(void)                {}
 #endif
 
 /* ════════════════════════════════════════════════════════════════════════════

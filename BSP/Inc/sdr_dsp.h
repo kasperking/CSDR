@@ -192,7 +192,6 @@ typedef struct {
   float        fm_pre_x1;                  /*!< TX pre-emphasis x[n-1] state         */
   uint32_t     cw_phase_acc;               /*!< CW tone NCO phase accumulator       */
   uint32_t     cw_bfo_inc;                 /*!< CW sidetone NCO increment            */
-  float        cw_sidetone_amp;            /*!< Target sidetone amplitude (0..0.7)   */
   float        cw_env_amp;                 /*!< Smoothed keying envelope (click-free)*/
   float        audio_gain;                 /*!< Mic/digi source gain ONLY (0..1), applied
                                                 BEFORE the compressor so speech processing
@@ -248,7 +247,7 @@ typedef struct {
 
 /** Trạng thái DSP toàn bộ */
 typedef struct {
-  NCO_t        nco;        /*!< Stage 1: LO offset correction (−lo_offset_hz) */
+  NCO_t        nco;        /*!< Stage 1: LO offset correction (+lo_offset_hz) */
   NCO_t        nco_if;     /*!< Stage 2: IF shift (independent passband tuning) */
   ChanFilter_t chan;       /*!< Channel filter — sets the RX selectivity */
   FIR_Filter_t fir_audio;
@@ -356,7 +355,6 @@ void DSP_SetMode(DSP_State_t *dsp, SDR_Mode_t mode, uint32_t sample_rate);
 void DSP_SetBW(DSP_State_t *dsp, float bw_hz);
 void DSP_SetCWPitch(DSP_State_t *dsp, uint16_t pitch_hz, uint32_t sample_rate);
 void DSP_SetCWReverse(DSP_State_t *dsp, bool reverse);
-void DSP_SetSidetoneVol(DSP_State_t *dsp, uint8_t vol_pct);
 /** Return the raw ADC level gathered since the last call and start a new
  *  window.  Main-loop context only (same as DSP_Process). */
 void DSP_TakeAdcLevel(DSP_State_t *dsp, DSP_AdcLevel_t *out);

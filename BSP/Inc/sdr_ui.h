@@ -155,7 +155,7 @@ extern "C" {
 #define UI_FREQ_MHZ       0x07FFU  /* menu edit-mode highlight */
 #define UI_FREQ_KHZ       0x3FE0U  /* BW/step sidebar values  */
 #define UI_FREQ_FG        0xFFFFU  /* main VFO frequency       */
-#define UI_FREQ_SUB       0x2945U  /* inactive-VFO sub-line (dimmed ~16%)  */
+#define UI_FREQ_SUB       0xA514U  /* inactive-VFO sub-line: same gray as UI_STATUS_LBL */
 
 #define UI_MODE_AM        0xFFFFU
 #define UI_MODE_FM        0x07E0U
@@ -219,6 +219,7 @@ typedef struct {
   uint8_t   tx_power;     /*!< TX output power 0-100% for sidebar display */
   uint8_t   pa_watts;     /*!< PA rating 0/20/45/100 W; 0 = no PA */
   uint32_t  fwd_power_mw; /*!< Measured fwd power envelope (mW), TX only; PW badge source */
+  bool      fwd_valid;    /*!< fwd_power_mw has settled since key-down */
   uint16_t  filter_len;
   uint8_t   dsp_level;
   uint8_t   active_vfo;    /*!< 0 = VFO A active, 1 = VFO B active */
@@ -237,6 +238,7 @@ void SDR_UI_Init(void);
  * painted over the UI zones so the next DIRTY_ALL refresh repaints them all
  * instead of cache-skipping. */
 void SDR_UI_InvalidateCaches(void);
+void SDR_UI_InvalidateSpectrum(void);   /* next SPEC frame is a full redraw */
 
 /* Non-blocking full-screen overlay (menu) owns the LCD: true = every zone
  * renderer (spectrum, WF, meters, INFO text, footer, TX panel…) stays off the
@@ -291,6 +293,11 @@ void SDR_UI_DrawWaterfall(const float *fft_db, uint16_t bins);
 #define SDR_UI_CW_PREFIX        "[DEC] "
 #define SDR_UI_CW_PREFIX_CHARS  (sizeof(SDR_UI_CW_PREFIX) - 1U)
 void SDR_UI_DrawCWText(const char *text);
+/* Status message on the same strip: goes away after SDR_UI_INFO_MSG_MS, or as
+ * soon as a decoder draws new text.  SDR_UI_InfoTick() runs the timeout. */
+#define SDR_UI_INFO_MSG_MS      6000U
+void SDR_UI_ShowMessage(const char *text);
+void SDR_UI_InfoTick(void);
 void SDR_UI_ClearCWText(void);
 void SDR_UI_SetCWDecActive(bool on);
 

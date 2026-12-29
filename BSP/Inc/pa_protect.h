@@ -173,6 +173,9 @@ uint8_t PA_Protect_GetPowerALCDrive(void);
   */
 uint32_t PA_Protect_GetFwdPowerEnvelope_mW(void);
 
+/** @brief True once that envelope has settled after key-down (then 0 means 0 W). */
+bool PA_Protect_IsFwdPowerSettled(void);
+
 /**
   * @brief IIR-filtered SWR ×100 (100 = 1.00, clamped 100-2000) — the same
   *        figure the protection state machine acts on.  Returns 100 when not

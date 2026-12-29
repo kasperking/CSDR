@@ -26,7 +26,7 @@
 #define BS_TITLE_FG  0xFFFFU
 #define BS_HINT_FG   0x5ACBU
 #define BS_BG        0x0843U
-#define BS_EMPTY_BG  0x0421U   /* slightly darker than normal cell              */
+#define BS_EMPTY_BG  0x0021U   /* slightly darker than normal cell              */
 #define BS_SEL_BG    0xF800U   /* red cursor                                    */
 #define BS_ACT_BG    0x0360U   /* dark green — currently active band            */
 #define BS_NAME_FG   0x3FE0U   /* yellow-green                                  */
@@ -54,7 +54,11 @@ void BandSel_Open(uint8_t current_band, uint8_t active_band)
   s_open   = true;
 }
 
-void BandSel_Close(void) { s_open = false; }
+void BandSel_Close(void)
+{
+  s_open = false;
+  SDR_UI_InvalidateSpectrum();   /* the panel covered part of the SPEC zone */
+}
 
 bool BandSel_IsOpen(void) { return s_open; }
 

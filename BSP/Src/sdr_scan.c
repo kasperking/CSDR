@@ -386,7 +386,7 @@ static void scan_draw_zone(uint32_t start_hz, uint32_t stop_hz,
 void SWR_Scan_Run(void)
 {
     if (!PA_Protect_IsTxAllowed()) return;
-    if (g_sdr.pa_watts == 0U) { SDR_UI_DrawCWText("SWR SCAN: NO PA"); return; }
+    if (g_sdr.pa_watts == 0U) { SDR_UI_ShowMessage("SWR SCAN: NO PA"); return; }
     if (g_sdr.tx_mode) return;                  /* already keyed (PTT/CAT/TUNE) */
     scan_wait_rx();                             /* previous over still draining */
 
@@ -461,7 +461,7 @@ void SWR_Scan_Run(void)
      * partial-redraw cache and repaints footer + INFO strip; DIRTY_ALL below
      * repaints the rest. */
     SDR_UI_SetOverlayActive(false);
-    if (ina_fault) SDR_UI_DrawCWText("TX BLOCKED: INA226 FAULT");
+    if (ina_fault) SDR_UI_ShowMessage("TX BLOCKED: INA226 FAULT");
 
     /* Signal main loop to redraw everything */
     g_sdr.display_dirty = DIRTY_ALL;

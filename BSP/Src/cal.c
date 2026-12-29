@@ -370,7 +370,7 @@ static void render_top_item(uint8_t idx, uint8_t cursor, uint16_t abs_y)
   bool sel = (idx == cursor);
   uint16_t bg = sel ? CAL_SEL_BG : CAL_BG;
   uint16_t fg = 0xFFFFU;
-  if (it->kind == TOP_SAVE)  { bg = sel ? sw16(CAL_SAVE_BG) : CAL_BG; fg = sel ? CAL_SAVE_FG : CAL_ACTION; }
+  if (it->kind == TOP_SAVE)  { bg = sel ? CAL_SAVE_BG : CAL_BG; fg = sel ? 0xFFFFU : CAL_ACTION; }
   if (it->kind == TOP_LOAD)  { fg = sel ? 0xFFFFU : CAL_ACTION; }
   if (it->kind == TOP_RESET) { fg = sel ? 0xFFFFU : 0xF800U; }
   if (it->kind == TOP_EXIT)  { fg = sel ? 0xFFFFU : CAL_LBL; }

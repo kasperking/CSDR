@@ -526,6 +526,8 @@ PA_Fault_t PA_Protect_GetFault(void)      { return s_fault;         }
 uint8_t    PA_Protect_GetDriveLimit(void) { return HW_Fault_PASensorMissing() ? 0U : s_drive_pct; }
 uint8_t    PA_Protect_GetALCDrive(void)   { return s_alc_drive_pct; }
 uint8_t    PA_Protect_GetPowerALCDrive(void) { return (uint8_t)s_pwr_corr_pct; }
+/* First 100 ms are blanked (Tick), then the envelope follows within ~100 ms */
+bool       PA_Protect_IsFwdPowerSettled(void) { return g_sdr.tx_mode && (HAL_GetTick() - s_tx_start_ms) >= 250U; }
 uint32_t   PA_Protect_GetFwdPowerEnvelope_mW(void) { return (g_sdr.pa_watts > 0U && g_sdr.tx_mode) ? (uint32_t)s_pwr_env : 0U; }
 
 uint16_t PA_Protect_GetSwrX100(void)

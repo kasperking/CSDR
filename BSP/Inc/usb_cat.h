@@ -458,6 +458,8 @@ void CAT_Receive(CAT_Handle_t *cat, const uint8_t *data, uint16_t len);
   * @brief  Gọi trong main loop: kiểm tra thay đổi và gửi AI notifications.
   */
 void CAT_Process(CAT_Handle_t *cat);
+/** Discard received but unprocessed commands (after a full-screen page). */
+void CAT_DropPending(CAT_Handle_t *cat);
 void CAT_FlushTX (CAT_Handle_t *cat);  /*!< Call from main loop to flush TX queue */
 
 /**

@@ -292,7 +292,7 @@ static bool csdr_tx_retune_ok(uint32_t new_hz)
   bool ok = (LPF_FilterForFreq(new_hz) == LPF_FilterForFreq(s_tx_carrier_hz))
          && (BPF_FilterForFreq(new_hz) == BPF_FilterForFreq(s_tx_carrier_hz))
          && TxUnlock_FreqAllowed(new_hz);
-  if (!ok) SDR_UI_DrawCWText("TX: QSY BLOCKED (FILTER/BAND)");
+  if (!ok) SDR_UI_ShowMessage("TX: QSY BLOCKED (FILTER/BAND)");
   return ok;
 }
 
@@ -824,7 +824,6 @@ void CSDR_Init(void)
   /* CW-specific DSP init (after DSP_Init which seeds 700 Hz) */
   DSP_SetCWPitch(&g_dsp, g_sdr.cw_pitch_hz, CSDR_AUDIO_SAMPLE_RATE);
   DSP_SetCWReverse(&g_dsp, g_sdr.cw_reverse);
-  DSP_SetSidetoneVol(&g_dsp, g_sdr.sidetone_vol);
   if (g_sdr.mode == MODE_CW)
     DSP_SetBW(&g_dsp, (float)g_sdr.cw_filter_hz);
   BootSplash_Step(75U, "DECODERS");
@@ -1360,7 +1359,7 @@ static void csdr_cat_ptt_guard(uint32_t now)
   s_cat_link_reset = false;
   dbg_cat_tx_released++;
   cat_set_tx(false);
-  SDR_UI_DrawCWText("TX OFF: USB LOST");
+  SDR_UI_ShowMessage("TX OFF: USB LOST");
 }
 
 /* CSDR_ProcessAudioPending — public wrapper around csdr_process_audio_pending.
@@ -1376,6 +1375,10 @@ static void csdr_cat_ptt_guard(uint32_t now)
 void CSDR_ProcessAudioPending(void)
 {
   csdr_process_audio_pending();
+#if LCD_SHOT_ENABLE
+  LCD_Wait();
+  LCD_ShotPoll();
+#endif
   Flash_SaveTick(&g_flash);   /* saves queued by a full-screen page */
   /* PCA9555 keys (F1-F4/BAND/MODE/TUNE) are only refreshed by Input_Scan()
    * (INT-driven since 06-22).  Full-screen loops that pump here but never
@@ -1726,7 +1729,7 @@ static void csdr_run_calibration(void)
       if (PA_BiasCal_Start(g_sdr.pa_idq_ma))
         SDR_UI_DrawCWText("IDQ CAL RUNNING...");
       else
-        SDR_UI_DrawCWText("IDQ CAL: NEED DAC MODE+INA226");
+        SDR_UI_ShowMessage("IDQ CAL: NEED DAC MODE+INA226");
     }
   } else {
     /* Cancelled — restore live DSP state from saved settings.
@@ -1759,6 +1762,10 @@ void CSDR_SaveSettings(void)
 void CSDR_Loop(void)
 {
   RuntimeDiag_MainLoopBeat();
+#if LCD_SHOT_ENABLE
+  LCD_Wait();
+  LCD_ShotPoll();
+#endif
 
   /* PA overcurrent: xử lý fault từ EXTI ISR (tắt TX, báo lỗi UI, xóa INA226 latch) */
   PA_OC_HandleFaultInLoop();
@@ -1799,8 +1806,12 @@ void CSDR_Loop(void)
   csdr_handle_keys();
   csdr_handle_touch();
 
-  /* CW keyer: update state machine, feed key_out to DSP (volatile write) */
-  if (g_sdr.mode == MODE_CW) {
+  /* CW keyer: update state machine, feed key_out to DSP (volatile write).
+   * TUNE owns the key while it runs: clearing it here on every pass left the
+   * TUNE carrier (key, CAT AC, ATU cycle) at zero output. */
+  if (g_sdr.tune_mode) {
+    g_dsp.cw_key_out = true;
+  } else if (g_sdr.mode == MODE_CW) {
     CWKeyer_Update(&g_cw_keyer);
     g_dsp.cw_key_out = g_cw_keyer.key_down;
     /* BK-IN PTT: assert/deassert TX based on keyer ptt_out */
@@ -2231,10 +2242,10 @@ void CSDR_Loop(void)
       char _msg[40];
       snprintf(_msg, sizeof(_msg), "IDQ OK %umA B1=%u B2=%u",
                (unsigned)_ma, (unsigned)_lvl_a, (unsigned)_lvl_b);
-      SDR_UI_DrawCWText(_msg);
+      SDR_UI_ShowMessage(_msg);
       g_sdr.display_dirty |= DIRTY_ALL;
     } else if (_st == 2U) {
-      SDR_UI_DrawCWText("IDQ CAL FAILED");
+      SDR_UI_ShowMessage("IDQ CAL FAILED");
       g_sdr.display_dirty |= DIRTY_ALL;
     } }
 
@@ -2264,7 +2275,7 @@ void CSDR_Loop(void)
       SDR_UI_DrawCWText(ATU_StatusText());
     } }
   if (ATU_TakeRetuneNotice()) {      /* Auto Tune: high SWR this over */
-    SDR_UI_DrawCWText("ATU: RETUNE ON NEXT TX");
+    SDR_UI_ShowMessage("ATU: RETUNE ON NEXT TX");
   }
   { uint16_t _swr;
     uint8_t  _ast = ATU_PollResult(&_swr);
@@ -2279,7 +2290,7 @@ void CSDR_Loop(void)
       } else {
         snprintf(_msg, sizeof(_msg), "ATU TUNE FAILED");
       }
-      SDR_UI_DrawCWText(_msg);
+      SDR_UI_ShowMessage(_msg);
       g_sdr.display_dirty |= DIRTY_ALL;
     } }
 
@@ -2562,7 +2573,6 @@ static void csdr_factory_reset(void)
   DSP_SetSquelch(&g_dsp, 0U);
   DSP_SetCWPitch(&g_dsp, 700U, CSDR_AUDIO_SAMPLE_RATE);
   DSP_SetCWReverse(&g_dsp, false);
-  DSP_SetSidetoneVol(&g_dsp, 50U);
   SDR_UI_SetSpecMarker(0);
   g_cw_keyer.mode           = (CWKeyerMode_t)0U;
   g_cw_keyer.paddle_reverse = false;
@@ -2687,10 +2697,34 @@ static void csdr_input_flush(void)
   (void)Encoder_GetLongPress(&g_encoder);
 }
 
+/* A full-screen page owns the main loop, so CAT is not serviced meanwhile:
+ * RX; from the PC could not end an over.  Refuse such a page during TX. */
+static bool csdr_page_refused_in_tx(void)
+{
+  if (!CSDR_TxHwActive()) return false;
+  SDR_UI_ShowMessage("TX: STOP TX FIRST");
+  return true;
+}
+
+/* A full-screen page has returned: nothing that arrived meanwhile may act now,
+ * neither keys nor CAT commands (an old TX; would start a transmission). */
+static void csdr_page_done(void)
+{
+  csdr_input_flush();
+  CAT_DropPending(&g_cat);
+}
+
 /* Run an ACTION menu item (ENC button and F3).  Closes the menu first. */
 static void csdr_run_menu_action(const char *name)
 {
   Menu_Toggle(&g_menu);
+  bool page = (strcmp(name, "Calibration") == 0) || (strcmp(name, "SWR Scan") == 0)
+           || (strcmp(name, "FT8") == 0) || (strcmp(name, "Terms & Disclaimer") == 0);
+  if (page && csdr_page_refused_in_tx()) {
+    csdr_input_flush();
+    g_sdr.display_dirty |= DIRTY_ALL;
+    return;
+  }
   if (strcmp(name, "Calibration") == 0) {
     csdr_run_calibration();
   } else if (strcmp(name, "SWR Scan") == 0) {
@@ -2704,17 +2738,17 @@ static void csdr_run_menu_action(const char *name)
     if (ATU_StartTune())
       SDR_UI_DrawCWText("ATU TUNING...");
     else
-      SDR_UI_DrawCWText("ATU: NEED PA + TUNER ON");
+      SDR_UI_ShowMessage("ATU: NEED PA + TUNER ON");
   } else if (strcmp(name, "Clear ATU Memory") == 0) {
     ATU_MemClear();
     s_atu_save_tick = HAL_GetTick();   /* debounced flush */
-    SDR_UI_DrawCWText("ATU MEMORY CLEARED");
+    SDR_UI_ShowMessage("ATU MEMORY CLEARED");
   } else if (strcmp(name, "Factory Reset") == 0) {
     csdr_factory_reset();
   } else if (strcmp(name, "Terms & Disclaimer") == 0) {
     Terms_ShowDisclaimer();
   }
-  csdr_input_flush();
+  if (page) csdr_page_done(); else csdr_input_flush();
   g_sdr.display_dirty |= DIRTY_ALL;
 }
 
@@ -2986,7 +3020,7 @@ static void csdr_handle_keys(void)
         g_sdr.display_dirty |= DIRTY_ALL;
         /* Swallow every key still held from the gesture so nothing fires on
          * release (F1/F2 volume, etc.). */
-        csdr_input_flush();
+        csdr_page_done();
       }
       return;   /* consume: no normal key handling while the chord is held */
     }
@@ -3195,10 +3229,10 @@ static void csdr_handle_keys(void)
     if (Menu_IsOpen(&g_menu)) {
       Menu_Back(&g_menu);
       if (!Menu_IsOpen(&g_menu)) g_sdr.display_dirty |= DIRTY_ALL;
-    } else {
+    } else if (!csdr_page_refused_in_tx()) {
       csdr_marker_recenter();  /* scan retunes + restores LO to freq_hz */
       SWR_Scan_Run();
-      csdr_input_flush();
+      csdr_page_done();
       g_sdr.display_dirty |= DIRTY_ALL;
     }
   }
@@ -3365,12 +3399,17 @@ static void csdr_refresh_display(void)
 {
   bool menu_open = Menu_IsOpen(&g_menu);
 
-  /* Clock: force DIRTY_HDR once per second so HH:MM:SS ticks live */
+  /* Clock: redraw the header when the RTC second changes, so HH:MM:SS follows
+   * the RTC and never skips one.  HAL_GetTick only covers a stopped RTC: its
+   * second starts at another moment and drifts against the RTC. */
   if (!menu_open) {
-    static uint32_t s_clk_sec = UINT32_MAX;
-    uint32_t sec = HAL_GetTick() / 1000U;
-    if (sec != s_clk_sec) {
+    static uint8_t  s_clk_sec = 0xFFU;
+    static uint32_t s_clk_ms  = 0U;
+    uint8_t h, m, sec;
+    RTC_Clock_GetTime(&h, &m, &sec);
+    if (sec != s_clk_sec || (HAL_GetTick() - s_clk_ms) >= 1500U) {
       s_clk_sec = sec;
+      s_clk_ms  = HAL_GetTick();
       g_sdr.display_dirty |= DIRTY_HDR;
     }
   }
@@ -3401,6 +3440,7 @@ static void csdr_refresh_display(void)
     ui.tx_power  = g_sdr.tx_power;
     ui.pa_watts  = g_sdr.pa_watts;
     ui.fwd_power_mw = PA_Protect_GetFwdPowerEnvelope_mW();
+    ui.fwd_valid    = PA_Protect_IsFwdPowerSettled();
     ui.freq_b_hz = g_sdr.vfo_b.freq_hz; /* inactive VFO shown in sub-line */
     ui.active_vfo = g_sdr.active_vfo;
     ui.fn_active  = s_fn_active;
@@ -3495,6 +3535,7 @@ static void csdr_refresh_display(void)
 
   /* PA warning: draw immediately after every refresh so it survives
    * dirty redraws (including the DIRTY_ALL triggered by PA TRIP). */
+  SDR_UI_InfoTick();
   SDR_UI_UpdatePAWarn(PA_Protect_GetState(), PA_Protect_GetFault());
 }
 
@@ -3688,10 +3729,7 @@ static void menu_apply_cb(void)
     DSP_SetCWReverse(&g_dsp, cw_rev);
     if (g_sdr.mode == MODE_CW) csdr_apply_nco_if();
   }
-  if (sidetone != g_sdr.sidetone_vol) {
-    g_sdr.sidetone_vol = sidetone;
-    DSP_SetSidetoneVol(&g_dsp, sidetone);
-  }
+  g_sdr.sidetone_vol = sidetone;   /* used at the next CW key-down */
   if (cw_filter != g_sdr.cw_filter_hz) {
     g_sdr.cw_filter_hz = cw_filter;
     if (g_sdr.mode == MODE_CW) {
@@ -3893,22 +3931,23 @@ static int32_t csdr_marker_limit_hz(void)
   return half - half / 8;
 }
 
-/* Marker offset bounds — asymmetric in AM.  The raw ADC frequency of the
- * tuned signal is (marker_offset − CSDR_RxLoOffset()'s AM term), not
- * marker_offset itself, because in AM the LO is parked AM_LOW_IF_HZ above
- * the tuned frequency (see CSDR_RxLoOffset).  Keeping that raw offset
- * within ±csdr_marker_limit_hz() therefore shifts the whole allowed
- * marker_offset window right by AM_LOW_IF_HZ instead of the usual
- * symmetric ±limit: without this, dragging the marker toward the low side
- * in AM clips well short of Nyquist (and aliases badly past the clip
- * point) while the high side sits on unused headroom — visibly lopsided.
- * Non-AM modes get the original symmetric window (am_shift = 0). */
+/* Marker offset bounds: the marker must stay on screen AND on the usable part
+ * of the ADC band.
+ *   visible: ±csdr_marker_limit_hz(), which shrinks with the zoom.
+ *   ADC:     the raw frequency of the tuned signal is marker_offset − the AM
+ *            term of CSDR_RxLoOffset() (in AM the LO is parked AM_LOW_IF_HZ
+ *            above the dial), so in AM this window sits AM_LOW_IF_HZ to the
+ *            right.  Its width is that of the ADC and does NOT follow the zoom.
+ * In AM only the low side at zoom 0 is cut by the ADC (−11 kHz, further down it
+ * would alias); all other limits, and every other mode, are ±visible. */
 static void csdr_marker_bounds(int32_t *lo, int32_t *hi)
 {
   int32_t lim      = csdr_marker_limit_hz();
+  int32_t half     = (int32_t)(CSDR_AUDIO_SAMPLE_RATE / 2U);
+  int32_t adc      = half - half / 8;
   int32_t am_shift = (g_sdr.mode == MODE_AM) ? (int32_t)AM_LOW_IF_HZ : 0;
-  *lo = am_shift - lim;
-  *hi = am_shift + lim;
+  *lo = (am_shift - adc > -lim) ? (am_shift - adc) : -lim;
+  *hi = (am_shift + adc <  lim) ? (am_shift + adc) :  lim;
 }
 
 /* Retune the LO to the listening frequency and zero the marker.
@@ -3948,7 +3987,7 @@ static void csdr_marker_clamp_span(void)
 static void csdr_vfo_swap(void)
 {
   /* Never mid-over: the swap moves the carrier and the mode at once (F-02). */
-  if (g_sdr.tx_mode) { SDR_UI_DrawCWText("TX: VFO SWAP BLOCKED"); return; }
+  if (g_sdr.tx_mode) { SDR_UI_ShowMessage("TX: VFO SWAP BLOCKED"); return; }
   /* Marker is a live tuning aid, not per-VFO state: reset on swap.
    * nco_if + SI5351 are reapplied below with offset = 0. */
   g_sdr.marker_offset_hz = 0;
@@ -4187,6 +4226,48 @@ void WM8731_QuietSai(bool quiet)
 
 static volatile uint32_t dbg_vol_reinit_cnt = 0U;   /* volume writes that needed the fallback */
 
+/* Headphone level register (LHPOUT, 1 dB per step, 121 = 0 dB, < 0x30 mute)
+ * for a volume of 0..100 %. */
+static uint8_t csdr_hp_level(uint8_t vol)
+{
+  return (vol == 0U) ? 0x2FU : (uint8_t)(90U + ((uint16_t)vol * 31U / 100U));
+}
+
+static uint8_t s_hp_level = 0xFFU;   /* last level the codec accepted; 0xFF = unknown */
+
+/* 0..100 % maps to 31 codec steps: skip writes that would change nothing. */
+static bool csdr_hp_write(uint8_t level)
+{
+  if (level == s_hp_level) return true;
+  if (WM8731_SetVolume(&hi2c1, WM8731_I2C_ADDR, level, level) != HAL_OK) {
+    s_hp_level = 0xFFU;
+    return false;
+  }
+  s_hp_level = level;
+  return true;
+}
+
+/* CW key-down: headphone level for the sidetone.  The keyed carrier is its own
+ * monitor signal (same DAC), so its loudness is set here, on the headphone
+ * output only; the line outputs to the QSE stay as they are.  Sidetone % is
+ * relative to the main volume, and drive_pct is taken out again so that the
+ * sidetone does not get quieter with the RF power (up to the codec's +6 dB).
+ * csdr_finish_rx_hw puts the main volume back. */
+static void csdr_apply_sidetone(uint8_t drive_pct)
+{
+  uint8_t level = csdr_hp_level(g_sdr.volume);
+  if (g_sdr.sidetone_vol == 0U || g_sdr.volume == 0U) {
+    level = csdr_hp_level(0U);
+  } else if (drive_pct > 0U) {
+    int32_t l = (int32_t)level
+              + lroundf(20.0f * log10f((float)g_sdr.sidetone_vol / (float)drive_pct));
+    if (l > 127)  l = 127;
+    if (l < 0x30) l = 0x30;
+    level = (uint8_t)l;
+  }
+  (void)csdr_hp_write(level);   /* on failure the main volume simply stays */
+}
+
 /* Volume = WM8731 headphone level (LHPOUT); the level sent to the PC does not
  * change.  One register write with the SAI kept running (WM8731_WriteReg quiets
  * its pins for ~76 µs): stopping the SAI here cost 39 ms of audio and ~31 USB
@@ -4200,16 +4281,11 @@ static void csdr_apply_volume(uint8_t vol)
   if (g_sdr.tx_mode) { g_sdr.cat_vol_dirty = true; return; }
   g_sdr.cat_vol_dirty = false;
 
-  uint8_t wm_vol = (vol == 0U) ? 0x2FU
-                                : (uint8_t)(90U + ((uint16_t)vol * 31U / 100U));
-  /* 0..100 maps to 31 codec steps: skip writes that would change nothing. */
-  static uint8_t s_wm_vol = 0xFFU;
-  if (wm_vol != s_wm_vol) {
-    s_wm_vol = wm_vol;
-    if (WM8731_SetVolume(&hi2c1, WM8731_I2C_ADDR, wm_vol, wm_vol) != HAL_OK) {
-      dbg_vol_reinit_cnt++;
-      csdr_codec_reinit(wm_vol);
-    }
+  uint8_t wm_vol = csdr_hp_level(vol);
+  if (!csdr_hp_write(wm_vol)) {
+    dbg_vol_reinit_cnt++;
+    csdr_codec_reinit(wm_vol);
+    s_hp_level = wm_vol;
   }
 
   /* Restore DSP scale: 1.0 for vol>0 (LHPVOL handles attenuation), 0 for mute */
@@ -4247,6 +4323,8 @@ static void csdr_finish_rx_hw(void)
   g_dsp.mic_buf = NULL;  /* TX → RX: DSP_ProcessTX sẽ không được gọi, clear cho an toàn */
   csdr_spk_set_tx_mute(false); /* amp enable (trừ khi đang cắm tai nghe) */
   WM8731_SetInputSource(&hi2c1, WM8731_I2C_ADDR, false); /* TX → RX: quay về LINE IN (QSD) */
+  if (!csdr_hp_write(csdr_hp_level(g_sdr.volume)))   /* after a CW sidetone */
+    g_sdr.cat_vol_dirty = true;                      /* CSDR_Loop retries, with re-init */
   /* Lift the drain mute (mirrors csdr_apply_volume's mute convention) */
   g_dsp.rx_volume_scale = (g_sdr.volume == 0U) ? 0.0f : 1.0f;
   csdr_process_audio_pending();   /* the I2C above + the redraw that follows add up */
@@ -4360,7 +4438,7 @@ static void csdr_apply_tx(void)
   if (g_sdr.tx_mode && !s_tx_applied && pa_fitted && !g_pa_oc.ina_ok) {
     g_sdr.tx_mode = false;
     csdr_clear_tune_flags();   /* refused TUNE must not linger (F-12b) */
-    if (s_tx_freq_override == 0U) SDR_UI_DrawCWText("TX BLOCKED: INA226 FAULT");
+    if (s_tx_freq_override == 0U) SDR_UI_ShowMessage("TX BLOCKED: INA226 FAULT");
     g_sdr.display_dirty |= DIRTY_ALL;
   }
   /* NTC hở/chập → bảo vệ nhiệt mù (hở đọc ~−40 °C, chập → fallback 25 °C).
@@ -4368,7 +4446,7 @@ static void csdr_apply_tx(void)
   if (g_sdr.tx_mode && !s_tx_applied && pa_fitted && g_analog.ntc_fault) {
     g_sdr.tx_mode = false;
     csdr_clear_tune_flags();
-    if (s_tx_freq_override == 0U) SDR_UI_DrawCWText("TX BLOCKED: NTC FAULT");
+    if (s_tx_freq_override == 0U) SDR_UI_ShowMessage("TX BLOCKED: NTC FAULT");
     g_sdr.display_dirty |= DIRTY_ALL;
   }
 
@@ -4381,7 +4459,7 @@ static void csdr_apply_tx(void)
   if (g_sdr.tx_mode && !s_tx_applied && !TxUnlock_FreqAllowed(tx_carrier_hz)) {
     g_sdr.tx_mode = false;
     csdr_clear_tune_flags();   /* refused TUNE must not linger (F-12b) */
-    if (s_tx_freq_override == 0U) SDR_UI_DrawCWText("TX BLOCKED: OUT OF HAM BAND");
+    if (s_tx_freq_override == 0U) SDR_UI_ShowMessage("TX BLOCKED: OUT OF HAM BAND");
     g_sdr.display_dirty |= DIRTY_ALL;
   }
 
@@ -4516,7 +4594,7 @@ static void csdr_apply_tx(void)
   }
   /* Select gain source: digi_gain for digital modes, mic_gain for voice.
    * CW/TUNE use a fixed 100% base instead — carrier amplitude is governed by
-   * sidetone volume (cw_sidetone_amp), not mic_gain, so mic_gain must not
+   * drive alone (constant CW_TX_AMP), not mic_gain, so mic_gain must not
    * couple into CW/TUNE drive.
    * Scale by tx_power (0-100%; TUNE_DRIVE_PCT() start level while tuning), PA
    * protection stepped foldback (100/75/50/25/0 %), external ALC continuous
@@ -4538,6 +4616,8 @@ static void csdr_apply_tx(void)
      * applies over tx_power and TUNE alike. */
     if (g_sdr.ext_pa_on && pwr_pct > g_sdr.ext_pa_max_drive)
       pwr_pct = g_sdr.ext_pa_max_drive;
+    if (tx_transition && g_sdr.tx_mode && g_sdr.mode == MODE_CW)
+      csdr_apply_sidetone(pwr_pct);   /* drive is still 0 here: no RF to disturb */
     int16_t tx_trim = g_band_cal[g_sdr.band_idx].tx_drive_trim;
     /* drive = everything except the mic/digi gain source — constant-envelope
      * modes (FM) use it directly as carrier amplitude so PA foldback and

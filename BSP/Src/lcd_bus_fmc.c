@@ -22,6 +22,7 @@
 
 #include "lcd_bus_fmc.h"
 #include "stm32h7xx_hal.h"
+#include <stdbool.h>
 #include "main.h"      /* LCD_RESET_Pin / LCD_RESET_GPIO_Port (PC8 from .ioc) */
 
 /* ── MPU region 1: FMC LCD space, Strongly-Ordered ──────────────────────── */
@@ -193,6 +194,63 @@ void LCD_Clear(uint16_t color)
 {
     LCD_FillRect(0U, 0U, LCD_W - 1U, LCD_H - 1U, color);
 }
+
+#if LCD_SHOT_ENABLE
+/* ── Screen read-back (see lcd_bus_fmc.h) ────────────────────────────────────
+ * g_lcd_shot_req: 0 idle/done, 1 = rows 0..159, 2 = rows 160..319.
+ * Reads need NOE to rise between pixels and a strobe far longer than a write:
+ * extended mode A with its own read timing, only while the rows are read. */
+#if !HW_FMC_16BIT
+#  error "LCD_SHOT_ENABLE: 16-bit bus only"
+#endif
+#define SHOT_ROWS  (LCD_H / 2U)
+#define SHOT_RUN   16U
+volatile uint32_t g_lcd_shot_req = 0U;
+volatile uint32_t g_lcd_shot_bad = 0U;   /* runs that never read the same twice */
+uint16_t g_lcd_shot_buf[SHOT_ROWS * LCD_W]
+    __attribute__((aligned(32), section(".DMA_SRAM")));
+
+void LCD_ShotPoll(void)
+{
+    static uint16_t s_row = 0U;
+    uint32_t req = g_lcd_shot_req;
+    if (req == 0U || req > 2U) { s_row = 0U; return; }
+
+    uint32_t bcr = FMC_Bank1_R->BTCR[0], btr = FMC_Bank1_R->BTCR[1];
+    FMC_Bank1E_R->BWTR[0] = btr & 0x300FFFFFU;
+    FMC_Bank1_R->BTCR[1]  = 0x000F80FFU;       /* read: ~0.5 us low, mode A */
+    FMC_Bank1_R->BTCR[0]  = bcr | FMC_BCRx_EXTMOD;
+    __DSB();
+
+    /* A strobe is lost now and then on long wires and shifts what follows, so
+     * read short runs and repeat each until two readings in a row agree. */
+    uint16_t y = (uint16_t)((req - 1U) * SHOT_ROWS + s_row);
+    for (uint16_t x = 0U; x < LCD_W; x += SHOT_RUN) {
+        uint16_t *dst = &g_lcd_shot_buf[(uint32_t)s_row * LCD_W + x];
+        bool same = false;
+        for (uint8_t n = 0U; n < 10U && !(n > 0U && same); n++) {
+            LCD_SetWindow(x, y, (uint16_t)(x + SHOT_RUN - 1U), y);
+            LCD_WriteCmd(0x2EU);               /* RAMRD */
+            __DSB();
+            (void)*LCD_FMC_DATA_ADDR;          /* dummy read */
+            same = true;
+            for (uint32_t i = 0U; i < SHOT_RUN; i++) {
+                uint16_t v = *LCD_FMC_DATA_ADDR;
+                if (v != dst[i]) { dst[i] = v; same = false; }
+            }
+        }
+        if (!same) g_lcd_shot_bad++;
+    }
+    __DSB();
+
+    FMC_Bank1_R->BTCR[0] = bcr;
+    FMC_Bank1_R->BTCR[1] = btr;
+    __DSB();
+
+    s_row++;
+    if (s_row >= SHOT_ROWS) { s_row = 0U; g_lcd_shot_req = 0U; }
+}
+#endif /* LCD_SHOT_ENABLE */
 
 /* ── ST7796S initialisation sequence ─────────────────────────────────────── */
 
