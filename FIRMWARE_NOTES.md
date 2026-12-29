@@ -228,7 +228,7 @@ SAI DMA int32 I/Q (interleaved)
 Pre-mix IIR DC block ×2      H(z) = (1−z⁻¹)/(1−0.995z⁻¹)   removes ADC bias
   ↓
 IQ mismatch correction       Q = (Q − iq_p×I) × iq_g_inv   (Gram-Schmidt)
-                             must stay before the NCO (AM runs it at 12 kHz)
+                             must stay before the NCO (AM runs it at 10 kHz)
   ↓
 NCO down-mix                 32-bit phase acc, 1024-entry LUT, supports −freq
   ↓

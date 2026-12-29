@@ -48,8 +48,12 @@ extern "C" {
  * RX NCO mixes it back to baseband, so the AM carrier never sits in the
  * analog DC notch (AC-coupled QSD→codec path + WM8731 ADC HPF) that destroys
  * envelope demodulation at zero-IF.  TX always runs LO = carrier — the TX IQ
- * path has no offset compensation (see the LO hop in csdr_apply_tx). */
-#define AM_LOW_IF_HZ  12000U
+ * path has no offset compensation (see the LO hop in csdr_apply_tx).
+ * The IQ image sits 2 x this value above the tuned station.  10 kHz puts it on
+ * the 5 kHz shortwave raster, so an image carrier zero-beats with the wanted
+ * one; 12 kHz (until 2026-12-29) turned the station at +25 kHz into a 1 kHz
+ * whistle.  Must stay above half the AM bandwidth. */
+#define AM_LOW_IF_HZ  10000U
 
 /* ── SDR State ───────────────────────────────────────────── */
 typedef enum {

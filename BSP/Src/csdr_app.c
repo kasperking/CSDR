@@ -3435,7 +3435,7 @@ static uint32_t default_bw_for_mode(SDR_Mode_t m)
 /* Effective RX LO offset: user cal offset plus the AM low-IF (AM_LOW_IF_HZ).
  * At zero-IF the AM carrier lands at 0 Hz where the AC-coupled QSD→codec
  * path and the WM8731 ADC HPF notch it out, collapsing envelope demod into
- * |m(t)| distortion.  Parking the LO +12 kHz away (NCO mixes back digitally,
+ * |m(t)| distortion.  Parking the LO +10 kHz away (NCO mixes back digitally,
  * the digital chain is DC-transparent) keeps the carrier clear of the notch.
  * Public — sdr_scan.c uses it to restore the RX LO after a SWR sweep. */
 uint32_t CSDR_RxLoOffset(void)
