@@ -15,16 +15,12 @@
   *   and is not modified by this module.
   *
   * Signal measurement:
-  *   g_dsp.signal_power_db — baseband IQ RMS (post-FIR, pre-audio-AGC).
-  *   Updated every 256-sample DSP batch (~5.3 ms at 48 kHz) with a 0.9/0.1
-  *   exponential smoother, providing ~50 ms effective time constant.
-  *   This is an appropriate measure of front-end input level.
+  *   Raw ADC samples, collected by DSP_Process and taken once per update with
+  *   DSP_TakeAdcLevel().  Until 2026-12-29 this used signal_power_db, which is
+  *   measured after the channel filter: a strong station next to the passband
+  *   clipped the ADC without the attenuator ever moving.
   *
-  * Timing (called from CSDR_Loop, never from ISR):
-  *   Update interval : RFAGC_INTERVAL_MS (20 ms)
-  *   Attack rate     : RFAGC_ATTACK_STEP_X2 × 0.5 dB per tick = 1.0 dB / 20 ms
-  *   Release rate    : RFAGC_RELEASE_STEP_X2 × 0.5 dB per tick = 0.5 dB / 20 ms
-  *                     gated by RFAGC_RELEASE_HOLD_MS minimum hold after attack
+  * Timing: see rf_agc.h.  Called from CSDR_Loop, never from ISR.
   *
   * Manual override:
   *   Any CAT or menu-driven manual att change calls RFAGC_NotifyManual(),
@@ -40,44 +36,56 @@ RF_AGC_t g_rfagc;
 
 void RFAGC_Init(RF_AGC_t *agc)
 {
-    agc->enabled          = false;
-    agc->target_x2        = 0U;
-    agc->t_last_attack_ms = 0U;
-    agc->t_manual_ms      = 0U;     /* no cooldown at boot */
-    agc->high_thresh_db   = RFAGC_HIGH_THRESH_DB;
-    agc->low_thresh_db    = RFAGC_LOW_THRESH_DB;
+    *agc = (RF_AGC_t){ 0 };
 }
 
-uint8_t RFAGC_Update(RF_AGC_t *agc, float signal_db, bool tx_mode)
+uint8_t RFAGC_Update(RF_AGC_t *agc, const DSP_AdcLevel_t *lvl, bool tx_mode)
 {
-    /* Frozen conditions: disabled, transmitting, or in manual-override cooldown */
-    if (!agc->enabled || tx_mode) return RFAGC_NO_CHANGE;
-
     uint32_t now = HAL_GetTick();
+
+    /* TX, and the T/R switching transient that follows it */
+    if (tx_mode) {
+        agc->t_last_tx_ms = now;
+        agc->overload     = false;
+        return RFAGC_NO_CHANGE;
+    }
+    if ((now - agc->t_last_tx_ms) < RFAGC_TX_BLANK_MS) return RFAGC_NO_CHANGE;
+    if (lvl->samples == 0U) return RFAGC_NO_CHANGE;   /* no DSP block in this window */
+
+    /* Overload flag - independent of the enable switch and the cooldown */
+    if (lvl->clip >= RFAGC_MIN_CLIP) {
+        agc->overload       = true;
+        agc->t_last_clip_ms = now;
+    } else if (agc->overload && (now - agc->t_last_clip_ms) >= RFAGC_OVL_HOLD_MS) {
+        agc->overload = false;
+    }
+
+    if (!agc->enabled) return RFAGC_NO_CHANGE;
     if ((now - agc->t_manual_ms) < RFAGC_MANUAL_COOLDOWN_MS) return RFAGC_NO_CHANGE;
+    if (agc->settle > 0U) { agc->settle--; return RFAGC_NO_CHANGE; }
 
     uint8_t new_x2 = agc->target_x2;
 
-    if (signal_db > agc->high_thresh_db) {
-        /* Attack: signal above high threshold → increase attenuation immediately.
-         * Step one ATTACK_STEP_X2 per call (caller paces to RFAGC_INTERVAL_MS). */
-        uint16_t next = (uint16_t)new_x2 + (uint16_t)RFAGC_ATTACK_STEP_X2;
-        new_x2 = (next > (uint16_t)PE4302_MAX_ATTN_X2)
-                   ? PE4302_MAX_ATTN_X2
-                   : (uint8_t)next;
-        agc->t_last_attack_ms = now;
-
-    } else if (signal_db < agc->low_thresh_db) {
-        /* Release: signal below low threshold AND hold timer expired.
-         * The hold prevents pumping on brief strong signals or CW peaks. */
-        if (new_x2 > 0U &&
-            (now - agc->t_last_attack_ms) >= RFAGC_RELEASE_HOLD_MS) {
-            new_x2 = (new_x2 <= RFAGC_RELEASE_STEP_X2)
-                       ? 0U
-                       : (uint8_t)(new_x2 - RFAGC_RELEASE_STEP_X2);
-        }
+    if (lvl->hot >= RFAGC_MIN_HOT) {
+        /* Attack */
+        uint16_t step = (lvl->clip >= RFAGC_MIN_HOT) ? RFAGC_CLIP_STEP_X2
+                                                     : RFAGC_ATTACK_STEP_X2;
+        uint16_t next = (uint16_t)(new_x2 + step);
+        new_x2 = (next > (uint16_t)PE4302_MAX_ATTN_X2) ? PE4302_MAX_ATTN_X2
+                                                       : (uint8_t)next;
+        agc->t_last_strong_ms = now;
+        agc->settle           = 1U;
+    } else if (lvl->peak >= RFAGC_RELEASE_COUNTS) {
+        /* Hysteresis band: hold the attenuation and restart the hold timer */
+        agc->t_last_strong_ms = now;
+    } else if (new_x2 > 0U &&
+               (now - agc->t_last_strong_ms)  >= RFAGC_RELEASE_HOLD_MS &&
+               (now - agc->t_last_release_ms) >= RFAGC_RELEASE_PERIOD_MS) {
+        new_x2 = (new_x2 <= RFAGC_RELEASE_STEP_X2)
+                   ? 0U
+                   : (uint8_t)(new_x2 - RFAGC_RELEASE_STEP_X2);
+        agc->t_last_release_ms = now;
     }
-    /* Hysteresis: if signal is between thresholds, hold current attenuation. */
 
     if (new_x2 == agc->target_x2) return RFAGC_NO_CHANGE;
     agc->target_x2 = new_x2;
@@ -88,7 +96,6 @@ void RFAGC_NotifyManual(RF_AGC_t *agc, uint8_t att_x2)
 {
     agc->target_x2        = att_x2;
     agc->t_manual_ms      = HAL_GetTick();  /* start cooldown */
-    agc->t_last_attack_ms = 0U;             /* reset release hold */
 }
 
 void RFAGC_SetEnabled(RF_AGC_t *agc, bool en, uint8_t current_att_x2)
@@ -97,13 +104,8 @@ void RFAGC_SetEnabled(RF_AGC_t *agc, bool en, uint8_t current_att_x2)
         /* Sync target to current hardware value so the first update
          * does not apply a step change from a stale tracked value. */
         agc->target_x2        = current_att_x2;
-        agc->t_last_attack_ms = 0U;
+        agc->t_last_strong_ms = HAL_GetTick();
+        agc->settle           = 0U;
     }
     agc->enabled = en;
-}
-
-void RFAGC_SetThresholds(RF_AGC_t *agc, float high_db, float low_db)
-{
-    agc->high_thresh_db = high_db;
-    agc->low_thresh_db  = low_db;
 }

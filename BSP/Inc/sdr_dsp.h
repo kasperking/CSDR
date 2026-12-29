@@ -46,6 +46,20 @@ typedef struct {
   uint16_t idx;                  /*!< Con trỏ ghi    */
 } FIR_Filter_t;
 
+/** RX channel filter: linear-phase low-pass on the complex IQ pair.
+ *  I and Q share one coefficient set and one index.  Every sample is stored
+ *  twice, CHF_TAPS apart, so the newest CHF_TAPS samples are always one
+ *  contiguous run and the symmetric halves can be folded: 255 taps cost 128
+ *  multiplies per channel.  Group delay = 127 samples = 2.65 ms at 48 kHz. */
+#define CHF_TAPS        255U               /* odd: Type I, exact linear phase */
+#define CHF_HALF        (CHF_TAPS / 2U)
+typedef struct {
+  float    coeff[CHF_HALF + 1U];           /*!< [0] = edge ... [CHF_HALF] = centre */
+  float    buf_i[2U * CHF_TAPS];
+  float    buf_q[2U * CHF_TAPS];
+  uint16_t idx;                            /*!< Next write slot, 0..CHF_TAPS-1 */
+} ChanFilter_t;
+
 /** IIR Biquad (DC block hoặc de-emphasis) */
 typedef struct {
   float b0, b1, b2;
@@ -221,19 +235,29 @@ typedef struct {
   float        iq_q_xi;      /*!< phase_err, rad (0.0 = identity)      */
 } TX_State_t;
 
+/** Raw ADC level over one window, before any filtering (DSP_TakeAdcLevel).
+ *  Sees the whole +/-24 kHz the ADC digitises, not just the passband. */
+#define DSP_ADC_HOT_COUNTS   16384   /* -6 dBFS                                  */
+#define DSP_ADC_CLIP_COUNTS  32000   /* -0.2 dBFS: the WM8731 is at full scale   */
+typedef struct {
+  uint32_t samples;   /*!< IQ pairs in the window; 0 = no DSP block ran   */
+  uint32_t hot;       /*!< Pairs with |I| or |Q| >= DSP_ADC_HOT_COUNTS    */
+  uint32_t clip;      /*!< Pairs with |I| or |Q| >= DSP_ADC_CLIP_COUNTS   */
+  uint16_t peak;      /*!< Largest |I| or |Q|, ADC counts (0..32768)      */
+} DSP_AdcLevel_t;
+
 /** Trạng thái DSP toàn bộ */
 typedef struct {
   NCO_t        nco;        /*!< Stage 1: LO offset correction (−lo_offset_hz) */
   NCO_t        nco_if;     /*!< Stage 2: IF shift (independent passband tuning) */
-  FIR_Filter_t fir_i;
-  FIR_Filter_t fir_q;
+  ChanFilter_t chan;       /*!< Channel filter — sets the RX selectivity */
   FIR_Filter_t fir_audio;
   IIR_Biquad_t dc_block_i;
   IIR_Biquad_t dc_block_q;
   IIR_Biquad_t dc_block_audio;
   IIR_Biquad_t dc_postmix_i;   /*!< Post-mix DC removal (LO leakage) */
   IIR_Biquad_t dc_postmix_q;
-  /* IQ mismatch correction (Gram-Schmidt, applied after post-mix DC block) */
+  /* IQ mismatch correction (Gram-Schmidt, applied to raw IQ before the NCO) */
   float        iq_g_inv;       /*!< 1/(1+gain_err): Q amplitude scale  */
   float        iq_p;           /*!< phase_err (rad): Q -= iq_p * I     */
   FM_Demod_t   fm;
@@ -271,6 +295,7 @@ typedef struct {
   /* Trạng thái */
   SDR_Mode_t mode;
   float      signal_power_db;
+  DSP_AdcLevel_t adc_lvl;  /*!< Raw ADC level since the last DSP_TakeAdcLevel() */
   uint32_t   sample_count;
 
   /* Squelch */
@@ -332,6 +357,10 @@ void DSP_SetBW(DSP_State_t *dsp, float bw_hz);
 void DSP_SetCWPitch(DSP_State_t *dsp, uint16_t pitch_hz, uint32_t sample_rate);
 void DSP_SetCWReverse(DSP_State_t *dsp, bool reverse);
 void DSP_SetSidetoneVol(DSP_State_t *dsp, uint8_t vol_pct);
+/** Return the raw ADC level gathered since the last call and start a new
+ *  window.  Main-loop context only (same as DSP_Process). */
+void DSP_TakeAdcLevel(DSP_State_t *dsp, DSP_AdcLevel_t *out);
+
 void DSP_Process(DSP_State_t *dsp,
                   const int32_t *iq_in,
                   int32_t       *audio_out,
@@ -367,6 +396,12 @@ void  NCO_Step(NCO_t *nco);
 /* FIR */
 void  FIR_Init_LPF(FIR_Filter_t *fir, float cutoff_norm, uint16_t taps);
 float FIR_Process(FIR_Filter_t *fir, float x);
+
+/** Channel filter: SetCutoff only replaces the coefficients (no gap in the
+ *  audio), Reset clears the history. */
+void  ChanFilter_SetCutoff(ChanFilter_t *f, float cutoff_norm);
+void  ChanFilter_Reset(ChanFilter_t *f);
+void  ChanFilter_Process(ChanFilter_t *f, float *i, float *q);
 
 /* IIR */
 void  IIR_DCBlock_Init(IIR_Biquad_t *f);

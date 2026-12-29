@@ -227,17 +227,17 @@ SAI DMA int32 I/Q (interleaved)
   ↓  (int16_t)(uint16_t) → float × 1/32767
 Pre-mix IIR DC block ×2      H(z) = (1−z⁻¹)/(1−0.995z⁻¹)   removes ADC bias
   ↓
-NCO down-mix                 32-bit phase acc, 1024-entry LUT, supports −freq
-  ↓
-Post-mix IIR DC block ×2     removes QSD LO leakage (centre spike suppression)
-  ↓
 IQ mismatch correction       Q = (Q − iq_p×I) × iq_g_inv   (Gram-Schmidt)
+                             must stay before the NCO (AM runs it at 12 kHz)
+  ↓
+NCO down-mix                 32-bit phase acc, 1024-entry LUT, supports −freq
   ↓
 FFT accumulate               Hann window → arm_cfft_f32 → mag² per bin
   ↓
-FIR LPF I and Q              64-tap Hann-windowed sinc, odd-tap (linear phase), cutoff = bw_hz/Fs
-  ↓
 IF-shift NCO mix             programmable IF/RIT shift
+  ↓
+Channel filter (I and Q)     255-tap Hann-windowed sinc, folded (ChanFilter_t), 2.65 ms delay
+                             −6 dB at the BW edge, −56 dB 600 Hz further out
   ↓
 Demodulate
   AM   → sqrt(I²+Q²)
@@ -405,6 +405,12 @@ the lowest frequency in the range (QSD 3rd-order response / QSE harmonics).
 - **Interface:** bit-bang on the shared control bus — PA6 CTL_SDO (DATA, via
   10 kΩ), PA5 CTL_SCK (CLK) — plus its own PB0 (LATCH).
 - **Current value:** `g_att.current_atten_db`.
+- **RF AGC** (`rf_agc.c`, menu RX → RF AGC, CAT `XA0`/`XA1`, default off): driven by
+  the raw ADC level (`DSP_TakeAdcLevel`), so it reacts to any station within
+  ±24 kHz of the LO, not just the one in the passband. Attack above −6 dBFS peak
+  (1 dB per 40 ms, 4 dB while clipping); release below −16 dBFS after 2 s, 5 dB/s.
+- **OVL:** the header shows a red `OVL:` instead of `ATT:` while the ADC clips,
+  also when the RF AGC is off.
 
 ### T/R Switch
 

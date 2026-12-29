@@ -61,6 +61,7 @@ static int32_t _vox_val, _voxgain_val, _voxdelay_val;
 
 /* External PA group (PA bias/Idq live in Calibration → PA Bias, cal.c) */
 static int32_t _alc_val, _extpa_val, _extpadly_val, _extpadrv_val;
+static int32_t _rfagc_val;      /* RX -> RF AGC, synced via Menu_Set/GetRfAgc */
 static int32_t _alcrange_val;   /* synced via Menu_Set/GetExtAlcRange, not LoadFromSDR */
 
 /* ATU group — values mirror g_atu, refreshed on menu open (see Menu_Toggle)
@@ -162,7 +163,7 @@ static const uint8_t s_view_order[] = {
   /* Tuning */
   26, 27, 25, 10, 56,                     /* Band Mode Step Span Marker */
   /* RX: filter/offset → gain → noise DSP (toggle + its level adjacent) */
-  6, 63, 19, 7, 8, 9,                     /* BW RXShift RIT AGC ATT Squelch */
+  6, 63, 19, 7, 8, 78, 9,                 /* BW RXShift RIT AGC ATT RFAGC Squelch */
   11, 12, 13, 14, 15, 16, 17,             /* NR NRLvl NB NBLvl Notch NotchHz BeatCxl */
   /* Audio (RX listening) */
   20, 21, 22,                             /* Volume Bass Treble */
@@ -366,6 +367,7 @@ void Menu_Init(Menu_Handle_t *m)
   m->items[6]  = (MenuItem_t){ "BW",      MENU_TYPE_INT,  100,24000,100, &_bw_val,     NULL,      0U, NULL,"Hz",0 };
   m->items[7]  = (MenuItem_t){ "AGC",     MENU_TYPE_ENUM, 0,0,0,         &_agc_val,    agc_strs,  3U, NULL,NULL,0 };
   m->items[8]  = (MenuItem_t){ "ATT(dB)", MENU_TYPE_INT,  0, 31, 1,      &_att_val,    NULL,      0U, NULL,"dB",0 };
+  m->items[78] = (MenuItem_t){ "RF AGC",  MENU_TYPE_ENUM, 0,0,0,         &_rfagc_val,  onoff_strs,2U, NULL,NULL,0 };
   m->items[9]  = (MenuItem_t){ "Squelch", MENU_TYPE_INT,  0,100, 1,      &_sq_val,     NULL,      0U, NULL,NULL,0 };
   m->items[10] = (MenuItem_t){ "Span",    MENU_TYPE_ENUM, 0,0,0,         &_zoom_val,   zoom_strs, 4U, NULL,NULL,2 };
   m->items[11] = (MenuItem_t){ "NR",      MENU_TYPE_ENUM, 0,0,0,         &_nr_val,     nr_strs,   3U, NULL,NULL,0 };
@@ -772,6 +774,9 @@ uint8_t Menu_GetExtAlcRange(void)
 {
   return (_alcrange_val >= 0 && _alcrange_val <= 2) ? (uint8_t)_alcrange_val : 0U;
 }
+
+void Menu_SetRfAgc(bool on) { _rfagc_val = on ? 1 : 0; }
+bool Menu_GetRfAgc(void)    { return _rfagc_val != 0; }
 
 void Menu_LoadFromSDR(Menu_Handle_t *m,
                        uint8_t agc_speed, bool nb, uint8_t nr_mode, int16_t rit,

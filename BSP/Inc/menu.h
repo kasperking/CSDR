@@ -16,7 +16,7 @@
   *
   *  Root  (thứ tự hiển thị = bảng s_view_order[] trong menu.c, KHÔNG theo slot)
   *   ├─ [Tuning] → Band / Mode / Step / Span / Marker
-  *   ├─ [RX]     → BW / RX Shift / RIT / AGC / ATT / Squelch
+  *   ├─ [RX]     → BW / RX Shift / RIT / AGC / ATT / RF AGC / Squelch
   *   │             / NR / NR Level / NB / NB Level / Notch / Notch Hz / Beat Cxl
   *   ├─ [Audio]  → Volume / Bass / Treble
   *   ├─ [TX]     → RF Power / Mic In / Mic Gain / Digi Drive / TX Low / TX High
@@ -61,7 +61,7 @@ extern "C" {
 
 /* Exported defines ----------------------------------------------------------*/
 
-#define MENU_ITEM_COUNT      78U   /* slots 0..77, ALL must be assigned in Menu_Init (a hole = ghost item, hard fault) */
+#define MENU_ITEM_COUNT      79U   /* slots 0..78, ALL must be assigned in Menu_Init (a hole = ghost item, hard fault) */
 /* Full-screen layout, text = AA_Med (anti-aliased bold, 16-px cell, menu.c mtxt):
  * header + MENU_VISIBLE_ROWS items + hint row = LCD_H
  * (480×320: 30 + 10×27 + 20 = 320). */
@@ -163,6 +163,10 @@ static inline bool Menu_IsOpen(const Menu_Handle_t *m) { return m->open; }
  *  outside Menu_LoadFromSDR/SaveToSDR. */
 void    Menu_SetExtAlcRange(uint8_t range);
 uint8_t Menu_GetExtAlcRange(void);
+
+/** RF AGC switch — same kind of sync helper. */
+void    Menu_SetRfAgc(bool on);
+bool    Menu_GetRfAgc(void);
 
 /* ── Apply callback type ─────────────────────────────── */
 typedef void (*MenuApplyFn)(void);

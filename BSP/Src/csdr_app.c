@@ -375,6 +375,9 @@ static void csdr_update_spectrum(void);
 static void csdr_update_waterfall(void);
 static void csdr_refresh_display(void);
 static void menu_apply_cb(void);
+/* ATT value the menu was loaded with.  The RF AGC moves g_sdr.att_db while the
+ * menu is open, so only a difference from this value is a user edit. */
+static uint8_t s_menu_att_ref = 0U;
 static void csdr_vox_poll(void);
 static void csdr_hp_det_poll(uint32_t now);
 static void csdr_spk_set_tx_mute(bool mute);
@@ -1709,12 +1712,17 @@ void CSDR_Loop(void)
     csdr_vox_poll();
   }
 
-  /* RF AGC: update PE4302 attenuation from DSP signal level, RX only.
-   * Runs at RFAGC_INTERVAL_MS (20 ms).  All SPI writes are bit-bang and
-   * complete in < 2 µs — negligible main-loop impact. */
-  if (!g_sdr.tx_mode && (now - t_rfagc >= RFAGC_INTERVAL_MS)) {
+  /* RF AGC: update PE4302 attenuation from the raw ADC level.
+   * Runs at RFAGC_INTERVAL_MS (20 ms), also in TX so the level window is
+   * drained and the T/R transient gets blanked.  All SPI writes are bit-bang
+   * and complete in < 2 µs — negligible main-loop impact. */
+  if (now - t_rfagc >= RFAGC_INTERVAL_MS) {
     t_rfagc = now;
-    uint8_t new_x2 = RFAGC_Update(&g_rfagc, g_dsp.signal_power_db, g_sdr.tx_mode);
+    DSP_AdcLevel_t lvl;
+    DSP_TakeAdcLevel(&g_dsp, &lvl);
+    bool    ovl_was = g_rfagc.overload;
+    uint8_t new_x2  = RFAGC_Update(&g_rfagc, &lvl, g_sdr.tx_mode);
+    if (g_rfagc.overload != ovl_was) g_sdr.display_dirty |= DIRTY_HDR;
     if (new_x2 != RFAGC_NO_CHANGE) {
       PE4302_SetAttn_Raw(&g_att, new_x2);
       g_sdr.att_db = g_att.current_atten_db;  /* keep integer field in sync for CAT */
@@ -2966,8 +2974,11 @@ static void csdr_handle_keys(void)
 
   if (Key_Press(&k_menu)) {
     g_sdr.display_dirty = 0U;  /* prevent status panel overwriting menu */
-    if (!Menu_IsOpen(&g_menu))
-      Menu_SetExtAlcRange(g_sdr.ext_alc_range);   /* outside the wide list below */
+    if (!Menu_IsOpen(&g_menu)) {   /* outside the wide list below */
+      Menu_SetExtAlcRange(g_sdr.ext_alc_range);
+      Menu_SetRfAgc(g_sdr.rf_agc_on);
+      s_menu_att_ref = g_sdr.att_db;
+    }
     if (!Menu_IsOpen(&g_menu))
       Menu_LoadFromSDR(&g_menu,
         g_sdr.agc_speed, g_sdr.nb_on, g_sdr.nr_mode, g_sdr.rit_hz,
@@ -3313,6 +3324,7 @@ static void csdr_refresh_display(void)
     ui.att_db    = g_sdr.att_db;
     ui.att_x2    = g_att.current_atten_x2;   /* 0.5 dB precision for sidebar display */
     ui.rf_agc_on = g_sdr.rf_agc_on;
+    ui.rx_overload = g_rfagc.overload;
     ui.mic_gain  = (g_sdr.mode == MODE_DIGU || g_sdr.mode == MODE_DIGL)
                    ? g_sdr.digi_gain : g_sdr.mic_gain;
     ui.tx_power  = g_sdr.tx_power;
@@ -3525,7 +3537,13 @@ static void menu_apply_cb(void)
   if (vol != g_sdr.volume) csdr_apply_volume(vol);
   g_sdr.squelch = sq; DSP_SetSquelch(&g_dsp, sq);
   g_sdr.step = (FreqStep_t)step;
-  if (att != g_sdr.att_db) {
+  if (Menu_GetRfAgc() != g_sdr.rf_agc_on) {
+    g_sdr.rf_agc_on = Menu_GetRfAgc();
+    RFAGC_SetEnabled(&g_rfagc, g_sdr.rf_agc_on, g_att.current_atten_x2);
+    g_sdr.display_dirty |= DIRTY_SBR | DIRTY_HDR;
+  }
+  if (att != s_menu_att_ref) {
+    s_menu_att_ref = att;
     PE4302_SetAttn_dB(&g_att, att);
     g_sdr.att_db = att;
     RFAGC_NotifyManual(&g_rfagc, g_att.current_atten_x2);  /* freeze RF AGC cooldown */
@@ -4730,7 +4748,7 @@ static void cat_set_rf_agc(bool on)
 {
   RFAGC_SetEnabled(&g_rfagc, on, g_att.current_atten_x2);
   g_sdr.rf_agc_on = on;
-  g_sdr.display_dirty |= DIRTY_SBR;
+  g_sdr.display_dirty |= DIRTY_SBR | DIRTY_HDR;
   csdr_save_settings();
 }
 static bool cat_get_rf_agc(void) { return g_sdr.rf_agc_on; }

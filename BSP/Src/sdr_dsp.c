@@ -253,6 +253,65 @@ float FIR_Process(FIR_Filter_t *fir, float x)
 }
 
 /* ============================================================
+ *  RX channel filter (Hann-windowed sinc, 255 taps, folded)
+ * ============================================================ */
+void ChanFilter_Reset(ChanFilter_t *f)
+{
+  memset(f->buf_i, 0, sizeof(f->buf_i));
+  memset(f->buf_q, 0, sizeof(f->buf_q));
+  f->idx = 0U;
+}
+
+void ChanFilter_SetCutoff(ChanFilter_t *f, float cutoff_norm)
+{
+  float sum = 0.0f;
+  for (uint32_t k = 0U; k <= CHF_HALF; k++) {
+    int32_t n = (int32_t)k - (int32_t)CHF_HALF;          /* -127 .. 0 */
+    float   h = (n == 0) ? (2.0f * cutoff_norm)
+                         : (sinf(DSP_TWO_PI * cutoff_norm * (float)n)
+                            / (3.14159265f * (float)n));
+    float   w = 0.5f - 0.5f * cosf(DSP_TWO_PI * (float)k / (float)(CHF_TAPS - 1U));
+    f->coeff[k] = h * w;
+    sum += (n == 0) ? f->coeff[k] : 2.0f * f->coeff[k];
+  }
+  if (fabsf(sum) > 1e-10f) {
+    for (uint32_t k = 0U; k <= CHF_HALF; k++) f->coeff[k] /= sum;
+  }
+}
+
+/* Runs at 48 kHz on every RX sample: built at -O3 (the project is -Os) and
+ * unrolled, two accumulators per channel so the FMA latency does not stall. */
+__attribute__((optimize("O3")))
+void ChanFilter_Process(ChanFilter_t *f, float *i, float *q)
+{
+  uint32_t w = f->idx;
+  f->buf_i[w] = f->buf_i[w + CHF_TAPS] = *i;
+  f->buf_q[w] = f->buf_q[w + CHF_TAPS] = *q;
+  f->idx = (uint16_t)((w + 1U < CHF_TAPS) ? (w + 1U) : 0U);
+
+  /* Window = slots w+1 .. w+CHF_TAPS, oldest first; fold from both ends */
+  const float *c  = f->coeff;
+  const float *ia = &f->buf_i[w + 1U], *ib = &f->buf_i[w + CHF_TAPS];
+  const float *qa = &f->buf_q[w + 1U], *qb = &f->buf_q[w + CHF_TAPS];
+  float i0 = 0.0f, i1 = 0.0f, q0 = 0.0f, q1 = 0.0f;
+
+  uint32_t k = CHF_HALF;                                 /* 127 = 31*4 + 3 */
+  for (; k >= 4U; k -= 4U) {
+    i0 += c[0] * (ia[0] + ib[ 0]);  q0 += c[0] * (qa[0] + qb[ 0]);
+    i1 += c[1] * (ia[1] + ib[-1]);  q1 += c[1] * (qa[1] + qb[-1]);
+    i0 += c[2] * (ia[2] + ib[-2]);  q0 += c[2] * (qa[2] + qb[-2]);
+    i1 += c[3] * (ia[3] + ib[-3]);  q1 += c[3] * (qa[3] + qb[-3]);
+    c += 4; ia += 4; qa += 4; ib -= 4; qb -= 4;
+  }
+  for (; k > 0U; k--) {
+    i0 += c[0] * (ia[0] + ib[0]);   q0 += c[0] * (qa[0] + qb[0]);
+    c++; ia++; qa++; ib--; qb--;
+  }
+  *i = i0 + i1 + c[0] * ia[0];                           /* centre tap */
+  *q = q0 + q1 + c[0] * qa[0];
+}
+
+/* ============================================================
  *  IIR DC Block  H(z) = (1-z^-1)/(1-0.995*z^-1)
  * ============================================================ */
 void IIR_DCBlock_Init(IIR_Biquad_t *f)
@@ -794,8 +853,8 @@ void DSP_Init(DSP_State_t *dsp, uint32_t sample_rate)
   NCO_SetFrequency(&dsp->nco_cw_shift, 700, sample_rate);
 
   float bw = 6000.0f / (float)sample_rate;
-  FIR_Init_LPF(&dsp->fir_i,     bw, FIR_MAX_TAPS);
-  FIR_Init_LPF(&dsp->fir_q,     bw, FIR_MAX_TAPS);
+  ChanFilter_Reset(&dsp->chan);
+  ChanFilter_SetCutoff(&dsp->chan, bw);
   FIR_Init_LPF(&dsp->fir_audio, 4000.0f / (float)sample_rate, 32U);
 
   IIR_DCBlock_Init(&dsp->dc_block_audio);
@@ -944,8 +1003,8 @@ void DSP_SetMode(DSP_State_t *dsp, SDR_Mode_t mode, uint32_t sample_rate)
   float cutoff  = (mode == MODE_CW || mode == MODE_AM) ? (dsp->bw_hz * 0.5f)
                                                        : dsp->bw_hz;
   float bw_norm = cutoff / (float)sample_rate;
-  FIR_Init_LPF(&dsp->fir_i, bw_norm, FIR_MAX_TAPS);
-  FIR_Init_LPF(&dsp->fir_q, bw_norm, FIR_MAX_TAPS);
+  ChanFilter_Reset(&dsp->chan);
+  ChanFilter_SetCutoff(&dsp->chan, bw_norm);
 
   /* Reset all DC blockers on mode switch to avoid residue from previous mode */
   IIR_DCBlock_Init(&dsp->dc_postmix_i);
@@ -1021,8 +1080,7 @@ void DSP_SetBW(DSP_State_t *dsp, float bw_hz)
   float cutoff  = (dsp->mode == MODE_CW || dsp->mode == MODE_AM)
                     ? (bw_hz * 0.5f) : bw_hz;
   float bw_norm = cutoff / (float)sr;
-  FIR_Init_LPF(&dsp->fir_i, bw_norm, FIR_MAX_TAPS);
-  FIR_Init_LPF(&dsp->fir_q, bw_norm, FIR_MAX_TAPS);
+  ChanFilter_SetCutoff(&dsp->chan, bw_norm);
 }
 
 void DSP_SetNotch(DSP_State_t *dsp, bool on, float hz)
@@ -1166,6 +1224,12 @@ void DSP_SetTxIQCorr(DSP_State_t *dsp, int16_t gain_millis, int16_t phase_mrad)
   dsp->tx.iq_q_xi   = (float)phase_mrad * 0.001f;
 }
 
+void DSP_TakeAdcLevel(DSP_State_t *dsp, DSP_AdcLevel_t *out)
+{
+  *out = dsp->adc_lvl;
+  dsp->adc_lvl = (DSP_AdcLevel_t){ 0 };
+}
+
 /* ============================================================
  *  DSP_Process – RX demodulation pipeline
  *
@@ -1184,6 +1248,8 @@ void DSP_Process(DSP_State_t *dsp,
 {
   /* USER CODE BEGIN DSP_Process_0 */
   float power_acc = 0.0f;
+  int32_t  adc_peak = 0;                  /* raw level for the RF AGC / OVL tag */
+  uint32_t adc_hot = 0U, adc_clip = 0U;
 
   /* AGC NaN/Inf recovery — once per block, not per sample.  A single bad
    * float from any upstream stage (diverged adaptive filter, IIR overflow)
@@ -1209,6 +1275,19 @@ void DSP_Process(DSP_State_t *dsp,
     int16_t adc_i = (int16_t)(uint16_t)iq_in[n * 2U + 0U];
     int16_t adc_q = (int16_t)(uint16_t)iq_in[n * 2U + 1U];
 
+    /* ── 1a. Raw ADC level, before any filter: a strong station anywhere in
+     *        ±24 kHz overloads the ADC even when it is outside the passband. */
+    {
+      int32_t ai = (adc_i < 0) ? -(int32_t)adc_i : (int32_t)adc_i;
+      int32_t aq = (adc_q < 0) ? -(int32_t)adc_q : (int32_t)adc_q;
+      if (aq > ai) ai = aq;
+      if (ai > adc_peak) adc_peak = ai;
+      if (ai >= DSP_ADC_HOT_COUNTS) {
+        adc_hot++;
+        if (ai >= DSP_ADC_CLIP_COUNTS) adc_clip++;
+      }
+    }
+
     /* ── 1b. Cal: DC measurement — raw ADC counts before any processing.
      *         Accumulates the static ADC bias so auto_dc_cal can measure it. */
     if (dsp->cal_meas.mode == DSP_CAL_DC && !dsp->cal_meas.done) {
@@ -1226,26 +1305,13 @@ void DSP_Process(DSP_State_t *dsp,
     float raw_i = ((float)adc_i - dsp->dc_i_static) * DSP_INV_32767;
     float raw_q = ((float)adc_q - dsp->dc_q_static) * DSP_INV_32767;
 
-    /* ── 3. NCO down-mix to baseband
-     *       [mix_i]   [ cos  sin] [raw_i]
-     *       [mix_q] = [-sin  cos] [raw_q]  (nco.sin_val is stored negated) */
-    NCO_Step(&dsp->nco);
-    float mix_i = raw_i * dsp->nco.cos_val - raw_q * dsp->nco.sin_val;
-    float mix_q = raw_i * dsp->nco.sin_val + raw_q * dsp->nco.cos_val;
-
-    /* ── 3b. NO post-mix IQ DC blocker here — keep this chain DC-transparent.
-     *        The WM8731 ADC HPF already strips analog DC upstream, and the
-     *        AM low-IF path (LO parked +AM_LOW_IF_HZ, see CSDR_RxLoOffset)
-     *        lands the AM carrier at exactly 0 Hz *digital* after this mix:
-     *        an IQ DC blocker here would eat the carrier and break envelope
-     *        demodulation. */
-    /* ── 3b+. Cal: IQ mismatch measurement — pre-correction.
+    /* ── 2a. Cal: IQ mismatch measurement — pre-correction.
      *          Accumulates I²/Q²/I·Q to compute gain and phase imbalance.
      *          A real signal must be present for a meaningful result. */
     if (dsp->cal_meas.mode == DSP_CAL_IQ && !dsp->cal_meas.done) {
-      dsp->cal_meas.acc_ii += mix_i * mix_i;
-      dsp->cal_meas.acc_qq += mix_q * mix_q;
-      dsp->cal_meas.acc_iq += mix_i * mix_q;
+      dsp->cal_meas.acc_ii += raw_i * raw_i;
+      dsp->cal_meas.acc_qq += raw_q * raw_q;
+      dsp->cal_meas.acc_iq += raw_i * raw_q;
       if (++dsp->cal_meas.n_count >= dsp->cal_meas.n_target) {
         float cnt   = (float)dsp->cal_meas.n_count;
         float rms_i = sqrtf(dsp->cal_meas.acc_ii / cnt);
@@ -1263,12 +1329,29 @@ void DSP_Process(DSP_State_t *dsp,
       }
     }
 
-    /* ── 3c. IQ mismatch correction (Gram-Schmidt orthogonalization).
+    /* ── 2b. IQ mismatch correction (Gram-Schmidt orthogonalization).
      *        Corrects QSD amplitude and phase imbalance to improve image rejection.
      *        Identity when iq_g_inv=1.0 and iq_p=0.0 (uncalibrated default).
+     *        Must stay BEFORE the NCO: the QSD imbalance adds conj(z), and once
+     *        the signal is rotated that term turns the opposite way, so a fixed
+     *        Q' = a*Q + b*I no longer cancels it (it would add a second image).
+     *        That matters in AM, where the NCO runs at AM_LOW_IF_HZ.
      *        Cost: 2 multiplies + 1 subtract per sample. */
-    mix_q = (mix_q - dsp->iq_p * mix_i) * dsp->iq_g_inv;
+    raw_q = (raw_q - dsp->iq_p * raw_i) * dsp->iq_g_inv;
 
+    /* ── 3. NCO down-mix to baseband
+     *       [mix_i]   [ cos  sin] [raw_i]
+     *       [mix_q] = [-sin  cos] [raw_q]  (nco.sin_val is stored negated) */
+    NCO_Step(&dsp->nco);
+    float mix_i = raw_i * dsp->nco.cos_val - raw_q * dsp->nco.sin_val;
+    float mix_q = raw_i * dsp->nco.sin_val + raw_q * dsp->nco.cos_val;
+
+    /* ── 3b. NO post-mix IQ DC blocker here — keep this chain DC-transparent.
+     *        The WM8731 ADC HPF already strips analog DC upstream, and the
+     *        AM low-IF path (LO parked +AM_LOW_IF_HZ, see CSDR_RxLoOffset)
+     *        lands the AM carrier at exactly 0 Hz *digital* after this mix:
+     *        an IQ DC blocker here would eat the carrier and break envelope
+     *        demodulation. */
     /* ── 3d. HF Noise Blanker — impulse detection + interpolating (soft) blank.
      *
      *  Placement rationale:
@@ -1412,8 +1495,8 @@ void DSP_Process(DSP_State_t *dsp,
     float shift_q = mix_i * dsp->nco_if.sin_val + mix_q * dsp->nco_if.cos_val;
 
     /* ── 5. FIR LPF I and Q (band-limit for demod) */
-    float filt_i = FIR_Process(&dsp->fir_i, shift_i);
-    float filt_q = FIR_Process(&dsp->fir_q, shift_q);
+    float filt_i = shift_i, filt_q = shift_q;
+    ChanFilter_Process(&dsp->chan, &filt_i, &filt_q);
 
     /* ── 5b. S-meter: band-limited IQ power before AGC.
      *        filt_i²+filt_q² is the instantaneous complex baseband power,
@@ -1598,6 +1681,11 @@ void DSP_Process(DSP_State_t *dsp,
     float rms_db = 20.0f * log10f(sqrtf(power_acc / (float)len) + 1e-10f);
     dsp->signal_power_db = 0.9f * dsp->signal_power_db + 0.1f * rms_db;
   }
+
+  dsp->adc_lvl.samples += len;
+  dsp->adc_lvl.hot     += adc_hot;
+  dsp->adc_lvl.clip    += adc_clip;
+  if ((uint16_t)adc_peak > dsp->adc_lvl.peak) dsp->adc_lvl.peak = (uint16_t)adc_peak;
 
   /* Squelch gate — 3 dB hysteresis to prevent chatter */
   if (dsp->squelch_threshold_db > -199.0f) {

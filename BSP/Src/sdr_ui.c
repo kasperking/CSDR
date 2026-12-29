@@ -828,12 +828,17 @@ void SDR_UI_DrawHeader(const SDR_UI_State_t *ui)
   static const char *agc_labels[3] = { "AGC:S", "AGC:F", "AGC:A" };
   const char *agc_str = (ui->agc_speed < 3U) ? agc_labels[ui->agc_speed] : "AGC:S";
 
+  /* ADC clipping: the ATT label becomes a red "OVL" (the attenuation stays
+   * readable) — it costs no header width and points at the remedy. */
   char att_hdr[12];
+  bool ovl = ui->rx_overload && !ui->tx_mode;
+  const char *att_tag = ovl ? "OVL" : "ATT";
   if (ui->att_x2 & 1U)
-    snprintf(att_hdr, sizeof(att_hdr), "ATT:%u.5", ui->att_x2 / 2U);
+    snprintf(att_hdr, sizeof(att_hdr), "%s:%u.5", att_tag, ui->att_x2 / 2U);
   else
-    snprintf(att_hdr, sizeof(att_hdr), "ATT:%u", ui->att_x2 / 2U);
-  uint16_t att_vc  = ui->rf_agc_on ? UI_STATUS_ON : UI_STATUS_VAL;
+    snprintf(att_hdr, sizeof(att_hdr), "%s:%u", att_tag, ui->att_x2 / 2U);
+  uint16_t att_vc  = ovl ? UI_STATUS_OFF
+                         : (ui->rf_agc_on ? UI_STATUS_ON : UI_STATUS_VAL);
   /* FN badge: inverted amber "F" at the very start of the header while the
    * PW-key FN layer is latched; the AGC label shifts right to make room. */
   uint16_t fn_w     = 18U;
