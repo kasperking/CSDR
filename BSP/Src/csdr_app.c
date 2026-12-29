@@ -378,6 +378,9 @@ static void menu_apply_cb(void);
 /* ATT value the menu was loaded with.  The RF AGC moves g_sdr.att_db while the
  * menu is open, so only a difference from this value is a user edit. */
 static uint8_t s_menu_att_ref = 0U;
+/* Mode that was active before a deferred (cat_mode_dirty) change.  The CAT
+ * callbacks write g_sdr.mode at once, so CSDR_Loop cannot read it back. */
+static SDR_Mode_t s_cat_old_mode = MODE_USB;
 static void csdr_vox_poll(void);
 static void csdr_hp_det_poll(uint32_t now);
 static void csdr_spk_set_tx_mute(bool mute);
@@ -2085,7 +2088,9 @@ void CSDR_Loop(void)
     }
     if (g_sdr.cat_mode_dirty) {
       g_sdr.cat_mode_dirty = false;
-      SDR_Mode_t old_mode = g_sdr.mode;
+      /* The real previous mode: csdr_on_mode_changed moves the LO and the NCO
+       * only when it sees AM being entered or left. */
+      SDR_Mode_t old_mode = s_cat_old_mode;
       DSP_SetMode(&g_dsp, g_sdr.mode, CSDR_AUDIO_SAMPLE_RATE);
       DSP_SetBW(&g_dsp, (float)g_sdr.bw_hz);
       AGC_SetMode(&g_dsp.agc, g_sdr.mode, g_sdr.agc_speed, CSDR_AUDIO_SAMPLE_RATE);
@@ -3959,6 +3964,7 @@ static void cat_set_active_vfo(uint8_t vfo)
     .sl_hz        = g_sdr.sl_hz,
     .if_shift_hz  = g_sdr.if_shift_hz,
   };
+  if (!g_sdr.cat_mode_dirty) s_cat_old_mode = g_sdr.mode;
   g_sdr.freq_hz     = g_sdr.vfo_b.freq_hz;
   g_sdr.mode        = g_sdr.vfo_b.mode;
   g_sdr.band_idx    = g_sdr.vfo_b.band_idx;
@@ -4032,6 +4038,7 @@ static void     cat_set_mode(uint8_t m)
   }
   /* sl_hz unconditional: stale lo-cut shifts eff_if and breaks FT8 decode. */
   g_sdr.sl_hz = 0U;
+  if (!g_sdr.cat_mode_dirty) s_cat_old_mode = g_sdr.mode;
   g_sdr.mode = new_mode;
   g_sdr.cat_mode_dirty = true; /* DSP mode + BW applied by CSDR_Loop */
   g_sdr.display_dirty |= (DIRTY_VFO | DIRTY_SBL | DIRTY_SBR);
