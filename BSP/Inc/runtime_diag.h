@@ -134,6 +134,35 @@ void RuntimeDiag_RxHalfConsumed(uint8_t half_index, uint32_t sequence);
 void RuntimeDiag_TxHalfFilled(uint8_t half_index);
 void RuntimeDiag_TxHalfConsumedIsr(uint8_t half_index, bool tx_active);
 
+/* Audio deadline and USB ring diagnostics.  Read (and zeroed) over SWD.
+ *
+ * A block is ready at its RX-half interrupt; 5.33 ms later the DMA starts to
+ * overwrite that RX half and to play the matching TX half.  rx_overrun_count
+ * only sees a block that is still waiting a full cycle (10.67 ms) later, so
+ * everything between those two points used to go unnoticed. */
+typedef struct {
+  uint32_t blocks;             /* blocks processed                             */
+  uint32_t start_max_cyc;      /* worst interrupt -> start of processing       */
+  uint32_t end_max_cyc;        /* worst interrupt -> end of processing         */
+  uint32_t late_start;         /* blocks started more than 5.0 ms after it     */
+  uint32_t late_end;           /* blocks finished after it                     */
+  uint32_t both_pending;       /* both halves were waiting at once             */
+  uint32_t isr_gap_max_cyc;    /* longest time between two RX-half interrupts  */
+  uint32_t isr_gap_long;       /* gaps over 8 ms: the SAI was stopped          */
+  uint32_t rx_ring_low;        /* lowest PC-capture ring level, bytes; 0 = unset */
+  uint32_t tx_ring_low;        /* lowest PC-playback ring level while primed   */
+  uint32_t start_hist[8];      /* start delay, 1 ms bins, last = 7 ms and more */
+  uint32_t tx_due_us;          /* RX-half interrupt -> TX DMA enters that half  */
+} RuntimeDiag_Audio_t;
+extern volatile RuntimeDiag_Audio_t g_audio_diag;
+
+/* half: block about to be / just processed (main loop) */
+void RuntimeDiag_AudioHalfStart(uint8_t half);
+void RuntimeDiag_AudioHalfEnd(uint8_t half);
+/* Ring level in bytes just before a read; +1 is stored so that 0 = unset */
+void RuntimeDiag_RxRingLevel(uint32_t bytes);
+void RuntimeDiag_TxRingLevel(uint32_t bytes);
+
 void RuntimeDiag_MarkAudioHealthy(void);
 void RuntimeDiag_WatchdogRefreshIfHealthy(uint32_t now_ms);
 

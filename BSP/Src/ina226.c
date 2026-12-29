@@ -7,6 +7,7 @@
 /* USER CODE END Header */
 
 #include "ina226.h"
+#include "i2c_guard.h"
 
 /* ─── Internal helpers ───────────────────────────────────────────────────── */
 
@@ -19,6 +20,7 @@ static HAL_StatusTypeDef write_reg(const INA226_Handle_t *h,
                                    uint8_t reg, uint16_t val)
 {
     uint8_t buf[3] = { reg, (uint8_t)(val >> 8), (uint8_t)(val & 0xFFU) };
+    if (!I2C_BusFree(h->hi2c)) return HAL_BUSY;
     return HAL_I2C_Master_Transmit(h->hi2c, h->dev_addr, buf, 3, INA226_I2C_TIMEOUT_MS);
 }
 
@@ -27,6 +29,7 @@ static HAL_StatusTypeDef read_reg(const INA226_Handle_t *h,
 {
     uint8_t rx[2];
     HAL_StatusTypeDef st;
+    if (!I2C_BusFree(h->hi2c)) return HAL_BUSY;
     st = HAL_I2C_Master_Transmit(h->hi2c, h->dev_addr, &reg, 1, INA226_I2C_TIMEOUT_MS);
     if (st != HAL_OK) return st;
     st = HAL_I2C_Master_Receive(h->hi2c, h->dev_addr, rx, 2, INA226_I2C_TIMEOUT_MS);

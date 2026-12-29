@@ -785,13 +785,21 @@ static void draw_footer_rows(uint32_t half_hz)
 /* ════════════════════════════════════════════════════════════════════════════
  *  SDR_UI_DrawFrame  – one-time skeleton
  * ════════════════════════════════════════════════════════════════════════════ */
-void SDR_UI_DrawFrame(uint32_t sample_rate, uint16_t fft_bins)
+/* yield (may be NULL, e.g. at boot): called every 16 rows, because one full
+ * clear takes longer than an audio half (it cost two late blocks on FT8 exit) */
+void SDR_UI_DrawFrame(uint32_t sample_rate, uint16_t fft_bins,
+                      void (*yield)(void))
 {
   s_spec_sr      = sample_rate ? sample_rate : 48000U;
   s_spec_orig_sr = s_spec_sr;
   s_spec_bins    = fft_bins    ? fft_bins    : 256U;
 
-  LCD_Clear(UI_BG);
+  for (uint16_t y = 0U; y < LCD_H; y += 16U) {
+    uint16_t y1 = (uint16_t)(y + 15U);
+    if (y1 >= LCD_H) y1 = (uint16_t)(LCD_H - 1U);
+    LCD_FillRect(0U, y, (uint16_t)(LCD_W - 1U), y1, UI_BG);
+    if (yield != NULL) yield();
+  }
   draw_footer_rows(spec_half_span_hz());
 }
 

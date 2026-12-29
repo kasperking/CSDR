@@ -25,6 +25,7 @@
   */
 /* USER CODE END Header */
 
+#include "i2c_guard.h"
 #include "touch_gt911.h"
 
 #if HAS_TOUCH_GT911
@@ -160,12 +161,14 @@ static void release_contact(uint32_t now)
 
 static HAL_StatusTypeDef gt_read(uint16_t addr8, uint16_t reg, uint8_t *buf, uint16_t len)
 {
+  if (!I2C_BusFree(&hi2c2)) return HAL_BUSY;
   return HAL_I2C_Mem_Read(&hi2c2, addr8, reg, I2C_MEMADD_SIZE_16BIT, buf, len,
                           GT_I2C_TIMEOUT_MS);
 }
 
 static HAL_StatusTypeDef gt_write8(uint16_t reg, uint8_t val)
 {
+  if (!I2C_BusFree(&hi2c2)) return HAL_BUSY;
   return HAL_I2C_Mem_Write(&hi2c2, s_addr8, reg, I2C_MEMADD_SIZE_16BIT, &val, 1U,
                            GT_I2C_TIMEOUT_MS);
 }

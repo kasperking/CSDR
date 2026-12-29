@@ -309,6 +309,7 @@ static void scan_draw_zone(uint32_t start_hz, uint32_t stop_hz,
         }
 
         push_ln(y);
+        if ((y & 15U) == 15U) CSDR_ProcessAudioPending();
     }
 
     /* ══ Frequency axis ══ */

@@ -38,6 +38,7 @@
 
 /* Private variables ---------------------------------------------------------*/
 /* USER CODE BEGIN PV */
+volatile uint32_t dbg_wm8731_fail = 0U;   /* register writes the codec refused */
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -61,8 +62,19 @@ static HAL_StatusTypeDef WM8731_WriteReg(I2C_HandleTypeDef *hi2c,
   uint8_t buf[2];
   buf[0] = (uint8_t)(((reg & 0x7FU) << 1U) | ((val >> 8U) & 0x01U));
   buf[1] = (uint8_t)(val & 0xFFU);
-  return HAL_I2C_Master_Transmit(hi2c, addr, buf, 2U, WM8731_TIMEOUT_MS);
+  /* Quiet the SAI lines during the write (~76 µs).  With them running, edge
+   * noise on breadboard wiring made the codec refuse 25 of 25 writes, and after
+   * a few it held SDA low, which blocks the Si5351 on the same bus too.  With
+   * MCLK, BCLK and SD low 60 of 60 were accepted (measured 2026-12-29). */
+  WM8731_QuietSai(true);
+  HAL_StatusTypeDef ret = HAL_I2C_Master_Transmit(hi2c, addr, buf, 2U, WM8731_TIMEOUT_MS);
+  WM8731_QuietSai(false);
+  if (ret != HAL_OK) dbg_wm8731_fail++;
+  return ret;
 }
+
+/* Board hook: hold / release the SAI output pins without stopping the SAI. */
+__weak void WM8731_QuietSai(bool quiet) { (void)quiet; }
 
 /* USER CODE END 0 */
 

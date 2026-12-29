@@ -6,6 +6,7 @@
 /* USER CODE END Header */
 
 #include "usb_audio.h"
+#include "runtime_diag.h"
 #include <string.h>
 
 /* USER CODE BEGIN PV */
@@ -67,17 +68,15 @@ void USB_Audio_SetRxStreaming(USB_Audio_Handle_t *au, bool enable)
     return;
   }
 
-  /* Pre-fill RX ring with 8 packets of silence when the ring is empty.
-   * Without this, production (192.06 B/ms) ≈ consumption (192 B/ms) causes
-   * the ring to bottom out at ~128 B before each WriteRX refill, firing
-   * rx_underrun at ~166 Hz.  Eight silent packets give a 512-B minimum —
-   * above the 192-B underrun threshold — so the ring never underruns unless
-   * the main loop stalls for > 8 ms.
+  /* Pre-fill the RX ring with USB_AUDIO_RX_CUSHION_BYTES of silence when it is
+   * empty.  Production ≈ consumption, so without a cushion the ring runs dry
+   * before each WriteRX.  The former 8 packets left 640 B (3.3 ms, measured)
+   * for the first minutes, less than one worst-case UI render.
    * Guard: only pre-fill when rx_count == 0 (ring was cleared by Stop, Init
    * or the disable branch above).  If this is called while already streaming
    * the ring already holds live data — skip. */
   if (au->rx_count == 0U) {
-    const uint16_t prefill = (uint16_t)(8U * USB_AUDIO_BYTES_PER_FRAME);  /* 1536 B */
+    const uint16_t prefill = (uint16_t)USB_AUDIO_RX_CUSHION_BYTES;
     memset(au->rx_ring, 0, prefill);
     au->rx_wr    = prefill;
     au->rx_rd    = 0U;
@@ -189,6 +188,7 @@ uint16_t USB_Audio_ReadRXPacket(USB_Audio_Handle_t *au, uint8_t *dst)
     au->rx_overrun_pending = true;
   }
 
+  RuntimeDiag_RxRingLevel(au->rx_count);
   if (au->rx_count < pkt) {
     au->rx_underrun++;
     memset(dst, 0, pkt);

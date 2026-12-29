@@ -493,6 +493,8 @@ static uint8_t Comp_AS_SetInterface(USBD_HandleTypeDef *pdev,
       pdev->ep_in[COMP_EP_AUDIO_IN & 0x0FU].is_used = 1U;
       s_as_in_alt   = 1U;
       dbg_as_in_alt = 1U;
+      /* Prefill first: the kick-start below already reads one packet. */
+      USB_Audio_SetRxStreaming(&g_usb_audio, true);
       /* Kick-start: try transmit first packet synchronously. If it fails
        * (EP not ready), SOF callback will retry next frame. */
       (void)USB_Audio_ReadRXPacket(&g_usb_audio, s_audio_in_buf);

@@ -6,6 +6,7 @@
 /* USER CODE END Header */
 
 #include "band_sel.h"
+#include "csdr_app.h"
 #include "bpf_lpf.h"
 #include "sdr_ui.h"
 #include "lcd_render.h"
@@ -149,5 +150,6 @@ void BandSel_Render(void)
 
       LCD_PushWindow(0U, abs_y + fr, (uint16_t)(LCD_W - 1U), abs_y + fr, ln, LCD_W);
     }
+    CSDR_ProcessAudioPending();
   }
 }

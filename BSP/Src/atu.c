@@ -836,8 +836,8 @@ void ATU_MemFlush(void)
 {
   /* USER CODE BEGIN ATU_MemFlush_0 */
   if (!s_mem_dirty) return;
-  /* The sector erase blocks for tens to hundreds of ms — refuse while
-   * transmitting or tuning and let the caller retry on the next pass. */
+  /* Not while transmitting or tuning (the table may still change); the caller
+   * retries on the next pass.  The write itself runs in the background. */
   if (g_sdr.tx_mode || ATU_IsTuning()) return;
   if (Flash_SaveAtuMem(&g_flash, s_mem) == HAL_OK) s_mem_dirty = false;
   /* USER CODE END ATU_MemFlush_0 */

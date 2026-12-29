@@ -72,6 +72,10 @@ extern "C" {
   ((USB_AUDIO_RING_PACKETS - 8U) * USB_AUDIO_BYTES_PER_FRAME)
   /* 48 pkts → (48-8)×192 = 7680 B (83 %);  32 pkts → (32-8)×192 = 4608 B (75 %) */
 
+/* RX ring (radio → PC) level set at stream open, after a drift trim and after a
+ * refill.  12 packets leave ≥ 1280 B (6.7 ms) before the next 1024-B block. */
+#define USB_AUDIO_RX_CUSHION_BYTES   (12U * USB_AUDIO_BYTES_PER_FRAME)
+
 /* TX ring (PC → radio) level required before the modulator starts reading.
  * 12 packets leave 1280 B (6.7 ms) after the first 1024-B block: more than the
  * worst UI render (4.7 ms), and the SAI clock (+39 ppm, 7.5 B/s) takes ~170 s

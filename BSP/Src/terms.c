@@ -149,6 +149,7 @@ static void row_text(uint16_t y, uint16_t h, const char *s, uint16_t fg)
     if (s != NULL && s[0] != '\0' && fr >= t0 && fr < t0 + AA_Med.height)
       (void)LCD_LineText(ln, TM_X, fr - t0, s, TM_FONT, fg, TM_BG);
     push_ln((uint16_t)(y + fr));
+    if ((fr & 15U) == 15U) CSDR_ProcessAudioPending();   /* a full page takes ~10 ms */
   }
 }
 

@@ -273,6 +273,46 @@ void RuntimeDiag_GetSnapshot(RuntimeDiag_Snapshot_t *out)
   out->lcd_dma_busy              = (s_lcd_dma_busy != 0U);
 }
 
+/* ── Audio deadline diagnostics (see RuntimeDiag_Audio_t) ─────────────────── */
+#define AUDIO_HALF_US       5000U   /* 5333 less the RX/TX DMA offset (tx_due_us) */
+#define AUDIO_GAP_LONG_US   8000U
+
+volatile RuntimeDiag_Audio_t g_audio_diag;
+static volatile uint32_t s_half_isr_cyc[2] = { 0U, 0U };
+static volatile uint32_t s_last_half_isr_cyc = 0U;
+
+void RuntimeDiag_AudioHalfStart(uint8_t half)
+{
+  uint32_t cyc    = (uint32_t)(DWT->CYCCNT - s_half_isr_cyc[half & 1U]);
+  uint32_t per_us = SystemCoreClock / 1000000U;
+  uint32_t bin    = cyc / (per_us * 1000U);
+  g_audio_diag.blocks++;
+  g_audio_diag.start_hist[(bin < 8U) ? bin : 7U]++;
+  if (cyc > g_audio_diag.start_max_cyc) g_audio_diag.start_max_cyc = cyc;
+  if (cyc > per_us * AUDIO_HALF_US) g_audio_diag.late_start++;
+  if (s_rx_dma_seq[0] != s_rx_consumed_seq[0] &&
+      s_rx_dma_seq[1] != s_rx_consumed_seq[1]) g_audio_diag.both_pending++;
+}
+
+void RuntimeDiag_AudioHalfEnd(uint8_t half)
+{
+  uint32_t cyc = (uint32_t)(DWT->CYCCNT - s_half_isr_cyc[half & 1U]);
+  if (cyc > g_audio_diag.end_max_cyc) g_audio_diag.end_max_cyc = cyc;
+  if (cyc > (SystemCoreClock / 1000000U) * AUDIO_HALF_US) g_audio_diag.late_end++;
+}
+
+void RuntimeDiag_RxRingLevel(uint32_t bytes)
+{
+  if (g_audio_diag.rx_ring_low == 0U || bytes + 1U < g_audio_diag.rx_ring_low)
+    g_audio_diag.rx_ring_low = bytes + 1U;
+}
+
+void RuntimeDiag_TxRingLevel(uint32_t bytes)
+{
+  if (g_audio_diag.tx_ring_low == 0U || bytes + 1U < g_audio_diag.tx_ring_low)
+    g_audio_diag.tx_ring_low = bytes + 1U;
+}
+
 uint32_t RuntimeDiag_RxHalfIsr(uint8_t half_index)
 {
   if (half_index >= 2U) return 0U;
@@ -282,6 +322,15 @@ uint32_t RuntimeDiag_RxHalfIsr(uint8_t half_index)
     rx_overrun_count++;
     RuntimeDiag_SetFault(FAULT_DMA_RX_OVR);
   }
+
+  uint32_t now_cyc = DWT->CYCCNT;
+  uint32_t gap = now_cyc - s_last_half_isr_cyc;
+  if (s_last_half_isr_cyc != 0U) {
+    if (gap > g_audio_diag.isr_gap_max_cyc) g_audio_diag.isr_gap_max_cyc = gap;
+    if (gap > (SystemCoreClock / 1000000U) * AUDIO_GAP_LONG_US) g_audio_diag.isr_gap_long++;
+  }
+  s_last_half_isr_cyc = now_cyc;
+  s_half_isr_cyc[half_index] = now_cyc;
 
   prev_seq++;
   s_rx_dma_seq[half_index] = prev_seq;

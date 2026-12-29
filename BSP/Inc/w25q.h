@@ -434,6 +434,8 @@ HAL_StatusTypeDef Flash_LoadSettings(W25Q_Handle_t *dev,
  *   Flash_SaveSettingsAsync: snapshot *s (magic+CRC applied) and start.
  *     A request while a save is in flight is queued (latest wins) and starts
  *     as soon as the current one finishes.
+ * The band / TX IQ / SWR cal and ATU memory saves below use the same engine:
+ * HAL_OK from them means queued, not yet written.
  *   Flash_SaveTick : call once per main-loop iteration; no-op when idle.
  *   Flash_SaveFlush: block until idle (shutdown path only).
  *   Flash_SaveBusy : true while a save is erasing/programming/queued —
@@ -447,7 +449,7 @@ bool Flash_SaveBusy(void);
 /* Per-band calibration API — reads/writes FLASH_ADDR_BAND_CAL.
  * Flash_LoadBandCal: on magic/CRC failure, writes safe defaults (swr_scale=100)
  *                    into band[] and returns HAL_ERROR.
- * Flash_SaveBandCal: sector-erase + page-write of BandCalBlock_t (96 bytes). */
+ * Flash_SaveBandCal: queues BandCalBlock_t (96 bytes) for a background save. */
 HAL_StatusTypeDef Flash_LoadBandCal(W25Q_Handle_t *dev,
                                      BandCal_t band[BAND_COUNT]);
 HAL_StatusTypeDef Flash_SaveBandCal(W25Q_Handle_t *dev,
@@ -456,8 +458,7 @@ HAL_StatusTypeDef Flash_SaveBandCal(W25Q_Handle_t *dev,
 /* Per-band TX IQ cal API — reads/writes FLASH_ADDR_TX_IQ_CAL.
  * Flash_LoadTxIqCal: on magic/CRC failure (blank sector on first boot after
  *                    upgrade) zeroes band[] (identity) and returns HAL_ERROR.
- * Flash_SaveTxIqCal: sector-erase + page-write of TxIqCalBlock_t (96 bytes).
- *                    Blocking erase — call from RX only. */
+ * Flash_SaveTxIqCal: queues TxIqCalBlock_t (96 bytes) for a background save. */
 HAL_StatusTypeDef Flash_LoadTxIqCal(W25Q_Handle_t *dev,
                                      TxIqCal_t band[BAND_COUNT]);
 HAL_StatusTypeDef Flash_SaveTxIqCal(W25Q_Handle_t *dev,
@@ -466,7 +467,7 @@ HAL_StatusTypeDef Flash_SaveTxIqCal(W25Q_Handle_t *dev,
 /* Per-band SWR coupler cal API — reads/writes FLASH_ADDR_SWR_CAL.
  * Flash_LoadSwrCal: on magic/CRC failure fills defaults (0 / 1000) and
  *                   returns HAL_ERROR.  Out-of-range entries are clamped.
- * Flash_SaveSwrCal: sector-erase + page-write (blocking — RX only). */
+ * Flash_SaveSwrCal: queues the block for a background save. */
 HAL_StatusTypeDef Flash_LoadSwrCal(W25Q_Handle_t *dev,
                                     SwrCal_t band[BAND_COUNT]);
 HAL_StatusTypeDef Flash_SaveSwrCal(W25Q_Handle_t *dev,
@@ -478,9 +479,7 @@ void SwrCal_Defaults(SwrCal_t band[BAND_COUNT]);   /* 0 leak / ×1.000 gain */
  *                   that never had an ATU) zeroes slot[] — every bucket then
  *                   reads back as "no solution" — and returns HAL_ERROR, which
  *                   atu.c treats as an empty memory rather than a fault.
- * Flash_SaveAtuMem: sector-erase + page-write of AtuMemBlock_t (860 bytes).
- *                   Blocks on the erase like Flash_SaveBandCal — call from RX
- *                   only (atu.c gates this in ATU_MemFlush). */
+ * Flash_SaveAtuMem: queues AtuMemBlock_t (860 bytes) for a background save. */
 HAL_StatusTypeDef Flash_LoadAtuMem(W25Q_Handle_t *dev,
                                     AtuMemSlot_t slot[ATU_MEM_SLOTS]);
 HAL_StatusTypeDef Flash_SaveAtuMem(W25Q_Handle_t *dev,

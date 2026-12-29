@@ -409,6 +409,7 @@ static void v_render_all(void)
     if (r == R_BAR)  v_blank((uint16_t)(Y_BAR + H_BAR), Y_DET);
     if (r == R_D3)   v_blank((uint16_t)(Y_DET + N_DROW * H_DROW), Y_STAT);
     if (r == R_STAT) v_blank((uint16_t)(Y_STAT + H_STAT), Y_HINT);
+    CSDR_ProcessAudioPending();   /* full page > one audio block */
   }
 }
 

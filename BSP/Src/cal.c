@@ -1208,11 +1208,14 @@ static void render_list(int8_t sect, const char *title, uint8_t count,
   const uint16_t items_y = (uint16_t)(CAL_Y + CAL_HDR_H);
   if (full) {
     render_header(title);
+    /* A full page takes ~10 ms, an audio block has 5.33 ms: pump per row. */
+    CSDR_ProcessAudioPending();
     for (uint8_t r = 0U; r < CAL_VISIBLE; r++) {
       uint8_t  idx = (uint8_t)(scroll + r);
       uint16_t y   = (uint16_t)(items_y + (uint16_t)r * CAL_ITEM_H);
       if (idx < count) render_row(sect, idx, cursor, editing, y);
       else             render_blank_rows(y, CAL_ITEM_H);
+      CSDR_ProcessAudioPending();
     }
     uint16_t end_y = (uint16_t)(items_y + (uint16_t)CAL_VISIBLE * CAL_ITEM_H);
     uint16_t hint_y = (uint16_t)(LCD_H - CAL_HINT_H);

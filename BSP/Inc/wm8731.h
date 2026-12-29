@@ -103,6 +103,8 @@ typedef struct
 
 /* Exported functions prototypes ---------------------------------------------*/
 HAL_StatusTypeDef WM8731_Init(const WM8731_Config_t *cfg);
+/* Weak board hook, see WM8731_WriteReg: hold the SAI pins low during a write. */
+void WM8731_QuietSai(bool quiet);
 HAL_StatusTypeDef WM8731_Reset(I2C_HandleTypeDef *hi2c, uint8_t addr);
 HAL_StatusTypeDef WM8731_SetVolume(I2C_HandleTypeDef *hi2c, uint8_t addr,
                                     uint8_t left_vol, uint8_t right_vol);

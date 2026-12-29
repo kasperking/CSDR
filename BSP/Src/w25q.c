@@ -62,6 +62,18 @@ static uint32_t crc32_simple(const uint8_t *data, uint32_t len)
   return ~crc;
 }
 
+/* Background saves, see "Async saves" below */
+typedef enum {
+  FSAVE_JOB_SETTINGS = 0,
+  FSAVE_JOB_BAND_CAL,
+  FSAVE_JOB_TX_IQ_CAL,
+  FSAVE_JOB_SWR_CAL,
+  FSAVE_JOB_ATU_MEM,
+  FSAVE_JOB_COUNT
+} FSave_Job_t;
+static HAL_StatusTypeDef fsave_submit(W25Q_Handle_t *dev, FSave_Job_t job,
+                                      const void *blk, uint32_t size);
+
 /* USER CODE END 0 */
 
 HAL_StatusTypeDef W25Q_Init(W25Q_Handle_t *dev, SPI_HandleTypeDef *hspi,
@@ -343,10 +355,7 @@ HAL_StatusTypeDef Flash_SaveBandCal(W25Q_Handle_t *dev,
   }
   blk.crc32 = crc32_simple((const uint8_t*)&blk,
                              sizeof(blk) - sizeof(blk.crc32));
-  HAL_StatusTypeDef r = W25Q_SectorErase(dev, FLASH_ADDR_BAND_CAL);
-  if (r != HAL_OK) return r;
-  return W25Q_Write(dev, FLASH_ADDR_BAND_CAL,
-                    (const uint8_t*)&blk, sizeof(blk));
+  return fsave_submit(dev, FSAVE_JOB_BAND_CAL, &blk, sizeof(blk));
 }
 
 HAL_StatusTypeDef Flash_LoadTxIqCal(W25Q_Handle_t *dev,
@@ -375,10 +384,7 @@ HAL_StatusTypeDef Flash_SaveTxIqCal(W25Q_Handle_t *dev,
   memcpy(blk.band, band, BAND_COUNT * sizeof(TxIqCal_t));
   blk.crc32 = crc32_simple((const uint8_t*)&blk,
                              sizeof(blk) - sizeof(blk.crc32));
-  HAL_StatusTypeDef r = W25Q_SectorErase(dev, FLASH_ADDR_TX_IQ_CAL);
-  if (r != HAL_OK) return r;
-  return W25Q_Write(dev, FLASH_ADDR_TX_IQ_CAL,
-                    (const uint8_t*)&blk, sizeof(blk));
+  return fsave_submit(dev, FSAVE_JOB_TX_IQ_CAL, &blk, sizeof(blk));
 }
 
 void SwrCal_Defaults(SwrCal_t band[BAND_COUNT])
@@ -423,10 +429,7 @@ HAL_StatusTypeDef Flash_SaveSwrCal(W25Q_Handle_t *dev,
   memcpy(blk.band, band, BAND_COUNT * sizeof(SwrCal_t));
   blk.crc32 = crc32_simple((const uint8_t*)&blk,
                              sizeof(blk) - sizeof(blk.crc32));
-  HAL_StatusTypeDef r = W25Q_SectorErase(dev, FLASH_ADDR_SWR_CAL);
-  if (r != HAL_OK) return r;
-  return W25Q_Write(dev, FLASH_ADDR_SWR_CAL,
-                    (const uint8_t*)&blk, sizeof(blk));
+  return fsave_submit(dev, FSAVE_JOB_SWR_CAL, &blk, sizeof(blk));
 }
 
 _Static_assert(sizeof(SwrCalBlock_t) == 4U + 4U * BAND_CAL_SLOTS + 4U,
@@ -473,36 +476,62 @@ HAL_StatusTypeDef Flash_SaveAtuMem(W25Q_Handle_t *dev,
    * CRC covers real bytes only and needs no pre-memset of the struct. */
   blk.crc32 = crc32_simple((const uint8_t*)&blk,
                              sizeof(blk) - sizeof(blk.crc32));
-  HAL_StatusTypeDef r = W25Q_SectorErase(dev, FLASH_ADDR_ATU_MEM);
-  if (r != HAL_OK) return r;
-  return W25Q_Write(dev, FLASH_ADDR_ATU_MEM,
-                    (const uint8_t*)&blk, sizeof(blk));
+  return fsave_submit(dev, FSAVE_JOB_ATU_MEM, &blk, sizeof(blk));
 }
 
-/* ── Async settings save ──────────────────────────────────────────────────
+/* ── Async saves ──────────────────────────────────────────────────────────
  * State machine driven by Flash_SaveTick() from the main loop.  Each tick
  * costs one SR1 read (2-byte SPI transaction) while the flash is BUSY; the
  * erase command and each page program are issued without the internal
  * WaitBusy of the synchronous API, so the main loop never blocks on tERASE
  * (45–400 ms) or tPP (0.7–3 ms).
  *
- * Interleaving with the synchronous W25Q API is safe by construction: every
- * sync op begins with W25Q_WaitBusy, so it simply waits out an in-flight
- * async step (old blocking behaviour, no corruption).  usb_flash_proto is
- * the one caller that must not slip a command between async steps on the
- * same sector — it defers on Flash_SaveBusy(). */
+ * One job per flash block (settings, band cal, TX IQ cal, SWR cal, ATU memory),
+ * each in its own sector.  A job keeps only its latest snapshot; the one being
+ * written is a private copy, so a new request never changes it half way.
+ *
+ * Interleaving with the synchronous erase/program API is safe: those begin with
+ * W25Q_WaitBusy, so they wait out an in-flight step.  W25Q_Read does NOT wait:
+ * runtime readers must check Flash_SaveBusy() first (usb_flash_proto,
+ * tx_unlock do). */
+#define FSAVE_RETRIES   1U
+
 typedef enum {
   FSAVE_IDLE = 0,
   FSAVE_ERASE,      /* sector erase issued, waiting for BUSY to clear     */
   FSAVE_PROGRAM,    /* page program issued, waiting; s_fsave_off advanced */
 } FSave_State_t;
 
-static FSave_State_t    s_fsave_state = FSAVE_IDLE;
-static Flash_Settings_t s_fsave_blob;        /* blob being written        */
-static Flash_Settings_t s_fsave_next;        /* queued request (latest)   */
-static bool             s_fsave_have_next;
-static uint32_t         s_fsave_off;         /* bytes programmed so far   */
-static uint32_t         s_fsave_t0;          /* per-step timeout anchor   */
+typedef union {     /* large enough for any block */
+  Flash_Settings_t settings;
+  BandCalBlock_t   band_cal;
+  TxIqCalBlock_t   tx_iq;
+  SwrCalBlock_t    swr;
+  AtuMemBlock_t    atu;
+} FSave_Blob_t;
+
+static Flash_Settings_t s_fsave_settings;    /* latest snapshot per job   */
+static BandCalBlock_t   s_fsave_band_cal;
+static TxIqCalBlock_t   s_fsave_tx_iq;
+static SwrCalBlock_t    s_fsave_swr;
+static AtuMemBlock_t    s_fsave_atu;
+
+static const struct { uint32_t addr; void *snap; uint32_t size; }
+s_fsave_job[FSAVE_JOB_COUNT] = {
+  [FSAVE_JOB_SETTINGS]  = { FLASH_ADDR_SETTINGS,  &s_fsave_settings, sizeof(s_fsave_settings) },
+  [FSAVE_JOB_BAND_CAL]  = { FLASH_ADDR_BAND_CAL,  &s_fsave_band_cal, sizeof(s_fsave_band_cal) },
+  [FSAVE_JOB_TX_IQ_CAL] = { FLASH_ADDR_TX_IQ_CAL, &s_fsave_tx_iq,    sizeof(s_fsave_tx_iq)    },
+  [FSAVE_JOB_SWR_CAL]   = { FLASH_ADDR_SWR_CAL,   &s_fsave_swr,      sizeof(s_fsave_swr)      },
+  [FSAVE_JOB_ATU_MEM]   = { FLASH_ADDR_ATU_MEM,   &s_fsave_atu,      sizeof(s_fsave_atu)      },
+};
+
+static FSave_State_t s_fsave_state = FSAVE_IDLE;
+static FSave_Blob_t  s_fsave_blob;           /* block being written       */
+static FSave_Job_t   s_fsave_cur;            /* its job                   */
+static uint32_t      s_fsave_pending;        /* bit per job: snapshot not started */
+static uint8_t       s_fsave_retry[FSAVE_JOB_COUNT];
+static uint32_t      s_fsave_off;            /* bytes programmed so far   */
+static uint32_t      s_fsave_t0;             /* per-step timeout anchor   */
 
 volatile uint32_t dbg_fsave_started  = 0U;
 volatile uint32_t dbg_fsave_done     = 0U;
@@ -512,12 +541,11 @@ volatile uint32_t dbg_fsave_queued   = 0U;
 /* Issue the sector erase without waiting for completion. */
 static HAL_StatusTypeDef fsave_start_erase(W25Q_Handle_t *dev)
 {
+  uint32_t addr = s_fsave_job[s_fsave_cur].addr;
   HAL_StatusTypeDef r = w25q_write_enable(dev);
   if (r != HAL_OK) return r;
   uint8_t b[4] = { W25Q_CMD_SECTOR_ERASE,
-                   (uint8_t)(FLASH_ADDR_SETTINGS >> 16),
-                   (uint8_t)(FLASH_ADDR_SETTINGS >> 8),
-                   (uint8_t)FLASH_ADDR_SETTINGS };
+                   (uint8_t)(addr >> 16), (uint8_t)(addr >> 8), (uint8_t)addr };
   _CS_L(dev); r = spi_tx(dev, b, 4U); _CS_H(dev);
   s_fsave_t0 = HAL_GetTick();
   return r;
@@ -527,9 +555,9 @@ static HAL_StatusTypeDef fsave_start_erase(W25Q_Handle_t *dev)
  * The SPI transfer itself (≤260 B) is synchronous but takes only tens of µs. */
 static HAL_StatusTypeDef fsave_program_chunk(W25Q_Handle_t *dev)
 {
-  uint32_t addr  = FLASH_ADDR_SETTINGS + s_fsave_off;
+  uint32_t addr  = s_fsave_job[s_fsave_cur].addr + s_fsave_off;
   uint32_t chunk = W25Q_PAGE_SIZE - (addr % W25Q_PAGE_SIZE);
-  uint32_t left  = sizeof(s_fsave_blob) - s_fsave_off;
+  uint32_t left  = s_fsave_job[s_fsave_cur].size - s_fsave_off;
   if (chunk > left) chunk = left;
 
   HAL_StatusTypeDef r = w25q_write_enable(dev);
@@ -546,45 +574,64 @@ static HAL_StatusTypeDef fsave_program_chunk(W25Q_Handle_t *dev)
   return r;
 }
 
+/* Sector state unknown: write the block again once, then give up on it. */
 static void fsave_abort(void)
 {
   dbg_fsave_errors++;
-  s_fsave_state     = FSAVE_IDLE;
-  s_fsave_have_next = false;   /* sector state unknown — drop queued blob too;
-                                  the next save request rewrites everything */
+  s_fsave_state = FSAVE_IDLE;
+  if (s_fsave_pending & (1UL << s_fsave_cur)) return;   /* newer snapshot waits */
+  if (s_fsave_retry[s_fsave_cur] < FSAVE_RETRIES) {
+    s_fsave_retry[s_fsave_cur]++;
+    s_fsave_pending |= 1UL << s_fsave_cur;              /* snapshot is still there */
+  }
+}
+
+static void fsave_start_next(W25Q_Handle_t *dev)
+{
+  for (uint8_t j = 0U; j < (uint8_t)FSAVE_JOB_COUNT; j++) {
+    if (!(s_fsave_pending & (1UL << j))) continue;
+    s_fsave_pending &= ~(1UL << j);
+    s_fsave_cur = (FSave_Job_t)j;
+    s_fsave_off = 0U;
+    memcpy(&s_fsave_blob, s_fsave_job[j].snap, s_fsave_job[j].size);
+    if (fsave_start_erase(dev) != HAL_OK) { fsave_abort(); return; }
+    s_fsave_state = FSAVE_ERASE;
+    dbg_fsave_started++;
+    return;
+  }
+}
+
+/* Take a snapshot of a finished block (magic + CRC set) and write it in the
+ * background.  HAL_OK = queued. */
+static HAL_StatusTypeDef fsave_submit(W25Q_Handle_t *dev, FSave_Job_t job,
+                                      const void *blk, uint32_t size)
+{
+  if (!dev->present || size != s_fsave_job[job].size) return HAL_ERROR;
+  memcpy(s_fsave_job[job].snap, blk, size);
+  s_fsave_retry[job] = 0U;
+  s_fsave_pending   |= 1UL << job;
+  if (s_fsave_state != FSAVE_IDLE) dbg_fsave_queued++;
+  else                             fsave_start_next(dev);
+  return HAL_OK;
 }
 
 HAL_StatusTypeDef Flash_SaveSettingsAsync(W25Q_Handle_t *dev,
                                            const Flash_Settings_t *s)
 {
-  if (!dev->present) return HAL_ERROR;
-
   Flash_Settings_t tmp;
   memcpy(&tmp, s, sizeof(tmp));
   tmp.magic = FLASH_SETTINGS_MAGIC;
   tmp.crc32 = crc32_simple((const uint8_t *)&tmp,
                            sizeof(tmp) - sizeof(tmp.crc32));
-
-  if (s_fsave_state != FSAVE_IDLE) {
-    /* Save in flight: queue this snapshot; latest request wins.  Never touch
-     * s_fsave_blob mid-write — pages already programmed came from it. */
-    memcpy(&s_fsave_next, &tmp, sizeof(tmp));
-    s_fsave_have_next = true;
-    dbg_fsave_queued++;
-    return HAL_OK;
-  }
-
-  memcpy(&s_fsave_blob, &tmp, sizeof(tmp));
-  s_fsave_off = 0U;
-  if (fsave_start_erase(dev) != HAL_OK) { fsave_abort(); return HAL_ERROR; }
-  s_fsave_state = FSAVE_ERASE;
-  dbg_fsave_started++;
-  return HAL_OK;
+  return fsave_submit(dev, FSAVE_JOB_SETTINGS, &tmp, sizeof(tmp));
 }
 
 void Flash_SaveTick(W25Q_Handle_t *dev)
 {
-  if (s_fsave_state == FSAVE_IDLE) return;
+  if (s_fsave_state == FSAVE_IDLE) {
+    if (s_fsave_pending != 0U) fsave_start_next(dev);   /* retry after an abort */
+    return;
+  }
 
   uint8_t sr = 0U;
   if (W25Q_ReadSR1(dev, &sr) != HAL_OK) { fsave_abort(); return; }
@@ -598,7 +645,7 @@ void Flash_SaveTick(W25Q_Handle_t *dev)
 
   /* BUSY clear: erase finished (state ERASE) or previous page finished
    * (state PROGRAM) — issue the next page, or finish. */
-  if (s_fsave_off < sizeof(s_fsave_blob)) {
+  if (s_fsave_off < s_fsave_job[s_fsave_cur].size) {
     if (fsave_program_chunk(dev) != HAL_OK) { fsave_abort(); return; }
     s_fsave_state = FSAVE_PROGRAM;
     return;
@@ -607,29 +654,22 @@ void Flash_SaveTick(W25Q_Handle_t *dev)
   /* Last page confirmed done (BUSY clear, nothing left to program). */
   dbg_fsave_done++;
   s_fsave_state = FSAVE_IDLE;
-  if (s_fsave_have_next) {
-    s_fsave_have_next = false;
-    memcpy(&s_fsave_blob, &s_fsave_next, sizeof(s_fsave_blob));
-    s_fsave_off = 0U;
-    if (fsave_start_erase(dev) != HAL_OK) { fsave_abort(); return; }
-    s_fsave_state = FSAVE_ERASE;
-    dbg_fsave_started++;
-  }
+  fsave_start_next(dev);
 }
 
 void Flash_SaveFlush(W25Q_Handle_t *dev)
 {
-  /* Shutdown path only: drive the state machine to completion.  Bounded by
-   * the per-step timeouts in Flash_SaveTick (worst ≈ 2 saves ≈ 1 s). */
-  while (s_fsave_state != FSAVE_IDLE) {
+  /* Shutdown path only: write out everything queued.  Every step has a timeout
+   * and every job a retry limit, so this always ends. */
+  while (Flash_SaveBusy()) {
     Flash_SaveTick(dev);
-    if (s_fsave_state != FSAVE_IDLE) HAL_Delay(1U);
+    if (Flash_SaveBusy()) HAL_Delay(1U);
   }
 }
 
 bool Flash_SaveBusy(void)
 {
-  return s_fsave_state != FSAVE_IDLE;
+  return s_fsave_state != FSAVE_IDLE || s_fsave_pending != 0U;
 }
 
 /* USER CODE END 1 */

@@ -6,6 +6,7 @@
 /* USER CODE END Header */
 
 #include "pca9555.h"
+#include "i2c_guard.h"
 #include "input_scan.h"   /* for HAS_PCA9555 */
 
 #if HAS_PCA9555
@@ -14,6 +15,14 @@
  * độ phân giải 1 ms tick và main loop bị USB OTG/SAI/LCD ISR chen — 5 ms
  * từng bị vượt lúc stream USB audio, kéo theo blackout phím ở input_scan. */
 #define PCA9555_TIMEOUT_MS  10U
+
+/* Every transaction starts with a transmit, so guarding it is enough. */
+static HAL_StatusTypeDef pca_tx(I2C_HandleTypeDef *hi2c, uint16_t addr,
+                                uint8_t *buf, uint16_t len, uint32_t timeout)
+{
+  if (!I2C_BusFree(hi2c)) return HAL_BUSY;
+  return HAL_I2C_Master_Transmit(hi2c, addr, buf, len, timeout);
+}
 
 /**
   * @brief  Configure all 16 PCA9555 pins as inputs.
@@ -33,7 +42,7 @@ HAL_StatusTypeDef PCA9555_Init(PCA9555_t *dev, I2C_HandleTypeDef *hi2c, uint16_t
   dev->ok   = false;
 
   uint8_t cfg[3] = { PCA9555_REG_CONFIG0, 0xFFU, 0xFFU };
-  HAL_StatusTypeDef ret = HAL_I2C_Master_Transmit(hi2c, addr, cfg, 3U, PCA9555_TIMEOUT_MS);
+  HAL_StatusTypeDef ret = pca_tx(hi2c, addr, cfg, 3U, PCA9555_TIMEOUT_MS);
   dev->ok = (ret == HAL_OK);
   return ret;
 }
@@ -59,10 +68,10 @@ HAL_StatusTypeDef PCA9555_InitEx(PCA9555_t *dev, I2C_HandleTypeDef *hi2c, uint16
   dev->ok   = false;
 
   uint8_t out[3] = { PCA9555_REG_OUTPUT0, out0, out1 };
-  HAL_StatusTypeDef ret = HAL_I2C_Master_Transmit(hi2c, addr, out, 3U, PCA9555_TIMEOUT_MS);
+  HAL_StatusTypeDef ret = pca_tx(hi2c, addr, out, 3U, PCA9555_TIMEOUT_MS);
   if (ret == HAL_OK) {
     uint8_t cfg[3] = { PCA9555_REG_CONFIG0, dir0, dir1 };
-    ret = HAL_I2C_Master_Transmit(hi2c, addr, cfg, 3U, PCA9555_TIMEOUT_MS);
+    ret = pca_tx(hi2c, addr, cfg, 3U, PCA9555_TIMEOUT_MS);
   }
   dev->ok = (ret == HAL_OK);
   return ret;
@@ -73,7 +82,7 @@ HAL_StatusTypeDef PCA9555_ConfigDir(PCA9555_t *dev, uint8_t dir0, uint8_t dir1)
   dev->dir0 = dir0;
   dev->dir1 = dir1;
   uint8_t cfg[3] = { PCA9555_REG_CONFIG0, dir0, dir1 };
-  HAL_StatusTypeDef ret = HAL_I2C_Master_Transmit(dev->hi2c, dev->addr, cfg, 3U, PCA9555_TIMEOUT_MS);
+  HAL_StatusTypeDef ret = pca_tx(dev->hi2c, dev->addr, cfg, 3U, PCA9555_TIMEOUT_MS);
   dev->ok = (ret == HAL_OK);
   return ret;
 }
@@ -83,7 +92,7 @@ HAL_StatusTypeDef PCA9555_WritePort(PCA9555_t *dev, uint8_t port, uint8_t val)
   uint8_t reg = (port == 0U) ? PCA9555_REG_OUTPUT0 : PCA9555_REG_OUTPUT1;
   if (port == 0U) dev->out0 = val; else dev->out1 = val;
   uint8_t buf[2] = { reg, val };
-  HAL_StatusTypeDef ret = HAL_I2C_Master_Transmit(dev->hi2c, dev->addr, buf, 2U, PCA9555_TIMEOUT_MS);
+  HAL_StatusTypeDef ret = pca_tx(dev->hi2c, dev->addr, buf, 2U, PCA9555_TIMEOUT_MS);
   if (ret != HAL_OK) dev->ok = false;
   return ret;
 }
@@ -106,7 +115,7 @@ HAL_StatusTypeDef PCA9555_ReadInputs(PCA9555_t *dev)
   uint8_t reg = PCA9555_REG_INPUT0;
   uint8_t buf[2];
 
-  HAL_StatusTypeDef ret = HAL_I2C_Master_Transmit(
+  HAL_StatusTypeDef ret = pca_tx(
       dev->hi2c, dev->addr, &reg, 1U, PCA9555_TIMEOUT_MS);
   if (ret != HAL_OK) {
     dev->ok = false;

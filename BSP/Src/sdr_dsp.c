@@ -1797,6 +1797,7 @@ void DSP_ProcessTX(DSP_State_t *dsp, int32_t *iq_out, uint32_t len)
    * Until then this block is silence and the ring keeps filling.  The block that
    * runs dry still plays what is left, then the ring primes again. */
   if (dsp->mic_buf == NULL) {
+    if (g_usb_audio.tx_primed) RuntimeDiag_TxRingLevel(tx_avail);
     if (!g_usb_audio.tx_primed) {
       if (tx_avail >= USB_AUDIO_TX_PRIME_BYTES) g_usb_audio.tx_primed = true;
       else tx_avail = 0U;

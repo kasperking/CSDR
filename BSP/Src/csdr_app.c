@@ -27,6 +27,8 @@
 #include "mode_sel.h"
 #include "cal.h"
 #include "sdr_scan.h"
+#include "usb_composite.h"  /* Composite_AudioIN_IsStreaming */
+#include "lcd_dma.h"        /* LCD_Wait */
 #include "runtime_diag.h"
 #include "rf_agc.h"
 #include "pa_overcurrent.h"
@@ -151,6 +153,7 @@ static int32_t s_tx_buf[CSDR_AUDIO_BUF_TOTAL * 2U]
 
 static volatile uint32_t s_rx_ready_seq[2] = { 0U, 0U };
 static uint32_t s_rx_done_seq[2] = { 0U, 0U };
+static volatile uint8_t s_rx_last_half = 1U;   /* half completed most recently */
 
 /* ════ DEBUG COUNTERS - xóa sau khi FFT chạy ════ */
 static volatile uint32_t dbg_sai_init_ret    = 0xFFFF;  /* HAL return of SAI DMA start */
@@ -369,6 +372,8 @@ static void csdr_handle_encoder(void);
 static void csdr_handle_keys(void);
 static void csdr_handle_touch(void);
 static void csdr_process_audio_pending(void);
+static void csdr_sai_stop(void);
+static HAL_StatusTypeDef csdr_sai_start(void);
 static void csdr_update_tx_spectrum(void);
 static void csdr_update_spectrum(void);
 static void csdr_update_waterfall(void);
@@ -880,7 +885,7 @@ void CSDR_Init(void)
    * bên dưới), rồi vẽ khung UI.  Đặt TRƯỚC CAT/USB Audio/SAI: phần chờ và
    * LCD_Clear (~18 ms CPU) không rơi vào lúc pipeline audio/USB đã chạy. */
   BootSplash_Finish();
-  SDR_UI_DrawFrame(CSDR_AUDIO_SAMPLE_RATE, DSP_FFT_SIZE);
+  SDR_UI_DrawFrame(CSDR_AUDIO_SAMPLE_RATE, DSP_FFT_SIZE, NULL);
   SDR_UI_SetFooterFreq((uint32_t)((int32_t)g_sdr.freq_hz - g_sdr.marker_offset_hz),
                          (uint32_t)g_sdr.step);  /* footer ruler follows the LO center */
   /* Booting straight into CW/RTTY: arm the INFO-strip [DEC] placeholder (it
@@ -961,13 +966,7 @@ void CSDR_Init(void)
   /* Start SAI DMA (provides BCLK/LRCK to WM8731) */
   HAL_TIM_Encoder_Start(&htim4, TIM_CHANNEL_ALL);
   /* Start TX first - it's MASTER and generates BCLK/LRCK for RX */
-  RuntimeDiag_TxHalfFilled(0U);
-  RuntimeDiag_TxHalfFilled(1U);
-  HAL_SAI_Transmit_DMA(&hsai_BlockA1, (uint8_t*)s_tx_buf,
-      CSDR_AUDIO_BUF_TOTAL * 2U);
-  HAL_Delay(10U);
-  dbg_sai_init_ret = HAL_SAI_Receive_DMA(&hsai_BlockB1, (uint8_t*)s_rx_buf,
-      CSDR_AUDIO_BUF_TOTAL * 2U);
+  (void)csdr_sai_start();
   HAL_Delay(10U);
 
   /* WM8731 BYPASS fix: WM8731 resets ALL registers (incl BYPASS=1, DACPD, IWL) on first MCLK.
@@ -976,8 +975,7 @@ void CSDR_Init(void)
    * Fix: stop SAI (MCLK off) → full WM8731_Init (all 9 registers) → restart SAI.
    * Second MCLK start retains the registers written during MCLK-off. */
   {
-    HAL_SAI_DMAStop(&hsai_BlockA1);
-    HAL_SAI_DMAStop(&hsai_BlockB1);
+    csdr_sai_stop();
     HAL_Delay(5U);  /* let MCLK line discharge */
 
     WM8731_Config_t wm_fix = {
@@ -990,14 +988,7 @@ void CSDR_Init(void)
     };
     dbg_wm8731_postinit_ok = (uint32_t)WM8731_Init(&wm_fix);  /* 0=HAL_OK */
 
-    /* Restart SAI — TX master first, then RX slave */
-    RuntimeDiag_TxHalfFilled(0U);
-    RuntimeDiag_TxHalfFilled(1U);
-    HAL_SAI_Transmit_DMA(&hsai_BlockA1, (uint8_t*)s_tx_buf,
-        CSDR_AUDIO_BUF_TOTAL * 2U);
-    HAL_Delay(10U);
-    dbg_sai_init_ret = HAL_SAI_Receive_DMA(&hsai_BlockB1, (uint8_t*)s_rx_buf,
-        CSDR_AUDIO_BUF_TOTAL * 2U);
+    (void)csdr_sai_start();
   }
 
   /* ── Self-test: record hardware presence, trigger top-bar warning if any fail ──
@@ -1078,37 +1069,90 @@ void CSDR_Init(void)
  *  CSDR_Loop  – gọi trong while(1) của main.c
  * ══════════════════════════════════════════════════════════ */
 
-static void csdr_process_audio_pending(void)
+/* ── SAI start / stop ─────────────────────────────────────────────────────
+ * Main-loop context only: HAL_SAI_* wait on DMA locks and HAL_GetTick, neither
+ * of which moves inside a priority-0 interrupt. */
+static volatile bool     s_sai_restart_req = false;   /* set by HAL_SAI_ErrorCallback */
+static volatile uint32_t dbg_sai_restart_cnt = 0U;
+
+static void csdr_sai_stop(void)
 {
-  /* DSP ping/pong */
-  uint32_t rx_seq = s_rx_ready_seq[0];
-  if (rx_seq != s_rx_done_seq[0]) {
-    /* s_rx_buf is in .DMA_SRAM (0x24000000, MPU: NON_CACHEABLE) so the
-     * invalidate below is a no-op.  Keep it for safety if MPU config ever
-     * changes.  Address and size are both 32-byte aligned:
-     *   addr  = s_rx_buf (aligned(32) attribute)
-     *   size  = 256 × 2 × 4 = 2048 B  (2048 / 32 = 64, exact multiple) */
-    SCB_InvalidateDCache_by_Addr((uint32_t*)s_rx_buf,
-        CSDR_AUDIO_BLOCK_SIZE * 2 * (int32_t)sizeof(int32_t));
-    /* Feed USB ring from main-loop context, not ISR, to avoid starving the
-     * USB OTG interrupt handler when the host opens the audio stream. */
-    if (g_usb_audio.rx_streaming && g_sdr.usb_iq_stream && g_sdr.usb_mode != 0U)
-      USB_Audio_WriteRX(&g_usb_audio, s_rx_buf, CSDR_AUDIO_BLOCK_SIZE);
-    dbg_rx_sample_0 = s_rx_buf[0];
-    dbg_rx_sample_1 = s_rx_buf[1];
-    RuntimeDiag_AudioBlockBegin();
-    if (g_sdr.tx_mode) {
-      DSP_ProcessTX(&g_dsp, s_tx_buf, CSDR_AUDIO_BLOCK_SIZE);
-    } else {
-      DSP_Process(&g_dsp, s_rx_buf, s_tx_buf, CSDR_AUDIO_BLOCK_SIZE);
-    }
-    /* TX: s_tx_buf holds the modulator output, so send silence instead.  The
-     * host keeps reading 1 packet/ms; skipping the write drained the ring and
-     * counted ~1000 rx_underrun/s, and RX then resumed with no cushion. */
-    if (g_usb_audio.rx_streaming && !g_sdr.usb_iq_stream && g_sdr.usb_mode != 0U)
-      USB_Audio_WriteRX(&g_usb_audio, g_sdr.tx_mode ? NULL : s_tx_buf,
-                         CSDR_AUDIO_BLOCK_SIZE);
-    RuntimeDiag_AudioBlockEnd();
+  /* Abort, not DMAStop: it also clears the error flags and masks.  Slave first,
+   * its disable completes at the end of a frame and needs the master's clock. */
+  (void)HAL_SAI_Abort(&hsai_BlockB1);
+  (void)HAL_SAI_Abort(&hsai_BlockA1);
+}
+
+static HAL_StatusTypeDef csdr_sai_start(void)
+{
+  memset(s_tx_buf, 0, sizeof(s_tx_buf));   /* no stale audio while it restarts */
+  RuntimeDiag_TxHalfFilled(0U);
+  RuntimeDiag_TxHalfFilled(1U);
+  /* TX master first (BCLK/LRCK), RX slave right after: both DMA streams then
+   * run in step, which gives every block the full 5.33 ms. */
+  HAL_StatusTypeDef r = HAL_SAI_Transmit_DMA(&hsai_BlockA1, (uint8_t*)s_tx_buf,
+                                             CSDR_AUDIO_BUF_TOTAL * 2U);
+  for (volatile uint32_t i = 0U; i < 4800U; i++) { __NOP(); }
+  if (r == HAL_OK)
+    r = HAL_SAI_Receive_DMA(&hsai_BlockB1, (uint8_t*)s_rx_buf,
+                            CSDR_AUDIO_BUF_TOTAL * 2U);
+  dbg_sai_init_ret = (uint32_t)r;
+  return r;
+}
+
+/* Restart after a SAI/DMA error, retried every 20 ms until it works. */
+static void csdr_sai_service(void)
+{
+  static uint32_t s_try_ms = 0U;
+  if (!s_sai_restart_req || (HAL_GetTick() - s_try_ms) < 20U) return;
+  s_try_ms = HAL_GetTick();
+  s_sai_restart_req = false;
+  dbg_sai_restart_cnt++;
+  csdr_sai_stop();
+  if (csdr_sai_start() != HAL_OK) s_sai_restart_req = true;
+}
+
+/* Process one ready half (0 = ping, 1 = pong) of the SAI buffers. */
+static void csdr_process_audio_half(uint8_t half)
+{
+  uint32_t rx_seq = s_rx_ready_seq[half];
+  if (rx_seq == s_rx_done_seq[half]) return;
+
+  /* Byte offset 0 or 2048, size 256 × 2 × 4 = 2048 B: both 32-byte aligned. */
+  int32_t *rx = s_rx_buf + (uint32_t)half * CSDR_AUDIO_BLOCK_SIZE * 2U;
+  int32_t *tx = s_tx_buf + (uint32_t)half * CSDR_AUDIO_BLOCK_SIZE * 2U;
+
+  RuntimeDiag_AudioHalfStart(half);
+  /* The buffers are in .DMA_SRAM (MPU: NON_CACHEABLE), so the cache calls here
+   * are no-ops.  Kept for safety if the MPU config ever changes. */
+  SCB_InvalidateDCache_by_Addr((uint32_t*)rx,
+      CSDR_AUDIO_BLOCK_SIZE * 2 * (int32_t)sizeof(int32_t));
+  /* Feed USB ring from main-loop context, not ISR, to avoid starving the
+   * USB OTG interrupt handler when the host opens the audio stream. */
+  if (g_usb_audio.rx_streaming && g_sdr.usb_iq_stream && g_sdr.usb_mode != 0U)
+    USB_Audio_WriteRX(&g_usb_audio, rx, CSDR_AUDIO_BLOCK_SIZE);
+  if (half == 0U) {
+    dbg_rx_sample_0 = rx[0];
+    dbg_rx_sample_1 = rx[1];
+  }
+  RuntimeDiag_AudioBlockBegin();
+  if (g_sdr.tx_mode) {
+    /* Mic source: the modulator must read the half that has just been
+     * recorded.  A fixed s_rx_buf pointer sent the ping half twice and
+     * dropped every pong half. */
+    if (g_dsp.mic_buf != NULL) g_dsp.mic_buf = rx;
+    DSP_ProcessTX(&g_dsp, tx, CSDR_AUDIO_BLOCK_SIZE);
+  } else {
+    DSP_Process(&g_dsp, rx, tx, CSDR_AUDIO_BLOCK_SIZE);
+  }
+  /* TX: the buffer holds the modulator output, so send silence instead.  The
+   * host keeps reading 1 packet/ms; skipping the write drained the ring and
+   * counted ~1000 rx_underrun/s, and RX then resumed with no cushion. */
+  if (g_usb_audio.rx_streaming && !g_sdr.usb_iq_stream && g_sdr.usb_mode != 0U)
+    USB_Audio_WriteRX(&g_usb_audio, g_sdr.tx_mode ? NULL : tx,
+                       CSDR_AUDIO_BLOCK_SIZE);
+  RuntimeDiag_AudioBlockEnd();
+  if (half == 0U) {
     dbg_dsp_process_cnt++;
     /* Force 1kHz test tone directly into TX buffer when dbg_force_tone=1.
      * Set this flag in debugger to verify SAI TX → WM8731 DAC path. */
@@ -1118,59 +1162,167 @@ static void csdr_process_audio_pending(void)
         s_tone_ph += 89478485U;  /* 1000/48000 * 2^32 = 89478485 → 1kHz */
         float sv = sinf(6.28318530f * (float)s_tone_ph * (1.0f/4294967296.0f));
         int32_t w = (int32_t)((uint32_t)(uint16_t)(int16_t)(int32_t)(sv * 16383.0f) << 16U);
-        s_tx_buf[i * 2U + 0U] = w;
-        s_tx_buf[i * 2U + 1U] = w;
+        tx[i * 2U + 0U] = w;
+        tx[i * 2U + 1U] = w;
       }
     }
-    dbg_tx_sample_0 = s_tx_buf[0];
-    dbg_tx_sample_1 = s_tx_buf[1];
+    dbg_tx_sample_0 = tx[0];
+    dbg_tx_sample_1 = tx[1];
     dbg_vol_scale_q16 = (uint32_t)(g_dsp.rx_volume_scale * 65536.0f);
-    {
-      int32_t pk = 0;
-      for (uint32_t _i = 0; _i < CSDR_AUDIO_BLOCK_SIZE * 2U; _i++) {
-        int32_t v = s_tx_buf[_i]; if (v < 0) v = -v;
-        if (v > pk) pk = v;
-      }
-      dbg_tx_peak = pk;
+    int32_t pk = 0;
+    for (uint32_t i = 0U; i < CSDR_AUDIO_BLOCK_SIZE * 2U; i++) {
+      int32_t v = tx[i]; if (v < 0) v = -v;
+      if (v > pk) pk = v;
     }
-    /* s_tx_buf: aligned(32), size 2048 B — 32-byte aligned ✓ */
-    SCB_CleanDCache_by_Addr((uint32_t*)s_tx_buf,
-        CSDR_AUDIO_BLOCK_SIZE * 2 * (int32_t)sizeof(int32_t));
-    RuntimeDiag_TxHalfFilled(0U);
-    RuntimeDiag_RxHalfConsumed(0U, rx_seq);
-    s_rx_done_seq[0] = rx_seq;
+    dbg_tx_peak = pk;
   }
-  rx_seq = s_rx_ready_seq[1];
-  if (rx_seq != s_rx_done_seq[1]) {
-    /* Pong half: byte offset = 256×2×4 = 2048 B from base → still 32-byte aligned.
-     * Size 2048 B — 32-byte aligned ✓ */
-    SCB_InvalidateDCache_by_Addr((uint32_t*)(s_rx_buf + CSDR_AUDIO_BLOCK_SIZE*2),
-        CSDR_AUDIO_BLOCK_SIZE * 2 * (int32_t)sizeof(int32_t));
-    if (g_usb_audio.rx_streaming && g_sdr.usb_iq_stream && g_sdr.usb_mode != 0U)
-      USB_Audio_WriteRX(&g_usb_audio,
-                         s_rx_buf + CSDR_AUDIO_BLOCK_SIZE*2,
-                         CSDR_AUDIO_BLOCK_SIZE);
-    RuntimeDiag_AudioBlockBegin();
-    if (g_sdr.tx_mode) {
-      DSP_ProcessTX(&g_dsp, s_tx_buf + CSDR_AUDIO_BLOCK_SIZE*2,
-                     CSDR_AUDIO_BLOCK_SIZE);
-    } else {
-      DSP_Process(&g_dsp, s_rx_buf + CSDR_AUDIO_BLOCK_SIZE*2,
-                   s_tx_buf + CSDR_AUDIO_BLOCK_SIZE*2, CSDR_AUDIO_BLOCK_SIZE);
+  SCB_CleanDCache_by_Addr((uint32_t*)tx,
+      CSDR_AUDIO_BLOCK_SIZE * 2 * (int32_t)sizeof(int32_t));
+  RuntimeDiag_TxHalfFilled(half);
+  RuntimeDiag_RxHalfConsumed(half, rx_seq);
+  RuntimeDiag_AudioHalfEnd(half);
+  s_rx_done_seq[half] = rx_seq;
+}
+
+static void csdr_process_audio_pending(void)
+{
+  csdr_sai_service();
+  /* Older half first.  After a stall of more than 5.33 ms both halves wait, and
+   * a fixed ping-then-pong order would swap two 5 ms blocks. */
+  uint8_t older = (uint8_t)(s_rx_last_half ^ 1U);
+  csdr_process_audio_half(older);
+  csdr_process_audio_half((uint8_t)(older ^ 1U));
+}
+
+/* RX ring drift trim.  Called from CSDR_Loop and from CSDR_ProcessAudioPending,
+ * because a full-screen page (FT8) can stay open for hours. */
+static void csdr_usb_ring_trim(uint32_t now)
+{
+  /* ── E1. Host gone (cable pulled, PC asleep) ─────────────────────────────
+   * No SET_INTERFACE arrives, so the capture stream still looks open while
+   * nobody drains the RX ring; it filled up and the ring-pressure guard froze
+   * spectrum + waterfall until the PC came back.  The 1 kHz SOF count tells
+   * whether a host is there (the suspend event does not fire in every case).
+   * BASEPRI 0x20 keeps the USB IRQ (SET_INTERFACE, ReadRXPacket) out. */
+  {
+    static uint32_t s_sof_check_ms = 0U;
+    static uint32_t s_sof_last     = 0U;
+    if (now - s_sof_check_ms >= 100U) {
+      s_sof_check_ms = now;
+      uint32_t sof   = dbg_usb_sof_cnt;
+      /* USB Mode Off stops the producer: same treatment, so switching it back
+       * on starts from a full cushion instead of an empty ring. */
+      bool     alive = (sof != s_sof_last) && (g_sdr.usb_mode != 0U);
+      s_sof_last     = sof;
+      __set_BASEPRI(0x20U);
+      if (g_usb_audio.rx_streaming && !alive)
+        USB_Audio_SetRxStreaming(&g_usb_audio, false);
+      else if (!g_usb_audio.rx_streaming && alive && Composite_AudioIN_IsStreaming())
+        USB_Audio_SetRxStreaming(&g_usb_audio, true);
+      __set_BASEPRI(0U);
     }
-    if (g_usb_audio.rx_streaming && !g_sdr.usb_iq_stream && g_sdr.usb_mode != 0U)
-      USB_Audio_WriteRX(&g_usb_audio,
-                         g_sdr.tx_mode ? NULL : (s_tx_buf + CSDR_AUDIO_BLOCK_SIZE*2),
-                         CSDR_AUDIO_BLOCK_SIZE);
-    RuntimeDiag_AudioBlockEnd();
-    /* s_tx_buf pong: byte offset 2048, size 2048 — 32-byte aligned ✓ */
-    SCB_CleanDCache_by_Addr((uint32_t*)(s_tx_buf + CSDR_AUDIO_BLOCK_SIZE*2),
-        CSDR_AUDIO_BLOCK_SIZE * 2 * (int32_t)sizeof(int32_t));
-    RuntimeDiag_TxHalfFilled(1U);
-    RuntimeDiag_RxHalfConsumed(1U, rx_seq);
-    s_rx_done_seq[1] = rx_seq;
   }
 
+  /* ── E2. USB/SAI RX ring drift correction ────────────────────────────────
+   * The RX ring (SAI→USB host) fills slightly faster than the host consumes
+   * when the MCU PLL2 audio clock runs above the USB host's reference.
+   * At ±50 ppm mismatch: ~9.6 bytes/sec drift → ring reaches the 40-packet
+   * overrun threshold in ~12 minutes, causing sustained rx_overrun events.
+   *
+   * Detection: rx_count above 16 packets (3072 B) for 2 consecutive seconds
+   *   while the USB host is actively receiving (usb_tx_frames ≥ 900/sec).
+   * Correction: under BASEPRI = 0x20, advance rx_rd to discard the excess
+   *   and restore rx_count to 12 packets (2304 B).  The trigger is only met
+   *   near the top of the 1024-B sawtooth (just after a WriteRX), so the
+   *   target is a peak, not a mean: 12 packets leaves ≈ 1280 B (6.7 ms)
+   *   before the next WriteRX.  The former 8-packet target left 512 B
+   *   (2.7 ms), less than one worst-case UI render (4.4 ms measured).
+   * Penalty: ≥ 4 ms of audio trimmed, once every few minutes at +39 ppm.
+   *
+   * rx_rd is ordinarily owned by the USB OTG IRQ (ReadRXPacket).  Writing it
+   * here under BASEPRI = 0x20 is safe: that IRQ (priority 2, encoded 0x20)
+   * is masked for the duration of the update.  SAI/DMA (priority 0) never
+   * touch rx_rd.  re-check rx_count inside the CS to avoid uint16 underflow
+   * if the IRQ drained the ring between the outer check and the CS entry. */
+  {
+    static uint32_t s_rx_drift_check_ms        = 0U;
+    static uint32_t s_rx_drift_last_tx_frames  = 0U;
+    static uint8_t  s_rx_drift_high_streak     = 0U;
+
+    if (g_usb_audio.usb_streaming && now - s_rx_drift_check_ms >= 1000U) {
+      s_rx_drift_check_ms = now;
+      uint32_t tx_frames_this_sec = g_usb_audio.usb_tx_frames - s_rx_drift_last_tx_frames;
+      s_rx_drift_last_tx_frames   = g_usb_audio.usb_tx_frames;
+
+      if (tx_frames_this_sec >= 900U &&
+          g_usb_audio.rx_count > (16U * USB_AUDIO_BYTES_PER_FRAME)) {
+        if (++s_rx_drift_high_streak >= 2U) {
+          __set_BASEPRI(0x20U);
+          if (g_usb_audio.rx_count > USB_AUDIO_RX_CUSHION_BYTES) {
+            uint16_t excess =
+              (uint16_t)(g_usb_audio.rx_count - USB_AUDIO_RX_CUSHION_BYTES);
+            g_usb_audio.rx_rd =
+              (uint16_t)((g_usb_audio.rx_rd + excess) % USB_AUDIO_RING_SIZE);
+            g_usb_audio.rx_count = (uint16_t)USB_AUDIO_RX_CUSHION_BYTES;
+            dbg_rx_drift_corrections++;
+          }
+          __set_BASEPRI(0U);
+          s_rx_drift_high_streak = 0U;
+        }
+      } else {
+        s_rx_drift_high_streak = 0U;
+      }
+    }
+  }
+
+  /* ── E3. RX ring underflow drift correction ──────────────────────────────
+   * Mirror of E2 for the opposite drift direction: when the SAI PLL2 runs
+   * slightly slower than the USB host's reference, rx_count drains to zero
+   * and rx_underrun fires at ~1000 Hz indefinitely.
+   *
+   * Detection: rx_count < 2 packets (384 B) for 2 consecutive 1-second
+   *   windows while the USB host is actively receiving (usb_tx_frames ≥ 900/sec).
+   *   The 2-second streak avoids false triggers during normal startup or a
+   *   momentary main-loop stall.
+   *
+   * Correction: under BASEPRI = 0x20, zero-fill the first 12 packets of the
+   *   ring and reset rx_wr / rx_rd / rx_count to the same state as the
+   *   SetStreaming prefill.  The 2304-B silent cushion keeps rx_count above
+   *   the 192-B underrun threshold until the next WriteRX block arrives.
+   *
+   * Why reset to offset 0: the ring is nearly empty so there is nothing
+   * worth preserving; starting at 0 avoids any partial-overlap with stale
+   * data past the old rx_wr. */
+  {
+    static uint32_t s_rx_underdrift_check_ms     = 0U;
+    static uint32_t s_rx_underdrift_tx_frames    = 0U;
+    static uint8_t  s_rx_underdrift_low_streak   = 0U;
+
+    if (g_usb_audio.usb_streaming && now - s_rx_underdrift_check_ms >= 1000U) {
+      s_rx_underdrift_check_ms = now;
+      uint32_t tx_frames_this_sec = g_usb_audio.usb_tx_frames - s_rx_underdrift_tx_frames;
+      s_rx_underdrift_tx_frames   = g_usb_audio.usb_tx_frames;
+
+      if (tx_frames_this_sec >= 900U &&
+          g_usb_audio.rx_count < (2U * USB_AUDIO_BYTES_PER_FRAME)) {
+        if (++s_rx_underdrift_low_streak >= 2U) {
+          __set_BASEPRI(0x20U);
+          if (g_usb_audio.rx_count < (2U * USB_AUDIO_BYTES_PER_FRAME)) {
+            const uint16_t prefill = (uint16_t)USB_AUDIO_RX_CUSHION_BYTES;
+            memset(g_usb_audio.rx_ring, 0, prefill);
+            g_usb_audio.rx_wr    = prefill;
+            g_usb_audio.rx_rd    = 0U;
+            g_usb_audio.rx_count = prefill;
+            dbg_rx_underdrift_corrections++;
+          }
+          __set_BASEPRI(0U);
+          s_rx_underdrift_low_streak = 0U;
+        }
+      } else {
+        s_rx_underdrift_low_streak = 0U;
+      }
+    }
+  }
 }
 
 /* CSDR_ProcessAudioPending — public wrapper around csdr_process_audio_pending.
@@ -1186,6 +1338,7 @@ static void csdr_process_audio_pending(void)
 void CSDR_ProcessAudioPending(void)
 {
   csdr_process_audio_pending();
+  Flash_SaveTick(&g_flash);   /* saves queued by a full-screen page */
   /* PCA9555 keys (F1-F4/BAND/MODE/TUNE) are only refreshed by Input_Scan()
    * (INT-driven since 06-22).  Full-screen loops that pump here but never
    * scanned (TX Unlock, Terms, GPS cal) saw g_pca9555_raw frozen — the TX
@@ -1197,6 +1350,7 @@ void CSDR_ProcessAudioPending(void)
    * the same 100 ms cadence so hold-to-power-off works on those screens too. */
   static uint32_t s_pwr_poll_ms = 0U;
   uint32_t now = HAL_GetTick();
+  csdr_usb_ring_trim(now);
   if ((now - s_pwr_poll_ms) >= 100U) { s_pwr_poll_ms = now; PWR_Poll(); }
 }
 
@@ -1428,6 +1582,8 @@ static void csdr_on_mode_changed(SDR_Mode_t old_mode)
     }
 }
 
+static void csdr_zone_pump(void);
+
 /* Launch the full-screen FT8 monitor app (menu root ACTION "FT8").
  * The decoder tap only runs in DIGU/USB, so force DIGU first when needed —
  * same call sequence as a menu mode change.  The mode intentionally stays
@@ -1461,7 +1617,7 @@ static void csdr_ft8_app_launch(void)
    * otherwise drawn only once at boot — DIRTY_ALL repaints dynamic zones
    * only).  Repaint the frame + footer ruler; the caller's DIRTY_ALL then
    * restores the rest against the caches the app already invalidated. */
-  SDR_UI_DrawFrame(CSDR_AUDIO_SAMPLE_RATE, DSP_FFT_SIZE);
+  SDR_UI_DrawFrame(CSDR_AUDIO_SAMPLE_RATE, DSP_FFT_SIZE, csdr_zone_pump);
   SDR_UI_RedrawFooter();
 }
 
@@ -1520,8 +1676,10 @@ static void csdr_run_calibration(void)
     DSP_SetDCOffset(&g_dsp, g_sdr.dc_i_offset, g_sdr.dc_q_offset);
     DSP_SetFrequency(&g_dsp, CSDR_RxLoOffset(), CSDR_AUDIO_SAMPLE_RATE);
     if (g_sdr.si5351_ok) {
+      csdr_process_audio_pending();   /* I2C + 1 ms PLL wait, then a full redraw */
       SI5351_SetCorrection(&g_si5351, g_sdr.xtal_ppb);
       SI5351_SetQSDFrequency(&g_si5351, g_sdr.freq_hz + CSDR_RxLoOffset());
+      csdr_process_audio_pending();
     }
     csdr_save_settings();
 
@@ -1539,8 +1697,10 @@ static void csdr_run_calibration(void)
     DSP_SetIQCorr(&g_dsp, g_sdr.iq_gain, g_sdr.iq_phase);
     DSP_SetDCOffset(&g_dsp, g_sdr.dc_i_offset, g_sdr.dc_q_offset);
     if (g_sdr.si5351_ok) {
+      csdr_process_audio_pending();   /* I2C + 1 ms PLL wait, then a full redraw */
       SI5351_SetCorrection(&g_si5351, g_sdr.xtal_ppb);
       SI5351_SetQSDFrequency(&g_si5351, g_sdr.freq_hz + CSDR_RxLoOffset());
+      csdr_process_audio_pending();
     }
   }
 }
@@ -1890,106 +2050,7 @@ void CSDR_Loop(void)
       RuntimeDiag_UiRenderEnd();
     }
   }
-  /* ── E2. USB/SAI RX ring drift correction ────────────────────────────────
-   * The RX ring (SAI→USB host) fills slightly faster than the host consumes
-   * when the MCU PLL2 audio clock runs above the USB host's reference.
-   * At ±50 ppm mismatch: ~9.6 bytes/sec drift → ring reaches the 40-packet
-   * overrun threshold in ~12 minutes, causing sustained rx_overrun events.
-   *
-   * Detection: rx_count above 16 packets (3072 B) for 2 consecutive seconds
-   *   while the USB host is actively receiving (usb_tx_frames ≥ 900/sec).
-   * Correction: under BASEPRI = 0x20, advance rx_rd to discard the excess
-   *   and restore rx_count to 12 packets (2304 B).  The trigger is only met
-   *   near the top of the 1024-B sawtooth (just after a WriteRX), so the
-   *   target is a peak, not a mean: 12 packets leaves ≈ 1280 B (6.7 ms)
-   *   before the next WriteRX.  The former 8-packet target left 512 B
-   *   (2.7 ms), less than one worst-case UI render (4.4 ms measured).
-   * Penalty: ≥ 4 ms of audio trimmed, once every few minutes at +39 ppm.
-   *
-   * rx_rd is ordinarily owned by the USB OTG IRQ (ReadRXPacket).  Writing it
-   * here under BASEPRI = 0x20 is safe: that IRQ (priority 2, encoded 0x20)
-   * is masked for the duration of the update.  SAI/DMA (priority 0) never
-   * touch rx_rd.  re-check rx_count inside the CS to avoid uint16 underflow
-   * if the IRQ drained the ring between the outer check and the CS entry. */
-  {
-    static uint32_t s_rx_drift_check_ms        = 0U;
-    static uint32_t s_rx_drift_last_tx_frames  = 0U;
-    static uint8_t  s_rx_drift_high_streak     = 0U;
-
-    if (g_usb_audio.usb_streaming && now - s_rx_drift_check_ms >= 1000U) {
-      s_rx_drift_check_ms = now;
-      uint32_t tx_frames_this_sec = g_usb_audio.usb_tx_frames - s_rx_drift_last_tx_frames;
-      s_rx_drift_last_tx_frames   = g_usb_audio.usb_tx_frames;
-
-      if (tx_frames_this_sec >= 900U &&
-          g_usb_audio.rx_count > (16U * USB_AUDIO_BYTES_PER_FRAME)) {
-        if (++s_rx_drift_high_streak >= 2U) {
-          __set_BASEPRI(0x20U);
-          if (g_usb_audio.rx_count > (12U * USB_AUDIO_BYTES_PER_FRAME)) {
-            uint16_t excess =
-              (uint16_t)(g_usb_audio.rx_count - 12U * USB_AUDIO_BYTES_PER_FRAME);
-            g_usb_audio.rx_rd =
-              (uint16_t)((g_usb_audio.rx_rd + excess) % USB_AUDIO_RING_SIZE);
-            g_usb_audio.rx_count = (uint16_t)(12U * USB_AUDIO_BYTES_PER_FRAME);
-            dbg_rx_drift_corrections++;
-          }
-          __set_BASEPRI(0U);
-          s_rx_drift_high_streak = 0U;
-        }
-      } else {
-        s_rx_drift_high_streak = 0U;
-      }
-    }
-  }
-
-  /* ── E3. RX ring underflow drift correction ──────────────────────────────
-   * Mirror of E2 for the opposite drift direction: when the SAI PLL2 runs
-   * slightly slower than the USB host's reference, rx_count drains to zero
-   * and rx_underrun fires at ~1000 Hz indefinitely.
-   *
-   * Detection: rx_count < 2 packets (384 B) for 2 consecutive 1-second
-   *   windows while the USB host is actively receiving (usb_tx_frames ≥ 900/sec).
-   *   The 2-second streak avoids false triggers during normal startup or a
-   *   momentary main-loop stall.
-   *
-   * Correction: under BASEPRI = 0x20, zero-fill the first 8 packets of the
-   *   ring and reset rx_wr / rx_rd / rx_count to the same state as the
-   *   SetStreaming prefill.  The 1536-B silent cushion keeps rx_count above
-   *   the 192-B underrun threshold until the next WriteRX block arrives.
-   *
-   * Why reset to offset 0: the ring is nearly empty so there is nothing
-   * worth preserving; starting at 0 avoids any partial-overlap with stale
-   * data past the old rx_wr. */
-  {
-    static uint32_t s_rx_underdrift_check_ms     = 0U;
-    static uint32_t s_rx_underdrift_tx_frames    = 0U;
-    static uint8_t  s_rx_underdrift_low_streak   = 0U;
-
-    if (g_usb_audio.usb_streaming && now - s_rx_underdrift_check_ms >= 1000U) {
-      s_rx_underdrift_check_ms = now;
-      uint32_t tx_frames_this_sec = g_usb_audio.usb_tx_frames - s_rx_underdrift_tx_frames;
-      s_rx_underdrift_tx_frames   = g_usb_audio.usb_tx_frames;
-
-      if (tx_frames_this_sec >= 900U &&
-          g_usb_audio.rx_count < (2U * USB_AUDIO_BYTES_PER_FRAME)) {
-        if (++s_rx_underdrift_low_streak >= 2U) {
-          __set_BASEPRI(0x20U);
-          if (g_usb_audio.rx_count < (2U * USB_AUDIO_BYTES_PER_FRAME)) {
-            const uint16_t prefill = (uint16_t)(8U * USB_AUDIO_BYTES_PER_FRAME);
-            memset(g_usb_audio.rx_ring, 0, prefill);
-            g_usb_audio.rx_wr    = prefill;
-            g_usb_audio.rx_rd    = 0U;
-            g_usb_audio.rx_count = prefill;
-            dbg_rx_underdrift_corrections++;
-          }
-          __set_BASEPRI(0U);
-          s_rx_underdrift_low_streak = 0U;
-        }
-      } else {
-        s_rx_underdrift_low_streak = 0U;
-      }
-    }
-  }
+  csdr_usb_ring_trim(now);   /* E1..E3 */
 
   RuntimeDiag_ServiceSlow(now);
   RuntimeDiag_WatchdogRefreshIfHealthy(now);
@@ -2088,8 +2149,7 @@ void CSDR_Loop(void)
       csdr_save_settings();
     }
     /* ATU solution memory: same 3 s debounce.  ATU_MemFlush refuses while
-     * transmitting or tuning (its sector erase blocks tens to hundreds of ms),
-     * so keep the tick armed until it actually lands. */
+     * transmitting or tuning, so keep the tick armed until it is queued. */
     if (s_atu_save_tick && (now - s_atu_save_tick) >= 3000U) {
       ATU_MemFlush();
       if (!ATU_MemDirty()) s_atu_save_tick = 0U;
@@ -2248,10 +2308,21 @@ void CSDR_CDC_ResetCAT(void)
  *  HAL Callbacks
  *  (ghi đè weak symbols từ HAL – không conflict với CubeMX)
  * ══════════════════════════════════════════════════════════ */
+/* Time until the TX DMA starts to play this half; ideal = 5333 µs. */
+static uint32_t csdr_tx_due_us(uint8_t half)
+{
+  const uint32_t n = CSDR_AUDIO_BUF_TOTAL * 2U;   /* words in the ring */
+  uint32_t pos = n - __HAL_DMA_GET_COUNTER(hsai_BlockA1.hdmatx);
+  uint32_t due = ((uint32_t)half * n / 2U + n - pos) % n;
+  return due / 2U * 125U / 6U;                    /* 2 words per 48 kHz sample */
+}
+
 void HAL_SAI_RxHalfCpltCallback(SAI_HandleTypeDef *h)
 {
   if (h->Instance == SAI1_Block_B) {
     s_rx_ready_seq[0] = RuntimeDiag_RxHalfIsr(0U);
+    s_rx_last_half = 0U;
+    g_audio_diag.tx_due_us = csdr_tx_due_us(0U);
     dbg_cb_half_count++;
     /* USB_Audio_WriteRX is intentionally NOT called here.
      * Calling USB functions from a DMA ISR starves the USB OTG IRQ when the
@@ -2264,6 +2335,8 @@ void HAL_SAI_RxCpltCallback(SAI_HandleTypeDef *h)
 {
   if (h->Instance == SAI1_Block_B) {
     s_rx_ready_seq[1] = RuntimeDiag_RxHalfIsr(1U);
+    s_rx_last_half = 1U;
+    g_audio_diag.tx_due_us = csdr_tx_due_us(1U);
     dbg_cb_full_count++;
     /* USB_Audio_WriteRX moved to CSDR_Loop – see HAL_SAI_RxHalfCpltCallback. */
   }
@@ -2288,19 +2361,9 @@ void HAL_SAI_ErrorCallback(SAI_HandleTypeDef *h)
   (void)h;
   dbg_sai_error_cnt++;
   RuntimeDiag_SetFault(FAULT_CODEC);
-  /* Stop both blocks */
-  HAL_SAI_DMAStop(&hsai_BlockA1);   /* TX master first */
-  HAL_SAI_DMAStop(&hsai_BlockB1);   /* then RX slave  */
-  /* Restart TX master first – it generates BCLK/LRCK for the slave */
-  RuntimeDiag_TxHalfFilled(0U);
-  RuntimeDiag_TxHalfFilled(1U);
-  HAL_SAI_Transmit_DMA(&hsai_BlockA1, (uint8_t*)s_tx_buf,
-      CSDR_AUDIO_BUF_TOTAL * 2U);
-  /* Small wait for BCLK/LRCK to stabilise (~10 µs @ 480 MHz) */
-  for (volatile uint32_t i = 0U; i < 4800U; i++) { __NOP(); }
-  /* Then restart RX slave */
-  dbg_sai_init_ret = HAL_SAI_Receive_DMA(&hsai_BlockB1, (uint8_t*)s_rx_buf,
-      CSDR_AUDIO_BUF_TOTAL * 2U);
+  /* Restarting here failed (DMA stream still locked by its own abort interrupt)
+   * and left the radio silent until the next power cycle. */
+  s_sai_restart_req = true;
 }
 
 void HAL_SPI_TxCpltCallback(SPI_HandleTypeDef *h)
@@ -2571,6 +2634,51 @@ static void csdr_apply_zoom(uint8_t z)
   csdr_marker_clamp_span();
 }
 
+/* After a blocking full-screen page: swallow every key that is still held and
+ * any encoder residue.  Without this the F4 that closed Calibration or Terms
+ * was seen as a new press here and started an SWR scan, i.e. a transmission. */
+static void csdr_input_flush(void)
+{
+  Key_t *const all[] = { &k_menu, &k_f1, &k_f2, &k_f3, &k_f4,
+                         &k_band, &k_mode, &k_ptt, &k_tune };
+  for (uint8_t i = 0U; i < (uint8_t)(sizeof all / sizeof all[0]); i++)
+    Key_Sync(all[i]);
+  (void)Encoder_GetDelta(&g_encoder);
+  (void)Encoder_GetButton(&g_encoder);
+  (void)Encoder_GetLongPress(&g_encoder);
+}
+
+/* Run an ACTION menu item (ENC button and F3).  Closes the menu first. */
+static void csdr_run_menu_action(const char *name)
+{
+  Menu_Toggle(&g_menu);
+  if (strcmp(name, "Calibration") == 0) {
+    csdr_run_calibration();
+  } else if (strcmp(name, "SWR Scan") == 0) {
+    csdr_marker_recenter();  /* scan retunes + restores LO to freq_hz */
+    SWR_Scan_Run();
+  } else if (strcmp(name, "FT8") == 0) {
+    csdr_ft8_app_launch();
+  } else if (strcmp(name, "Tune Now") == 0) {
+    /* Keys a low-power carrier itself and runs asynchronously —
+     * ATU_Poll drives it, the result lands via ATU_PollResult. */
+    if (ATU_StartTune())
+      SDR_UI_DrawCWText("ATU TUNING...");
+    else
+      SDR_UI_DrawCWText("ATU: NEED PA + TUNER ON");
+  } else if (strcmp(name, "Clear ATU Memory") == 0) {
+    ATU_MemClear();
+    s_atu_save_tick = HAL_GetTick();   /* debounced flush */
+    SDR_UI_DrawCWText("ATU MEMORY CLEARED");
+  } else if (strcmp(name, "Factory Reset") == 0) {
+    csdr_factory_reset();
+  } else if (strcmp(name, "Terms & Disclaimer") == 0) {
+    Terms_ShowDisclaimer();
+  }
+  csdr_input_flush();
+  g_sdr.display_dirty |= DIRTY_ALL;
+}
+
 static void csdr_handle_encoder(void)
 {
   /* PA Current Monitor owns the encoder: rotate = DRIVER/ALL or the selected
@@ -2644,33 +2752,7 @@ static void csdr_handle_encoder(void)
       /* Check if selected item is ACTION type (Calibration or SWR Scan) */
       { MenuItem_t *_cur = Menu_CurrentItem(&g_menu);
       if (_cur && _cur->type == MENU_TYPE_ACTION) {
-        const char *name = _cur->label;
-        Menu_Toggle(&g_menu);
-        g_sdr.display_dirty |= DIRTY_ALL;
-        if (strcmp(name, "Calibration") == 0) {
-          csdr_run_calibration();
-        } else if (strcmp(name, "SWR Scan") == 0) {
-          csdr_marker_recenter();  /* scan retunes + restores LO to freq_hz */
-          SWR_Scan_Run();
-        } else if (strcmp(name, "FT8") == 0) {
-          csdr_ft8_app_launch();
-        } else if (strcmp(name, "Tune Now") == 0) {
-          /* Keys a low-power carrier itself and runs asynchronously —
-           * ATU_Poll drives it, the result lands via ATU_PollResult. */
-          if (ATU_StartTune())
-            SDR_UI_DrawCWText("ATU TUNING...");
-          else
-            SDR_UI_DrawCWText("ATU: NEED PA + TUNER ON");
-        } else if (strcmp(name, "Clear ATU Memory") == 0) {
-          ATU_MemClear();
-          s_atu_save_tick = HAL_GetTick();   /* debounced flush */
-          SDR_UI_DrawCWText("ATU MEMORY CLEARED");
-        } else if (strcmp(name, "Factory Reset") == 0) {
-          csdr_factory_reset();
-        } else if (strcmp(name, "Terms & Disclaimer") == 0) {
-          Terms_ShowDisclaimer();
-        }
-        g_sdr.display_dirty |= DIRTY_ALL;
+        csdr_run_menu_action(_cur->label);
       } else {
         Menu_Select(&g_menu);
       }
@@ -2865,9 +2947,7 @@ static void csdr_handle_keys(void)
         g_sdr.display_dirty |= DIRTY_ALL;
         /* Swallow every key still held from the gesture so nothing fires on
          * release (F1/F2 volume, etc.). */
-        Key_Sync(&k_menu); Key_Sync(&k_f1);   Key_Sync(&k_f2); Key_Sync(&k_f3);
-        Key_Sync(&k_f4);   Key_Sync(&k_band); Key_Sync(&k_mode);
-        Key_Sync(&k_ptt);  Key_Sync(&k_tune);
+        csdr_input_flush();
       }
       return;   /* consume: no normal key handling while the chord is held */
     }
@@ -3039,33 +3119,7 @@ static void csdr_handle_keys(void)
       if (Menu_IsOpen(&g_menu)) {
         MenuItem_t *_cur2 = Menu_CurrentItem(&g_menu);
         if (_cur2 && _cur2->type == MENU_TYPE_ACTION) {
-          const char *name = _cur2->label;
-          Menu_Toggle(&g_menu);
-          g_sdr.display_dirty |= DIRTY_ALL;
-          if (strcmp(name, "Calibration") == 0) {
-            csdr_run_calibration();
-          } else if (strcmp(name, "SWR Scan") == 0) {
-            csdr_marker_recenter();  /* scan retunes + restores LO to freq_hz */
-            SWR_Scan_Run();
-          } else if (strcmp(name, "FT8") == 0) {
-            csdr_ft8_app_launch();
-          } else if (strcmp(name, "Tune Now") == 0) {
-            /* Keys a low-power carrier itself and runs asynchronously —
-             * ATU_Poll drives it, the result lands via ATU_PollResult. */
-            if (ATU_StartTune())
-              SDR_UI_DrawCWText("ATU TUNING...");
-            else
-              SDR_UI_DrawCWText("ATU: NEED PA + TUNER ON");
-          } else if (strcmp(name, "Clear ATU Memory") == 0) {
-            ATU_MemClear();
-            s_atu_save_tick = HAL_GetTick();   /* debounced flush */
-            SDR_UI_DrawCWText("ATU MEMORY CLEARED");
-          } else if (strcmp(name, "Factory Reset") == 0) {
-            csdr_factory_reset();
-          } else if (strcmp(name, "Terms & Disclaimer") == 0) {
-            Terms_ShowDisclaimer();
-          }
-          g_sdr.display_dirty |= DIRTY_ALL;
+          csdr_run_menu_action(_cur2->label);
         } else {
           Menu_Confirm(&g_menu);
         }
@@ -3105,6 +3159,7 @@ static void csdr_handle_keys(void)
     } else {
       csdr_marker_recenter();  /* scan retunes + restores LO to freq_hz */
       SWR_Scan_Run();
+      csdr_input_flush();
       g_sdr.display_dirty |= DIRTY_ALL;
     }
   }
@@ -3258,6 +3313,14 @@ static void csdr_update_waterfall(void)
   RuntimeDiag_UiSectionEnd(RUNTIME_DIAG_UI_WATERFALL);
 }
 
+/* Between two zones of a redraw: a full repaint takes longer than one audio
+ * block.  LCD_Wait first, so no strip DMA is in flight during the DSP. */
+static void csdr_zone_pump(void)
+{
+  LCD_Wait();
+  csdr_process_audio_pending();
+}
+
 static void csdr_refresh_display(void)
 {
   bool menu_open = Menu_IsOpen(&g_menu);
@@ -3316,19 +3379,23 @@ static void csdr_refresh_display(void)
         RuntimeDiag_UiSectionBegin(RUNTIME_DIAG_UI_VOLUME_MODE);
         SDR_UI_DrawHeader(&ui);
         RuntimeDiag_UiSectionEnd(RUNTIME_DIAG_UI_VOLUME_MODE);
+        csdr_zone_pump();
       }
       if (dirty & DIRTY_VFO) {
         SDR_UI_SetFooterFreq((uint32_t)((int32_t)g_sdr.freq_hz - g_sdr.marker_offset_hz),
                          (uint32_t)g_sdr.step);  /* footer ruler follows the LO center */
         SDR_UI_DrawVFO(&ui);
+        csdr_zone_pump();
       }
       if (dirty & DIRTY_SBR) {
         SDR_UI_DrawSidebarRight(&ui);
+        csdr_zone_pump();
       }
       /* SBL is cache-gated (no-op when unchanged); needed after the
        * full-screen menu closes mid-TX, which invalidated that cache. */
       if (dirty & DIRTY_SBL) {
         SDR_UI_DrawSidebarLeft(&ui);
+        csdr_zone_pump();
       }
     } else {
       /* RX: redraw only zones flagged dirty */
@@ -3336,6 +3403,7 @@ static void csdr_refresh_display(void)
         RuntimeDiag_UiSectionBegin(RUNTIME_DIAG_UI_STATUS_BAR);
         SDR_UI_DrawHeader(&ui);
         RuntimeDiag_UiSectionEnd(RUNTIME_DIAG_UI_STATUS_BAR);
+        csdr_zone_pump();
       }
       if (dirty & DIRTY_VFO) {
         RuntimeDiag_UiSectionBegin(RUNTIME_DIAG_UI_STATUS_BAR);
@@ -3343,21 +3411,25 @@ static void csdr_refresh_display(void)
                          (uint32_t)g_sdr.step);  /* footer ruler follows the LO center */
         SDR_UI_DrawVFO(&ui);
         RuntimeDiag_UiSectionEnd(RUNTIME_DIAG_UI_STATUS_BAR);
+        csdr_zone_pump();
       }
       if (dirty & DIRTY_MTR) {
         RuntimeDiag_UiSectionBegin(RUNTIME_DIAG_UI_STATUS_BAR);
         SDR_UI_DrawMeter(&ui);
         RuntimeDiag_UiSectionEnd(RUNTIME_DIAG_UI_STATUS_BAR);
+        csdr_zone_pump();
       }
       if (dirty & DIRTY_SBL) {
         RuntimeDiag_UiSectionBegin(RUNTIME_DIAG_UI_STATUS_BAR);
         SDR_UI_DrawSidebarLeft(&ui);
         RuntimeDiag_UiSectionEnd(RUNTIME_DIAG_UI_STATUS_BAR);
+        csdr_zone_pump();
       }
       if (dirty & DIRTY_SBR) {
         RuntimeDiag_UiSectionBegin(RUNTIME_DIAG_UI_STATUS_BAR);
         SDR_UI_DrawSidebarRight(&ui);
         RuntimeDiag_UiSectionEnd(RUNTIME_DIAG_UI_STATUS_BAR);
+        csdr_zone_pump();
       }
     }
   } else if (menu_open && !BandSel_IsOpen() && !ModeSel_IsOpen()) {
@@ -4033,39 +4105,15 @@ static void     cat_set_att(uint8_t lv)
   g_sdr.display_dirty |= DIRTY_HDR;
 }
 
-/* Immediate volume apply — WM8731 LHPVOL updated via SAI stop/write/restart.
- * (History: "WM8731 NACKs all I2C while MCLK is active" was seen on the
- * breadboard prototype and was I2C noise, not the codec — on the PCB the
- * codec accepts writes with SAI running, e.g. WM8731_SetInputSource at every
- * T/R transition.  The proven stop/write/restart is kept here because the
- * full WM8731_Init it uses must not race the running DAC; audit 12-09 F-11.)
- * Matches main-branch architecture: hardware LHPVOL controls volume, no rx_volume_scale.
- * Deferred during TX: stopping SAI here would drop the SAI1 Block A1 TX feed
- * (which also drives the QSE mixer during TX, see csdr_apply_tx) for the
- * ~15 ms stop/write/restart gap, and WM8731_Init() would reset ANALOG_PATH
- * (input source) mid-transmission.  cat_vol_dirty stays set so CSDR_Loop's
- * consumer (gated on !tx_mode) re-tries this on every 10 ms CAT tick and
- * applies it the instant TX ends. */
-static void csdr_apply_volume(uint8_t vol)
+/* Fallback for csdr_apply_volume: stop the SAI, re-init the codec, restart.
+ * Costs ~39 ms without audio (measured), so only used when the codec does not
+ * acknowledge a plain register write. */
+static void csdr_codec_reinit(uint8_t wm_vol)
 {
-  if (vol > 100U) vol = 100U;
-  g_sdr.volume = vol;
-  if (g_sdr.tx_mode) { g_sdr.cat_vol_dirty = true; return; }
-  g_sdr.cat_vol_dirty = false;
-
-  /* Soft-mute DSP immediately so SAI TX is silent during the stop/start gap */
   g_dsp.rx_volume_scale = 0.0f;
-
-  /* Stop SAI — DAC quiet while WM8731_Init rewrites every register */
-  HAL_SAI_DMAStop(&hsai_BlockA1);
-  HAL_SAI_DMAStop(&hsai_BlockB1);
+  csdr_sai_stop();
   HAL_Delay(5U);
 
-  /* Full WM8731_Init (not just SetVolume) — ensures BYPASS=0 / DACSEL=1 are
-   * restored after SAI restart in case WM8731 reset its ANALOG_PATH register
-   * when MCLK was re-applied.  Volume is embedded in the config struct. */
-  uint8_t wm_vol = (vol == 0U) ? 0x2FU
-                                : (uint8_t)(90U + ((uint16_t)vol * 31U / 100U));
   { WM8731_Config_t wm_v = {
       .hi2c = &hi2c1, .i2c_addr = WM8731_I2C_ADDR,
       .sample_rate = CSDR_AUDIO_SAMPLE_RATE,
@@ -4074,17 +4122,52 @@ static void csdr_apply_volume(uint8_t vol)
     WM8731_Init(&wm_v);
   }
 
-  /* Restart SAI — TX master first, RX slave after */
-  RuntimeDiag_TxHalfFilled(0U);
-  RuntimeDiag_TxHalfFilled(1U);
-  HAL_SAI_Transmit_DMA(&hsai_BlockA1, (uint8_t*)s_tx_buf,
-      CSDR_AUDIO_BUF_TOTAL * 2U);
-  HAL_Delay(10U);
-  HAL_SAI_Receive_DMA(&hsai_BlockB1, (uint8_t*)s_rx_buf,
-      CSDR_AUDIO_BUF_TOTAL * 2U);
+  if (csdr_sai_start() != HAL_OK) s_sai_restart_req = true;
+}
+
+/* PE2 MCLK, PE5 BCLK, PE6 SD_A: parked low as GPIOs for one codec write.  The
+ * SAI and its DMA keep counting, so the audio blocks and the USB rings do not
+ * notice; the codec misses ~4 samples.  PE4 (LRCK) must keep running: block B
+ * takes its frame sync from that pin and stops with a sync error without it. */
+#define SAI_PINS_MODER_MSK  (GPIO_MODER_MODE2 | GPIO_MODER_MODE5 | GPIO_MODER_MODE6)
+#define SAI_PINS_MODER_OUT  (GPIO_MODER_MODE2_0 | GPIO_MODER_MODE5_0 | GPIO_MODER_MODE6_0)
+void WM8731_QuietSai(bool quiet)
+{
+  static uint32_t s_moder = 0U;
+  if (quiet) {
+    s_moder = GPIOE->MODER & SAI_PINS_MODER_MSK;
+    GPIOE->BSRR = (uint32_t)(GPIO_PIN_2 | GPIO_PIN_5 | GPIO_PIN_6) << 16U;
+    MODIFY_REG(GPIOE->MODER, SAI_PINS_MODER_MSK, SAI_PINS_MODER_OUT);
+  } else {
+    MODIFY_REG(GPIOE->MODER, SAI_PINS_MODER_MSK, s_moder);
+  }
+}
+
+static volatile uint32_t dbg_vol_reinit_cnt = 0U;   /* volume writes that needed the fallback */
+
+/* Volume = WM8731 headphone level (LHPOUT); the level sent to the PC does not
+ * change.  One register write with the SAI kept running (WM8731_WriteReg quiets
+ * its pins for ~76 µs): stopping the SAI here cost 39 ms of audio and ~31 USB
+ * packets per step.  The stop/re-init/restart path is the last resort.
+ * Deferred during TX: that path would drop the QSE feed and reset the codec
+ * input.  cat_vol_dirty stays set and CSDR_Loop retries when TX ends. */
+static void csdr_apply_volume(uint8_t vol)
+{
+  if (vol > 100U) vol = 100U;
+  g_sdr.volume = vol;
+  if (g_sdr.tx_mode) { g_sdr.cat_vol_dirty = true; return; }
+  g_sdr.cat_vol_dirty = false;
+
+  uint8_t wm_vol = (vol == 0U) ? 0x2FU
+                                : (uint8_t)(90U + ((uint16_t)vol * 31U / 100U));
+  if (WM8731_SetVolume(&hi2c1, WM8731_I2C_ADDR, wm_vol, wm_vol) != HAL_OK) {
+    dbg_vol_reinit_cnt++;
+    csdr_codec_reinit(wm_vol);
+  }
 
   /* Restore DSP scale: 1.0 for vol>0 (LHPVOL handles attenuation), 0 for mute */
-  g_dsp.rx_volume_scale = (vol == 0U) ? 0.0f : 1.0f;
+  if (!s_rx_drain_pending)   /* still muted after TX: csdr_finish_rx_hw restores it */
+    g_dsp.rx_volume_scale = (vol == 0U) ? 0.0f : 1.0f;
 
   g_sdr.display_dirty |= DIRTY_SBL;
 }

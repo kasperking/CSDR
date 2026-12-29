@@ -213,6 +213,7 @@ static void row_text(uint16_t y, uint16_t h, const char *s, uint16_t fg)
     if (s != NULL && s[0] != '\0' && fr >= t0 && fr < t0 + UL_TXT_H)
       (void)LCD_LineText(ln, UL_X, fr - t0, s, UL_FONT, fg, UL_BG);
     push_ln((uint16_t)(y + fr));
+    if ((fr & 15U) == 15U) CSDR_ProcessAudioPending();   /* a full page takes ~10 ms */
   }
 }
 
@@ -317,6 +318,8 @@ static lic_result_t license_check(uint32_t seq, void (*yield)(void))
   TxUnlockLicense_t lic;
   _Static_assert(sizeof(TxUnlockLicense_t) == 96U, "license layout = txul_sign.py");
   _Static_assert(sizeof(TXUL_LIC_DOMAIN) - 1U == 16U, "domain is 16 bytes");
+  /* W25Q_Read does not wait: let a background save finish first (yield ticks it). */
+  while (yield != NULL && Flash_SaveBusy()) yield();
   if (s_dev == NULL || !s_dev->present
       || W25Q_Read(s_dev, FLASH_ADDR_TX_LICENSE, (uint8_t *)&lic, sizeof lic) != HAL_OK
       || lic.magic != TXUL_LIC_MAGIC)

@@ -246,7 +246,8 @@ void SDR_UI_SetOverlayActive(bool on);
 bool SDR_UI_IsOverlayActive(void);
 
 /* One-time skeleton + footer; call before any zone draws */
-void SDR_UI_DrawFrame(uint32_t sample_rate, uint16_t fft_bins);
+void SDR_UI_DrawFrame(uint32_t sample_rate, uint16_t fft_bins,
+                      void (*yield)(void));
 
 /* Spectrum zoom (display-only, no DSP change).  Redraws footer immediately. */
 void    SDR_UI_SetSpecZoom(uint8_t zoom);
