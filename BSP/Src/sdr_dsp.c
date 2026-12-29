@@ -1793,6 +1793,19 @@ void DSP_ProcessTX(DSP_State_t *dsp, int32_t *iq_out, uint32_t len)
   uint16_t tx_avail = g_usb_audio.tx_count;
   __enable_irq();
 
+  /* USB source: wait for a cushion before reading (see USB_AUDIO_TX_PRIME_BYTES).
+   * Until then this block is silence and the ring keeps filling.  The block that
+   * runs dry still plays what is left, then the ring primes again. */
+  if (dsp->mic_buf == NULL) {
+    if (!g_usb_audio.tx_primed) {
+      if (tx_avail >= USB_AUDIO_TX_PRIME_BYTES) g_usb_audio.tx_primed = true;
+      else tx_avail = 0U;
+    } else if (tx_avail < len * 4U) {
+      g_usb_audio.tx_primed = false;
+      if (g_usb_audio.tx_streaming) g_usb_audio.tx_underrun++;
+    }
+  }
+
   /* Each USB stereo frame = int16 L + int16 R = 4 bytes.  DSP uses L only. */
   uint16_t samples_avail = tx_avail / 4U;
   if (samples_avail > (uint16_t)len) { samples_avail = (uint16_t)len; }

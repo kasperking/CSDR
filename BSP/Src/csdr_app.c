@@ -224,7 +224,6 @@ static volatile uint8_t  dbg_ui_load_high   = 0U; /* 1 = system load too high fo
 static volatile uint32_t dbg_spec_skip_count = 0U; /* spectrum frames suppressed by overload-hysteresis */
 
 /* USB/SAI drift mitigation */
-static volatile uint32_t dbg_drift_corrections       = 0U; /* TX ring resets applied for chronic underrun */
 static volatile uint32_t dbg_rx_drift_corrections    = 0U; /* RX ring trims applied for chronic overrun drift */
 static volatile uint32_t dbg_rx_underdrift_corrections = 0U; /* RX ring refills applied for chronic underflow drift */
 
@@ -1103,8 +1102,12 @@ static void csdr_process_audio_pending(void)
     } else {
       DSP_Process(&g_dsp, s_rx_buf, s_tx_buf, CSDR_AUDIO_BLOCK_SIZE);
     }
-    if (g_usb_audio.rx_streaming && !g_sdr.usb_iq_stream && !g_sdr.tx_mode && g_sdr.usb_mode != 0U)
-      USB_Audio_WriteRX(&g_usb_audio, s_tx_buf, CSDR_AUDIO_BLOCK_SIZE);
+    /* TX: s_tx_buf holds the modulator output, so send silence instead.  The
+     * host keeps reading 1 packet/ms; skipping the write drained the ring and
+     * counted ~1000 rx_underrun/s, and RX then resumed with no cushion. */
+    if (g_usb_audio.rx_streaming && !g_sdr.usb_iq_stream && g_sdr.usb_mode != 0U)
+      USB_Audio_WriteRX(&g_usb_audio, g_sdr.tx_mode ? NULL : s_tx_buf,
+                         CSDR_AUDIO_BLOCK_SIZE);
     RuntimeDiag_AudioBlockEnd();
     dbg_dsp_process_cnt++;
     /* Force 1kHz test tone directly into TX buffer when dbg_force_tone=1.
@@ -1155,9 +1158,9 @@ static void csdr_process_audio_pending(void)
       DSP_Process(&g_dsp, s_rx_buf + CSDR_AUDIO_BLOCK_SIZE*2,
                    s_tx_buf + CSDR_AUDIO_BLOCK_SIZE*2, CSDR_AUDIO_BLOCK_SIZE);
     }
-    if (g_usb_audio.rx_streaming && !g_sdr.usb_iq_stream && !g_sdr.tx_mode && g_sdr.usb_mode != 0U)
+    if (g_usb_audio.rx_streaming && !g_sdr.usb_iq_stream && g_sdr.usb_mode != 0U)
       USB_Audio_WriteRX(&g_usb_audio,
-                         s_tx_buf + CSDR_AUDIO_BLOCK_SIZE*2,
+                         g_sdr.tx_mode ? NULL : (s_tx_buf + CSDR_AUDIO_BLOCK_SIZE*2),
                          CSDR_AUDIO_BLOCK_SIZE);
     RuntimeDiag_AudioBlockEnd();
     /* s_tx_buf pong: byte offset 2048, size 2048 — 32-byte aligned ✓ */
@@ -1887,62 +1890,21 @@ void CSDR_Loop(void)
       RuntimeDiag_UiRenderEnd();
     }
   }
-  /* ── D. USB/SAI clock drift mitigation ───────────────────────────────────
-   * USB ISO delivers 1 packet/ms from the host 48 MHz PLL; SAI DMA consumes
-   * samples from the MCO/PLL2 audio clock.  Small frequency differences
-   * accumulate over minutes, pushing the TX ring toward chronic underrun.
-   *
-   * Detection: once per second, check whether USB is actively delivering
-   * (usb_rx_frames ≥ 900) while the TX ring is consistently near-empty
-   * (< 1 packet).  Three consecutive seconds of this pattern indicates
-   * structural drift rather than a burst starve.
-   *
-   * Correction: reset tx_rd = tx_wr (ring appears empty) so the next USB
-   * OUT packets fill a clean ring.  Penalty: ≤4 ms of DAC silence, which
-   * is identical to the silence already produced by the underrun path.
-   * After correction, the ring stabilises at its natural fill level.
-   *
-   * Uses BASEPRI = 0x20 (same as the TX-ring drain above) to protect
-   * tx_count + tx_rd from USB_Audio_WriteTX running in USB IRQ. */
-  {
-    static uint32_t s_drift_check_ms        = 0U;
-    static uint32_t s_drift_last_rx_frames  = 0U;
-    static uint8_t  s_drift_underrun_streak = 0U;
-
-    if (g_usb_audio.usb_streaming && now - s_drift_check_ms >= 1000U) {
-      s_drift_check_ms = now;
-      uint32_t rx_frames_this_sec = g_usb_audio.usb_rx_frames - s_drift_last_rx_frames;
-      s_drift_last_rx_frames      = g_usb_audio.usb_rx_frames;
-
-      if (rx_frames_this_sec >= 900U &&
-          g_usb_audio.tx_count < USB_AUDIO_BYTES_PER_FRAME) {
-        if (++s_drift_underrun_streak >= 3U) {
-          __set_BASEPRI(0x20U);
-          g_usb_audio.tx_rd    = g_usb_audio.tx_wr;
-          g_usb_audio.tx_count = 0U;
-          __set_BASEPRI(0U);
-          dbg_drift_corrections++;
-          s_drift_underrun_streak = 0U;
-        }
-      } else {
-        s_drift_underrun_streak = 0U;
-      }
-    }
-  }
-
   /* ── E2. USB/SAI RX ring drift correction ────────────────────────────────
    * The RX ring (SAI→USB host) fills slightly faster than the host consumes
    * when the MCU PLL2 audio clock runs above the USB host's reference.
    * At ±50 ppm mismatch: ~9.6 bytes/sec drift → ring reaches the 40-packet
    * overrun threshold in ~12 minutes, causing sustained rx_overrun events.
    *
-   * Detection: rx_count above 12 packets (2304 B) for 2 consecutive seconds
+   * Detection: rx_count above 16 packets (3072 B) for 2 consecutive seconds
    *   while the USB host is actively receiving (usb_tx_frames ≥ 900/sec).
    * Correction: under BASEPRI = 0x20, advance rx_rd to discard the excess
-   *   and restore rx_count to 8 packets (1536 B).  Eight packets keeps the
-   *   ring minimum (≈ 512 B before each WriteRX) above the 192-B underrun
-   *   threshold, preventing the systematic ~166 Hz underrun pattern.
-   * Penalty: < 0.8 ms of IQ data trimmed — imperceptible to SDR software.
+   *   and restore rx_count to 12 packets (2304 B).  The trigger is only met
+   *   near the top of the 1024-B sawtooth (just after a WriteRX), so the
+   *   target is a peak, not a mean: 12 packets leaves ≈ 1280 B (6.7 ms)
+   *   before the next WriteRX.  The former 8-packet target left 512 B
+   *   (2.7 ms), less than one worst-case UI render (4.4 ms measured).
+   * Penalty: ≥ 4 ms of audio trimmed, once every few minutes at +39 ppm.
    *
    * rx_rd is ordinarily owned by the USB OTG IRQ (ReadRXPacket).  Writing it
    * here under BASEPRI = 0x20 is safe: that IRQ (priority 2, encoded 0x20)
@@ -1960,15 +1922,15 @@ void CSDR_Loop(void)
       s_rx_drift_last_tx_frames   = g_usb_audio.usb_tx_frames;
 
       if (tx_frames_this_sec >= 900U &&
-          g_usb_audio.rx_count > (12U * USB_AUDIO_BYTES_PER_FRAME)) {
+          g_usb_audio.rx_count > (16U * USB_AUDIO_BYTES_PER_FRAME)) {
         if (++s_rx_drift_high_streak >= 2U) {
           __set_BASEPRI(0x20U);
-          if (g_usb_audio.rx_count > (8U * USB_AUDIO_BYTES_PER_FRAME)) {
+          if (g_usb_audio.rx_count > (12U * USB_AUDIO_BYTES_PER_FRAME)) {
             uint16_t excess =
-              (uint16_t)(g_usb_audio.rx_count - 8U * USB_AUDIO_BYTES_PER_FRAME);
+              (uint16_t)(g_usb_audio.rx_count - 12U * USB_AUDIO_BYTES_PER_FRAME);
             g_usb_audio.rx_rd =
               (uint16_t)((g_usb_audio.rx_rd + excess) % USB_AUDIO_RING_SIZE);
-            g_usb_audio.rx_count = (uint16_t)(8U * USB_AUDIO_BYTES_PER_FRAME);
+            g_usb_audio.rx_count = (uint16_t)(12U * USB_AUDIO_BYTES_PER_FRAME);
             dbg_rx_drift_corrections++;
           }
           __set_BASEPRI(0U);
@@ -2137,6 +2099,7 @@ void CSDR_Loop(void)
      * causing every subsequent USB OUT packet to hit the overrun path.
      * BASEPRI = 0x20: masks USB OTG IRQ (priority 2 → 0x20) that writes
      * tx_wr via USB_Audio_WriteTX; SAI/DMA (priority 0) unmasked. */
+    if (!g_sdr.tx_mode) g_usb_audio.tx_primed = false;   /* next key-down primes afresh */
     if (!g_sdr.tx_mode && g_usb_audio.tx_count > 0U) {
       __set_BASEPRI(0x20U);
       g_usb_audio.tx_rd    = g_usb_audio.tx_wr;

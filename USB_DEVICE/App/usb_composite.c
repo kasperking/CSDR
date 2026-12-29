@@ -516,6 +516,7 @@ static uint8_t Comp_AS_SetInterface(USBD_HandleTypeDef *pdev,
    * started the RX producer while no consumer existed, filling rx_ring to the
    * ceiling and freezing spectrum + waterfall via the ring-pressure guard. */
   USB_Audio_SetRxStreaming(&g_usb_audio, s_as_in_alt ? 1 : 0);
+  g_usb_audio.tx_streaming = (s_as_out_alt != 0U);
   return USBD_OK;
 }
 

@@ -72,6 +72,12 @@ extern "C" {
   ((USB_AUDIO_RING_PACKETS - 8U) * USB_AUDIO_BYTES_PER_FRAME)
   /* 48 pkts → (48-8)×192 = 7680 B (83 %);  32 pkts → (32-8)×192 = 4608 B (75 %) */
 
+/* TX ring (PC → radio) level required before the modulator starts reading.
+ * 12 packets leave 1280 B (6.7 ms) after the first 1024-B block: more than the
+ * worst UI render (4.7 ms), and the SAI clock (+39 ppm, 7.5 B/s) takes ~170 s
+ * to use it up, so a 13 s FT8 over never runs dry.  Cost: 12 ms at key-down. */
+#define USB_AUDIO_TX_PRIME_BYTES     (12U * USB_AUDIO_BYTES_PER_FRAME)
+
 #define USB_AUDIO_LATENCY_TARGET_MS  4U   /* target latency                          */
 #define USB_AUDIO_UNDERRUN_THR       2U   /* < 2 packets → underrun (documentation)  */
 #define USB_AUDIO_OVERRUN_THR       40U   /* threshold in packets; see OVERRUN_BYTES  */
@@ -98,7 +104,7 @@ typedef struct {
   uint32_t rx_overrun_write; /* WriteRX hard-path drops only (ring + block > ring_size)  */
   uint32_t rx_underrun;      /* Total RX underrun events  (ring empty at USB ISO IN time)*/
   uint32_t tx_overrun;       /* Total TX overflow events  (USB OUT arrived, ring full)   */
-  uint32_t tx_underrun;      /* Total TX underrun events  (SAI DMA fired, ring empty)    */
+  uint32_t tx_underrun;      /* TX ring ran dry after priming while the host streams    */
   uint32_t dropped_packets;  /* ReadRXPacket soft-path drops (ring > 83% at SOF time)    */
   uint32_t usb_rx_frames;    /* Frames received from USB host (USB OUT, PC→SAI)          */
   uint32_t usb_tx_frames;    /* Frames sent to USB host      (USB IN,  SAI→PC)           */
@@ -120,6 +126,14 @@ typedef struct {
    * trần và kẹt vĩnh viễn trên ngưỡng USB_AUDIO_OVERRUN_BYTES — khiến
    * spectrum/waterfall bị suppression treo cứng (FFT "đứng hình"). */
   volatile bool rx_streaming;
+
+  /* tx_streaming: true only while the host holds AS-OUT (PC playback) open.
+   * tx_underrun is counted only then: with no stream an empty ring is normal. */
+  volatile bool tx_streaming;
+
+  /* tx_primed: DSP_ProcessTX takes audio only after the ring has reached
+   * USB_AUDIO_TX_PRIME_BYTES, and primes again after running dry.  Main loop only. */
+  bool tx_primed;
 } USB_Audio_Handle_t;
 
 /* Exported variables --------------------------------------------------------*/
@@ -138,7 +152,8 @@ void USB_Audio_Init(USB_Audio_Handle_t *au);
   *         Gọi từ ISR sẽ chặn USB OTG IRQ và gây hard-lock khi host mở stream.
   *         No-op khi au->rx_streaming == false (host chưa mở AS-IN).
   * @param  au        Handle
-  * @param  src       SAI DMA buffer (int32_t, 16-bit right-justified)
+  * @param  src       SAI DMA buffer (int32_t, 16-bit right-justified),
+  *                   or NULL to queue one block of silence
   * @param  samples   Số sample pairs (I+Q)
   */
 void USB_Audio_WriteRX(USB_Audio_Handle_t *au,

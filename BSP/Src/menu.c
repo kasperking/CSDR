@@ -11,6 +11,7 @@
 #include "atu.h"
 #include "fsdr_analog.h"
 #include "build_info.h"
+#include "csdr_app.h"   /* CSDR_ProcessAudioPending */
 #include <string.h>
 #include <stdio.h>
 #include <stdint.h>
@@ -709,6 +710,11 @@ void Menu_Render(Menu_Handle_t *m)
       }
       push_ln((uint16_t)(MENU_Y + fr));
     }
+    /* A full page takes ~10 ms, about what the SAI ping-pong can wait: without
+     * a pump, opening the menu dropped audio blocks and starved the USB ring.
+     * Safe here: push_ln is synchronous (no LCD DMA in flight) and every line
+     * is rebuilt in LN after the pump. */
+    CSDR_ProcessAudioPending();
 
     /* Items (+ blank filler for a short page / leftover pixels) */
     uint16_t y = items_y;
@@ -717,6 +723,7 @@ void Menu_Render(Menu_Handle_t *m)
       if (vi < m->view_count) render_item(m, vi, y);
       else                    render_blank_rows(y, MENU_ITEM_H);
       y += (uint16_t)MENU_ITEM_H;
+      CSDR_ProcessAudioPending();
     }
     if (items_y + items_h < hint_y)
       render_blank_rows((uint16_t)(items_y + items_h),

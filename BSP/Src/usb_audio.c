@@ -30,6 +30,8 @@ void USB_Audio_SetStreaming(USB_Audio_Handle_t *au, bool enable)
      * Keep error counters alive until the next session start so they remain
      * visible in the diagnostic snapshot after the host disconnects. */
     au->rx_streaming = false;
+    au->tx_streaming = false;
+    au->tx_primed    = false;
     au->rx_wr = au->rx_rd = au->rx_count = 0U;
     au->tx_wr = au->tx_rd = au->tx_count = 0U;
   } else {
@@ -128,8 +130,8 @@ void USB_Audio_WriteRX(USB_Audio_Handle_t *au,
     /* SAI RX: 16-bit sample right-justified in bits[15:0].
      * Hardware slot 0 = Q, slot 1 = I (QSD wiring); swap here so USB
      * Left=I, Right=Q matches SDR software convention. */
-    int16_t i_samp = (int16_t)(uint16_t)src[i * 2U + 1U];
-    int16_t q_samp = (int16_t)(uint16_t)src[i * 2U];
+    int16_t i_samp = (src != NULL) ? (int16_t)(uint16_t)src[i * 2U + 1U] : 0;
+    int16_t q_samp = (src != NULL) ? (int16_t)(uint16_t)src[i * 2U]      : 0;
 
     /* Write I */
     uint16_t pos = au->rx_wr;
