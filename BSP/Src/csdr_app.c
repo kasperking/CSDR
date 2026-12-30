@@ -305,7 +305,7 @@ static bool csdr_lo_follows_freq(void)
 
 
 #define CSDR_UI_SPEC_RX_PERIOD_MS    75U    /* ~13 fps spectrum in RX — decoupled from waterfall */
-#define CSDR_UI_WF_RX_PERIOD_MS      75U    /* ~13 fps waterfall in RX */
+#define CSDR_UI_WF_RX_PERIOD_MS      100U   /* 10 fps waterfall in RX */
 #define UI_OVERLOAD_DECAY_MS         150U   /* suppress waterfall; 2 ticks to enter, 2 to recover */
 #define CSDR_UI_DISPLAY_RX_PERIOD_MS 100U   /* 10 fps dirty-zone + meter refresh */
 #define CSDR_UI_DISPLAY_TX_PERIOD_MS 1000U  /* 1 Hz compact TX meter refresh */
@@ -1146,6 +1146,8 @@ static void csdr_process_audio_half(uint8_t half)
   } else {
     DSP_Process(&g_dsp, rx, tx, CSDR_AUDIO_BLOCK_SIZE);
   }
+    /* Track mode: tuning moves the marker, not the centre. */
+    DSP_SetDisplayCentre((uint32_t)((int32_t)g_sdr.freq_hz - g_sdr.marker_offset_hz));
   /* Every codec write stops the SAI clock for 76 µs (WM8731_QuietSai), i.e. a
    * T/R cycle takes ~58 B out of the RX ring and quick switching ran it dry.
    * While transmitting the PC gets silence, so top the ring up here, one packet
@@ -1948,7 +1950,7 @@ void CSDR_Loop(void)
    * peak-trace responsiveness without pulling the slower waterfall scroll rate.
    * Adaptive suppression mirrors the waterfall policy:
    *  a) rx_overrun_pending — ring overflow flagged this tick (read, not cleared —
-   *     the waterfall block owns the clear on its 75 ms tick)
+   *     the waterfall block owns the clear on its 100 ms tick)
    *  b) rx ring occupancy > 75% — main-loop is falling behind
    *  c) RuntimeDiag UI-overload flag (set by waterfall hysteresis)
    * Hysteresis: once triggered, suppression holds for UI_OVERLOAD_DECAY_MS. */
@@ -2018,14 +2020,14 @@ void CSDR_Loop(void)
     SDR_UI_UpdatePAWarn(PA_Protect_GetState(), PA_Protect_GetFault());
   }
 
-  /* Waterfall: ~13 fps in RX.  Frozen in TX to avoid the 480×72 FMC push
+  /* Waterfall: 10 fps in RX.  Frozen in TX to avoid the 480×72 FMC push
    * (8.06ms) competing with SAI TX DMA fill at WSJT-X audio deadlines. */
   if (!g_sdr.tx_mode && (now - t_wf >= CSDR_UI_WF_RX_PERIOD_MS)) {
     t_wf = now;
     /* Adaptive waterfall skip: suppress FMC push only under sustained ring load.
      *
-     * Sole trigger: rx ring occupancy > 75% (real-time, same 75 ms tick).
-     * Entry requires 2 consecutive high-pressure ticks (≥150 ms) to filter
+     * Sole trigger: rx ring occupancy > 75% (real-time, same 100 ms tick).
+     * Entry requires 2 consecutive high-pressure ticks (≥200 ms) to filter
      * isolated spikes.  Recovery: 150 ms (2 ticks) after pressure clears.
      *
      * rx_overrun_per_sec was removed: it updates once per second, so a brief
@@ -2039,7 +2041,7 @@ void CSDR_Loop(void)
        * rx_overrun_per_sec was removed — it is updated once per second so
        * even a brief overrun burst keeps waterfall suppressed for an entire
        * second after the cause clears.  ring_pressure is instantaneous (same
-       * 75 ms tick) and the 2-hit hysteresis below already filters spikes.
+       * 100 ms tick) and the 2-hit hysteresis below already filters spikes.
        * tx_underrun_per_sec is irrelevant: waterfall is frozen during TX. */
       bool ring_pressure = g_usb_audio.rx_streaming &&
                            (g_usb_audio.rx_count > USB_AUDIO_OVERRUN_BYTES);
@@ -2076,7 +2078,7 @@ void CSDR_Loop(void)
     }
   }
   /* Do NOT reset t_wf in TX mode: let the waterfall timer fire as soon as
-   * TX ends rather than waiting another full 75 ms period. */
+   * TX ends rather than waiting another full 100 ms period. */
 
   uint32_t disp_period = g_sdr.tx_mode ? CSDR_UI_DISPLAY_TX_PERIOD_MS
                                        : CSDR_UI_DISPLAY_RX_PERIOD_MS;
@@ -3374,7 +3376,10 @@ static void csdr_update_spectrum(void)
     }
   }
   RuntimeDiag_UiSectionBegin(RUNTIME_DIAG_UI_SPECTRUM);
-  SDR_UI_DrawSpectrum(g_dsp.fft_mag_db, DSP_FFT_SIZE, bw_lo_ratio, bw_hi_ratio, NULL);
+  uint32_t centre;
+  const float *fft = DSP_TakeFftAvg(DSP_AVG_SPEC, &centre);
+  SDR_UI_SetSpecCentre(centre);
+  SDR_UI_DrawSpectrum(fft, DSP_FFT_SIZE, bw_lo_ratio, bw_hi_ratio, NULL);
   RuntimeDiag_UiSectionEnd(RUNTIME_DIAG_UI_SPECTRUM);
 }
 
@@ -3382,8 +3387,10 @@ static void csdr_update_waterfall(void)
 {
   if (g_sdr.tx_mode || Menu_IsOpen(&g_menu) || BandSel_IsOpen() || ModeSel_IsOpen()) return;
   RuntimeDiag_UiSectionBegin(RUNTIME_DIAG_UI_WATERFALL);
-  g_dsp.wf_lines = 0U;                   /* consume pending lines; render latest FFT frame */
-  SDR_UI_DrawWaterfall(g_dsp.fft_mag_db, DSP_FFT_SIZE);
+  g_dsp.wf_lines = 0U;                   /* consume pending lines: one row holds their mean */
+  uint32_t centre;
+  const float *fft = DSP_TakeFftAvg(DSP_AVG_WF, &centre);
+  SDR_UI_DrawWaterfall(fft, DSP_FFT_SIZE, centre);
   RuntimeDiag_UiSectionEnd(RUNTIME_DIAG_UI_WATERFALL);
 }
 

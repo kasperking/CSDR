@@ -45,7 +45,9 @@
 #define WF_RANGE_DB  ( 100.0f)
 #define WF_INV_RANGE (255.0f / WF_RANGE_DB)
 #define WF_DB_OFFSET  30.0f
-#define WF_SMOOTH_ALPHA  0.72f
+#define WF_SMOOTH_ALPHA  0.30f   /* RX: rows are already a mean of all FFTs, so keyed
+                                  * signals fade 5 dB per row instead of smearing */
+#define WF_SMOOTH_TX     0.72f   /* TX: one FFT per row */
 
 /* ── Chunked LCD push parameters ────────────────────────────────────────────
  * SPEC_CHUNK_ROWS: spectrum pushed in strips with abort capability.
@@ -144,6 +146,30 @@ static int16_t  s_smeter_voltage_x10 = 0;
 /* Spectrum delta-skip: previous column pixel rows */
 static uint16_t s_spec_py_prev[SPEC_W];
 static bool     s_spec_py_valid = false;
+
+/* Trace averaging on the log scale (1.0 = 80 dB), one step per 75 ms frame.
+ * SLOW calms the noise floor (time constant ~0.3 s); a rise above STEP (12 dB)
+ * is a signal, not noise, and is followed at FAST so CW and speech still jump. */
+#define SPEC_AVG_SLOW    0.22f
+#define SPEC_AVG_FAST    0.60f
+#define SPEC_AVG_STEP    0.15f
+#define SPEC_AVG_GAP_MS  300U    /* not drawn for longer (TX, menu): start over */
+static bool     s_spec_avg_valid = false;
+static uint32_t s_spec_avg_ms    = 0U;
+static uint32_t s_spec_centre_hz = 0U;
+static uint32_t s_wf_centre_hz   = 0U;
+
+/* Automatic reference level, RX spectrum and waterfall.  The fixed 80 dB scale
+ * tops out at -48 dBFS (the FFT adds 48 dB), so a noisy antenna filled the
+ * whole display with the top colour.  When the noise floor (lower quarter of
+ * the columns) stands above FLOOR, the scale moves up with it; on a quiet band
+ * it stays where it was.  Unit: 1.0 = the 80 dB scale. */
+#define SPEC_REF_FLOOR   0.20f
+#define SPEC_REF_RATE    0.15f     /* per 75 ms frame: settles in ~0.5 s */
+#define SPEC_REF_DEAD    0.025f    /* 2 dB: the scale stands still on a steady band */
+#define SPEC_REF_MAX     0.60f     /* 48 dB: full scale of the ADC */
+static float    s_spec_ref       = 0.0f;
+static float    s_spec_ref_gain  = 1.0f;   /* the same as a power factor */
 static int32_t  s_spec_marker_hz = 0;   /* Track-mode demod offset from center, Hz */
 static int32_t  s_rtty_tone_hz[2] = {0, 0};  /* RTTY mark/space tuning markers, 0/0 = off */
 
@@ -224,12 +250,13 @@ static inline float pwr_compress(float pwr)
 }
 
 /* ── wf_lut_init: Hermite-spline SDR waterfall palette ──────────────────── *
- *  black → dark-navy → blue → cyan → yellow → white, gamma=1.3             */
+ *  black → navy → blue → cyan → yellow → orange → red, gamma=1.3.  It ends in
+ *  red, not white: a strong carrier stays a colour and does not glare.      */
 static void wf_lut_init(void)
 {
   static const float sr[11] = { 0,  0,  0,  0,  0,  0,  0, 14, 31, 31, 31};
-  static const float sg[11] = { 0,  0,  1,  4, 10, 38, 63, 63, 63, 63, 63};
-  static const float sb[11] = { 0,  3, 12, 22, 31, 31, 26,  8,  0, 16, 31};
+  static const float sg[11] = { 0,  0,  1,  4, 10, 38, 63, 63, 63, 34,  6};
+  static const float sb[11] = { 0,  3, 12, 22, 31, 31, 26,  8,  0,  0,  0};
   float mr[11], mg[11], mb[11];
   mr[0] = sr[1]-sr[0]; mg[0] = sg[1]-sg[0]; mb[0] = sb[1]-sb[0];
   mr[10]= sr[10]-sr[9];mg[10]= sg[10]-sg[9];mb[10]= sb[10]-sb[9];
@@ -244,7 +271,7 @@ static void wf_lut_init(void)
     float pos = ng * 10.0f;
     int lo = (int)pos;
     if (lo >= 10) {
-      s_wf_lut[i] = SWAP16((uint16_t)((31U<<11)|(63U<<5)|31U));
+      s_wf_lut[i] = SWAP16((uint16_t)((31U<<11)|(6U<<5)));
       continue;
     }
     float t = pos-(float)lo, t2=t*t, t3=t2*t;
@@ -409,6 +436,38 @@ void SDR_UI_InvalidateCaches(void)
 
 void SDR_UI_InvalidateSpectrum(void) { s_spec_py_valid = false; }
 
+/* The display centre moved from *at to `to`: move a running average with it, so
+ * a signal keeps its history while the picture scrolls under the knob.  Whole
+ * cells only; *at keeps the remainder.  false = nothing in common any more. */
+static bool avg_scroll(float *v, uint16_t n, uint32_t *at, uint32_t to, uint32_t span_hz)
+{
+  int32_t d = (int32_t)(to - *at);
+  if (d == 0) return true;
+  if (span_hz == 0U || d >= (int32_t)span_hz || d <= -(int32_t)span_hz) { *at = to; return false; }
+  int32_t c = (int32_t)(((int64_t)d * n) / (int32_t)span_hz);
+  if (c == 0) return true;
+  *at += (uint32_t)(int32_t)(((int64_t)c * (int32_t)span_hz) / n);
+  uint16_t m = (uint16_t)((c > 0) ? c : -c);
+  if (c > 0) {
+    float edge = v[n - 1U];
+    memmove(&v[0], &v[m], (size_t)(n - m) * sizeof(float));
+    for (uint16_t i = (uint16_t)(n - m); i < n; i++) v[i] = edge;
+  } else {
+    float edge = v[0];
+    memmove(&v[m], &v[0], (size_t)(n - m) * sizeof(float));
+    for (uint16_t i = 0U; i < m; i++) v[i] = edge;
+  }
+  return true;
+}
+
+static uint32_t spec_half_span_hz(void);
+
+void SDR_UI_SetSpecCentre(uint32_t hz)
+{
+  if (!avg_scroll(s_spec_yf, SPEC_W, &s_spec_centre_hz, hz, 2U * spec_half_span_hz()))
+    s_spec_avg_valid = false;
+}
+
 /* ── Waterfall suppression API ───────────────────────────────────────────── */
 void SDR_UI_SetWaterfallSuppressed(bool suppressed)
 {
@@ -422,7 +481,6 @@ bool SDR_UI_GetWaterfallSuppressed(void)
 
 /* Forward declaration — defined later in this file */
 static void     draw_footer_rows(uint32_t half_hz);
-static uint32_t spec_half_span_hz(void);
 /* FFT bins on each side of the carrier in the TX panel; 0 = the footer shows
  * the RX ruler.  Set by SDR_UI_DrawTXSpectrum, cleared at the end of TX. */
 static uint16_t s_tx_ruler_bins  = 0U;
@@ -605,8 +663,8 @@ void SDR_UI_DrawTXSpectrum(const float *fft_db, uint16_t bins,
    * Newest row on top, history moves down: same direction as the RX waterfall,
    * which continues on this buffer when the over ends.                       */
   for (uint16_t b = b_lo; b <= b_hi; b++)
-    s_wf_smooth[b] = WF_SMOOTH_ALPHA * s_wf_smooth[b]
-                   + (1.0f - WF_SMOOTH_ALPHA) * fft_db[b];
+    s_wf_smooth[b] = WF_SMOOTH_TX * s_wf_smooth[b]
+                   + (1.0f - WF_SMOOTH_TX) * fft_db[b];
 
   /* s_wf_buf must not be written while any previous WF DMA is still reading it. */
   LCD_Wait();
@@ -2090,6 +2148,11 @@ void SDR_UI_DrawSpectrum(const float *fft_db, uint16_t bins,
   const float bpp    = (float)n_vis / (float)SPEC_W;
   const float cscale = (float)bins  / (float)n_vis;
 
+  uint32_t now = HAL_GetTick();
+  if ((now - s_spec_avg_ms) > SPEC_AVG_GAP_MS) s_spec_avg_valid = false;
+  s_spec_avg_ms = now;
+  uint16_t hist[64] = {0};
+
   for (uint16_t x = 0; x < SPEC_W; x++) {
     float    fbin = (float)b0 + (float)x * bpp;
     uint16_t b_lo = (uint16_t)fbin;
@@ -2098,7 +2161,34 @@ void SDR_UI_DrawSpectrum(const float *fft_db, uint16_t bins,
     uint16_t b_hi = (uint16_t)(b_lo + 1U);
     if (b_hi >= bins) b_hi = b_lo;
     float val = (1.0f - t) * fft_db[b_lo] + t * fft_db[b_hi];
-    s_spec_yf[x] = pwr_compress(val);
+    float lvl = pwr_compress(val * s_spec_ref_gain);
+    hist[(uint8_t)(lvl * 63.0f)]++;
+    if (s_spec_avg_valid) {
+      float d = lvl - s_spec_yf[x];
+      s_spec_yf[x] += ((d > SPEC_AVG_STEP) ? SPEC_AVG_FAST : SPEC_AVG_SLOW) * d;
+    } else {
+      s_spec_yf[x] = lvl;
+    }
+  }
+  s_spec_avg_valid = true;
+
+  /* Move the reference level; the running average moves with it. */
+  {
+    uint16_t cnt = 0U, q = 0U;
+    while (q < 63U && (cnt = (uint16_t)(cnt + hist[q])) < SPEC_W / 4U) q++;
+    float err = (float)q / 63.0f - SPEC_REF_FLOOR;
+    if (err < SPEC_REF_DEAD && err > -SPEC_REF_DEAD) err = 0.0f;
+    float ref = s_spec_ref + SPEC_REF_RATE * err;
+    if (ref < 0.0f) ref = 0.0f; else if (ref > SPEC_REF_MAX) ref = SPEC_REF_MAX;
+    float d = ref - s_spec_ref;
+    if (d > 0.002f || d < -0.002f) {
+      s_spec_ref      = ref;
+      s_spec_ref_gain = exp2f(-ref * PWR_LOG2_RANGE);
+      for (uint16_t x = 0; x < SPEC_W; x++) {
+        s_spec_yf[x] -= d;
+        if (s_spec_yf[x] < 0.0f) s_spec_yf[x] = 0.0f;
+      }
+    }
   }
 
   const uint16_t NO_SIG = (uint16_t)(SPEC_H - 1U);
@@ -2335,7 +2425,7 @@ uint8_t SDR_UI_WaterfallPrecompute(const float *fft_db, uint16_t bins)
     uint16_t b_hi = (uint16_t)(b_lo + 1U);
     if (b_hi >= nb) b_hi = b_lo;
     float pwr = (1.0f - t) * s_wf_smooth[b_lo] + t * s_wf_smooth[b_hi];
-    int idx = (int)(pwr_compress(pwr) * 255.0f + 0.5f);
+    int idx = (int)(pwr_compress(pwr * s_spec_ref_gain) * 255.0f + 0.5f);
     if (idx < 0) idx = 0; else if (idx > 255) idx = 255;
     dst[x] = (uint8_t)idx;
   }
@@ -2354,7 +2444,7 @@ uint8_t SDR_UI_WaterfallPrecompute(const float *fft_db, uint16_t bins)
  *
  *  CPU: memmove (WF_H-1) × WF_W × 2 B ≈ 230 µs on D1 AXI.
  *  DMA: WF_W × WF_H × 2 B = 69,120 B ≈ 8.1 ms over 8-bit FMC.
- *  At 75 ms frame period (13 fps): ~8.3 ms / 75 ms = 11 % FMC time.
+ *  At 100 ms frame period (10 fps): ~8.3 ms / 100 ms = 8 % FMC time.
  *
  *  Synchronisation invariant:
  *    s_wf_buf must not be modified (memmove or row write) while LCD DMA is
@@ -2405,9 +2495,11 @@ void SDR_UI_WaterfallPush(uint8_t buf_idx)
 }
 
 /* ── Compat: Precompute + Push in one call ───────────────────────────────── */
-void SDR_UI_DrawWaterfall(const float *fft_db, uint16_t bins)
+void SDR_UI_DrawWaterfall(const float *fft_db, uint16_t bins, uint32_t centre_hz)
 {
-  if (!bins) return;
+  if (!bins || bins > DSP_FFT_SIZE) return;
+  if (!avg_scroll(s_wf_smooth, bins, &s_wf_centre_hz, centre_hz, s_spec_sr))
+    memcpy(s_wf_smooth, fft_db, bins * sizeof(float));
   uint8_t idx = SDR_UI_WaterfallPrecompute(fft_db, bins);
   SDR_UI_WaterfallPush(idx);
 }
@@ -2422,6 +2514,7 @@ void SDR_UI_SetSpecZoom(uint8_t zoom)
   s_spec_sr        = s_zoom_sr_tbl[zoom];
   s_spec_half_ovr  = s_zoom_half_ovr[zoom];
   s_spec_py_valid  = false;   /* force full redraw; old cache mismatches new decimation */
+  s_spec_avg_valid = false;
   draw_footer_rows(spec_half_span_hz());
 }
 

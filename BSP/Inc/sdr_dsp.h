@@ -448,6 +448,12 @@ bool  DSP_CalPoll(DSP_State_t *dsp, DSP_CalMeas_t *out);
 void  FFT_Hann_Window(float *w, uint16_t n);
 /* Spectrum decimation */
 void  DSP_SetSpecDecim(DSP_State_t *dsp, uint8_t factor);
+/* RX display frames: the mean power of every FFT since the same user's last
+ * call.  Spectrum and waterfall draw at their own rate, so each has its own. */
+typedef enum { DSP_AVG_SPEC = 0, DSP_AVG_WF, DSP_AVG_COUNT } DSP_FftAvg_t;
+void DSP_SetDisplayCentre(uint32_t hz);   /* frequency at mid-screen; before each RX block */
+/* *centre_hz: the display centre these FFTs were taken at. */
+const float *DSP_TakeFftAvg(DSP_FftAvg_t who, uint32_t *centre_hz);
 void  FFT_Radix2(Complex_f *buf, uint16_t n);
 void  FFT_ComputeMag_dB(const Complex_f *buf, float *mag_db,
                          uint16_t half_n, float *peak_db);

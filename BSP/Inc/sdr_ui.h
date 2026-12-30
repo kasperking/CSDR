@@ -239,6 +239,7 @@ void SDR_UI_Init(void);
  * instead of cache-skipping. */
 void SDR_UI_InvalidateCaches(void);
 void SDR_UI_InvalidateSpectrum(void);   /* next SPEC frame is a full redraw */
+void SDR_UI_SetSpecCentre(uint32_t hz);  /* before DrawSpectrum: the averaged trace scrolls along */
 
 /* Non-blocking full-screen overlay (menu) owns the LCD: true = every zone
  * renderer (spectrum, WF, meters, INFO text, footer, TX panel…) stays off the
@@ -281,7 +282,7 @@ uint8_t SDR_UI_WaterfallPrecompute(const float *fft_db, uint16_t bins);
 void SDR_UI_WaterfallPush(uint8_t buf_idx);
 
 /* Compat: combines Precompute + Push in one call */
-void SDR_UI_DrawWaterfall(const float *fft_db, uint16_t bins);
+void SDR_UI_DrawWaterfall(const float *fft_db, uint16_t bins, uint32_t centre_hz);
 
 /* CW decoder text strip (INFO zone, Y=120..144, 24 px).
  * text: null-terminated string of decoded chars; drawn amber in CW mode.

@@ -128,7 +128,7 @@ typedef struct {
 
   /* rx_overrun_pending: set by USB IRQ (ReadRXPacket) on every overflow event.
    * Cleared by main loop after detection.  Allows CSDR_Loop to react within
-   * one waterfall tick (75 ms) rather than waiting for the 1-second rate window. */
+   * one waterfall tick (100 ms) rather than waiting for the 1-second rate window. */
   volatile bool rx_overrun_pending;
 
   /* usb_streaming: true khi host mở BẤT KỲ chiều nào (AS-IN hoặc AS-OUT).

@@ -767,6 +767,45 @@ void FFT_ComputeMag_dB(const Complex_f *buf, float *mag_db,
   /* USER CODE END FFT_ComputeMag_0 */
 }
 
+/* ── Display FFT averaging ──────────────────────────────────────────────────
+ * At ±24 kHz there are 94 FFTs a second and 10–13 drawn frames: showing only
+ * the latest one hid most of the signal and made the noise jump.  Runs in the
+ * main loop, like DSP_Process and both readers.  Not used in TX. */
+#define FFT_AVG_MAX  16U    /* nobody reads (menu open): start over, stay recent */
+static float    s_fft_avg[DSP_AVG_COUNT][DSP_FFT_SIZE]
+    __attribute__((aligned(32), section(".DMA_SRAM")));
+static uint16_t s_fft_avg_n [DSP_AVG_COUNT];   /* 0 = holds a finished mean */
+static uint32_t s_fft_avg_centre[DSP_AVG_COUNT];
+static uint32_t s_fft_centre;
+
+void DSP_SetDisplayCentre(uint32_t hz) { s_fft_centre = hz; }
+
+static void fft_avg_add(const float *pwr)
+{
+  for (uint32_t k = 0U; k < DSP_AVG_COUNT; k++) {
+    float *a = s_fft_avg[k];
+    /* A retune starts over too: a mean across it would show both tunings. */
+    if (s_fft_avg_n[k] >= FFT_AVG_MAX || s_fft_avg_centre[k] != s_fft_centre) s_fft_avg_n[k] = 0U;
+    s_fft_avg_centre[k] = s_fft_centre;
+    if (s_fft_avg_n[k] == 0U) memcpy(a, pwr, sizeof(s_fft_avg[0]));
+    else for (uint32_t i = 0U; i < DSP_FFT_SIZE; i++) a[i] += pwr[i];
+    s_fft_avg_n[k]++;
+  }
+}
+
+const float *DSP_TakeFftAvg(DSP_FftAvg_t who, uint32_t *centre_hz)
+{
+  float   *a = s_fft_avg[who];
+  uint16_t n = s_fft_avg_n[who];
+  if (n > 1U) {
+    float g = 1.0f / (float)n;
+    for (uint32_t i = 0U; i < DSP_FFT_SIZE; i++) a[i] *= g;
+  }
+  *centre_hz = s_fft_avg_centre[who];
+  s_fft_avg_n[who] = 0U;      /* no new FFT until the next call: same mean again */
+  return a;
+}
+
 /* ============================================================
  *  Demodulators
  * ============================================================ */
@@ -877,6 +916,8 @@ void DSP_Init(DSP_State_t *dsp, uint32_t sample_rate)
 
   AGC_Init(&dsp->agc, sample_rate);
   FFT_Hann_Window(dsp->fft_window, DSP_FFT_SIZE);
+  memset(s_fft_avg,   0, sizeof(s_fft_avg));   /* .DMA_SRAM is not cleared at boot */
+  memset(s_fft_avg_n, 0, sizeof(s_fft_avg_n));
 
   for (int s = 0; s < 3; s++) {
     FIR_Init_LPF(&dsp->spec_dec_i[s], 0.25f, 31U);
@@ -1166,6 +1207,7 @@ void DSP_SetSpecDecim(DSP_State_t *dsp, uint8_t factor)
   }
   dsp->fft_fill         = 0U;
   dsp->spec_decim_flush = 2U;
+  memset(s_fft_avg_n, 0, sizeof(s_fft_avg_n));
 }
 
 /* ── Cal measurement ────────────────────────────────────────────────────────
@@ -1242,7 +1284,7 @@ void DSP_TakeAdcLevel(DSP_State_t *dsp, DSP_AdcLevel_t *out)
  * ============================================================ */
 #if LCD_SHOT_ENABLE
 volatile int32_t g_lcd_shot_tone_hz  = 0;   /* offset from the LO, Hz */
-volatile int32_t g_lcd_shot_tone_amp = 0;   /* ADC counts, 0 = off     */
+volatile int32_t g_lcd_shot_tone_amp = 0;   /* ADC counts, 0 = off, < 0 = added to the ADC */
 #endif
 
 void DSP_Process(DSP_State_t *dsp,
@@ -1283,8 +1325,12 @@ void DSP_Process(DSP_State_t *dsp,
       static uint32_t ph = 0U;
       ph += (uint32_t)(int32_t)((int64_t)g_lcd_shot_tone_hz * 4294967296LL / 48000);
       float a = (float)ph * (DSP_TWO_PI * DSP_INV_4G);
-      adc_i = (int16_t)( (float)g_lcd_shot_tone_amp * cosf(a));
-      adc_q = (int16_t)(-(float)g_lcd_shot_tone_amp * sinf(a));   /* QSD: Q = -sin */
+      float amp = (float)g_lcd_shot_tone_amp, bi = 0.0f, bq = 0.0f;
+      if (amp < 0.0f) { amp = -amp; bi = (float)adc_i; bq = (float)adc_q; }
+      bi += amp * cosf(a);
+      bq -= amp * sinf(a);                /* QSD: Q = -sin */
+      adc_i = (int16_t)fmaxf(-32768.0f, fminf(32767.0f, bi));
+      adc_q = (int16_t)fmaxf(-32768.0f, fminf(32767.0f, bq));
     }
 #endif
 
@@ -1493,6 +1539,7 @@ void DSP_Process(DSP_State_t *dsp,
           if (dsp->spec_decim_flush > 0U) {
             dsp->spec_decim_flush--;
           } else {
+            fft_avg_add(dsp->fft_mag_db);
             dsp->fft_ready = true;
             if (dsp->wf_lines < 255U) dsp->wf_lines++;
           }
