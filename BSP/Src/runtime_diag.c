@@ -1,5 +1,6 @@
 #include "runtime_diag.h"
 #include "core_cm7.h"
+#include "main.h"
 
 volatile uint32_t rx_overrun_count = 0U;
 volatile uint32_t tx_underrun_count = 0U;
@@ -31,8 +32,6 @@ static uint32_t s_rx_overrun_per_sec = 0U;
 static uint32_t s_tx_underrun_per_sec = 0U;
 static uint32_t s_max_rx_overrun_per_sec = 0U;
 static uint32_t s_max_tx_underrun_per_sec = 0U;
-static uint32_t s_last_audio_ok_ms = 0U;
-static uint32_t s_last_watchdog_ms = 0U;
 static uint32_t s_dsp_stack_words = 0U;
 static uint32_t s_gui_stack_words = 0U;
 static uint32_t s_cat_stack_words = 0U;
@@ -65,10 +64,6 @@ static TaskHandle_t s_gui_task = NULL;
 static TaskHandle_t s_cat_task = NULL;
 #endif
 
-#if defined(HAL_IWDG_MODULE_ENABLED)
-extern IWDG_HandleTypeDef hiwdg;
-#endif
-
 static void diag_enable_cycle_counter(void)
 {
   CoreDebug->DEMCR |= CoreDebug_DEMCR_TRCENA_Msk;
@@ -76,8 +71,11 @@ static void diag_enable_cycle_counter(void)
   DWT->CTRL |= DWT_CTRL_CYCCNTENA_Msk;
 }
 
+static void diag_paint_stack(void);
+
 void RuntimeDiag_Init(void)
 {
+  diag_paint_stack();
   rx_overrun_count = 0U;
   tx_underrun_count = 0U;
   runtime_fault_flags = 0U;
@@ -114,7 +112,6 @@ void RuntimeDiag_Init(void)
   s_cpu_window_start_ms = HAL_GetTick();
   s_cpu_window_start_cyc = DWT->CYCCNT;
   s_diag_rate_window_start_ms = s_cpu_window_start_ms;
-  s_last_audio_ok_ms = s_cpu_window_start_ms;
 }
 
 void RuntimeDiag_SetFault(uint32_t fault_mask)
@@ -155,7 +152,6 @@ void RuntimeDiag_AudioBlockEnd(void)
   uint32_t cycles = (uint32_t)(DWT->CYCCNT - s_audio_block_start_cyc);
   s_cpu_active_cycles += cycles;
   if (cycles > s_max_dsp_cycles) s_max_dsp_cycles = cycles;
-  RuntimeDiag_MarkAudioHealthy();
 }
 
 void RuntimeDiag_UiRenderBegin(void)
@@ -365,11 +361,6 @@ void RuntimeDiag_TxHalfConsumedIsr(uint8_t half_index, bool tx_active)
   s_tx_dma_seq[half_index] = fill_seq;
 }
 
-void RuntimeDiag_MarkAudioHealthy(void)
-{
-  s_last_audio_ok_ms = HAL_GetTick();
-}
-
 void RuntimeDiag_ResetPeaks(void)
 {
   s_max_dsp_cycles = 0U;
@@ -450,16 +441,118 @@ void RuntimeDiag_LcdDmaReport(uint32_t max_latency_us, uint32_t queued_count,
   s_lcd_dma_busy         = busy ? 1U : 0U;
 }
 
-void RuntimeDiag_WatchdogRefreshIfHealthy(uint32_t now_ms)
+/* ── Watchdog and crash handling (see runtime_diag.h) ──────────────────────
+ * Record in the RTC backup registers: BKP2 magic|code, BKP3 pc, BKP4 lr,
+ * BKP5 CFSR, BKP6 HFSR, BKP7 crashes in a row.  BKP0 = DFU, BKP1 = clock set. */
+#define CRASH_MAGIC          0xC5A50000UL
+#define CRASH_MAX_IN_A_ROW   3U        /* then stay stopped instead of restarting */
+#define CRASH_FORGET_MS      10000U    /* a run this long clears the row */
+#define WDG_TIMEOUT_MS       2000U     /* LSI 32 kHz / 32 = 1 count per ms */
+
+volatile RuntimeDiag_Crash_t g_crash;
+
+/* Unused stack is filled so that its lowest use can be read back over SWD
+ * (tools/audio_diag.py stack). */
+#define STACK_PAINT          0xDEADC0DEUL
+extern void *_sbrk(ptrdiff_t incr);
+
+static void diag_paint_stack(void)
 {
-  if ((now_ms - s_last_audio_ok_ms) > 100U) return;
-  if ((now_ms - s_last_watchdog_ms) < 25U) return;
-  s_last_watchdog_ms = now_ms;
-#if defined(HAL_IWDG_MODULE_ENABLED)
-  HAL_IWDG_Refresh(&hiwdg);
-#else
-  (void)now_ms;
-#endif
+  uint32_t *p  = (uint32_t *)(((uint32_t)_sbrk(0) + 3U) & ~3U);
+  uint32_t *sp = (uint32_t *)(__get_MSP() - 128U);
+  while (p < sp) *p++ = STACK_PAINT;
+}
+
+static void crash_bkp_open(void)
+{
+  SET_BIT(RCC->APB4ENR, RCC_APB4ENR_RTCAPBEN);
+  (void)RCC->APB4ENR;
+  SET_BIT(PWR->CR1, PWR_CR1_DBP);
+  __DSB();
+}
+
+/* Interrupts may be off: no HAL tick here. */
+static void crash_delay_ms(uint32_t ms)
+{
+  for (uint32_t i = ms * (SystemCoreClock / 3000U); i != 0U; i--) __NOP();
+}
+
+void RuntimeDiag_BootCause(void)
+{
+  crash_bkp_open();
+  g_crash.rsr     = RCC->RSR;
+  g_crash.hold_ms = HAL_GetTick();
+  if ((g_crash.rsr & RCC_RSR_PORRSTF) != 0U) RTC->BKP7R = 0U;
+  uint32_t rec = RTC->BKP2R;
+  if ((rec & 0xFFFF0000UL) == CRASH_MAGIC) {
+    g_crash.code = rec & 0xFFFFU;
+    g_crash.pc   = RTC->BKP3R;
+    g_crash.lr   = RTC->BKP4R;
+    g_crash.cfsr = RTC->BKP5R;
+    g_crash.hfsr = RTC->BKP6R;
+    RTC->BKP2R   = 0U;
+  } else if ((g_crash.rsr & RCC_RSR_IWDG1RSTF) != 0U) {
+    g_crash.code = CRASH_WATCHDOG;
+  }
+}
+
+void RuntimeDiag_WatchdogStart(void)
+{
+  SET_BIT(DBGMCU->APB4FZ1, DBGMCU_APB4FZ1_DBG_IWDG1);   /* stops at a breakpoint */
+  IWDG1->KR  = 0xCCCCU;
+  IWDG1->KR  = 0x5555U;
+  IWDG1->PR  = IWDG_PR_PR_0 | IWDG_PR_PR_1;             /* /32 */
+  IWDG1->RLR = WDG_TIMEOUT_MS;
+  uint32_t t0 = HAL_GetTick();
+  while (IWDG1->SR != 0U && (HAL_GetTick() - t0) < 10U) {}
+  IWDG1->KR  = 0xAAAAU;
+}
+
+void RuntimeDiag_WatchdogKick(void)
+{
+  static bool s_row_cleared = false;
+  IWDG1->KR = 0xAAAAU;
+  if (!s_row_cleared && HAL_GetTick() > CRASH_FORGET_MS) {
+    s_row_cleared = true;
+    crash_bkp_open();
+    RTC->BKP7R = 0U;
+  }
+}
+
+void RuntimeDiag_Crash(const uint32_t *frame, uint32_t code, uint32_t pc)
+{
+  __disable_irq();
+
+  /* RF off: bias clamp, silence into the QSE, then T/R once RF is gone. */
+  PA_BIAS_EN_GPIO_Port->BSRR = (uint32_t)PA_BIAS_EN_Pin << 16U;
+  SAI1_Block_A->CR2 |= SAI_xCR2_MUTE;
+  crash_delay_ms(5U);
+  T_R_SW_GPIO_Port->BSRR = (uint32_t)T_R_SW_Pin << 16U;
+
+  crash_bkp_open();
+  uint32_t lr = 0U;
+  if (frame != NULL && (uint32_t)frame >= D1_DTCMRAM_BASE &&
+      (uint32_t)frame <= D1_DTCMRAM_BASE + 0x20000UL - 32U) {
+    lr = frame[5];
+    pc = frame[6];
+  }
+  uint32_t row = RTC->BKP7R + 1U;
+  RTC->BKP3R = pc;
+  RTC->BKP4R = lr;
+  RTC->BKP5R = SCB->CFSR;
+  RTC->BKP6R = SCB->HFSR;
+  RTC->BKP7R = row;
+  RTC->BKP2R = CRASH_MAGIC | code;
+  __DSB();
+  if (row < CRASH_MAX_IN_A_ROW) NVIC_SystemReset();
+
+  /* It crashes on every start: stay here with RF off.  PW still turns it off. */
+  for (;;) {
+    IWDG1->KR = 0xAAAAU;
+    crash_delay_ms(100U);
+    if ((PW_GPIO_Port->IDR & PW_Pin) == 0U)
+      PW_HOLD_GPIO_Port->BSRR = (uint32_t)PW_HOLD_Pin << 16U;
+  }
 }
 
 #if RUNTIMEDIAG_FREERTOS_AVAILABLE

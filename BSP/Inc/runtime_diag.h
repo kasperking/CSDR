@@ -163,8 +163,37 @@ void RuntimeDiag_AudioHalfEnd(uint8_t half);
 void RuntimeDiag_RxRingLevel(uint32_t bytes);
 void RuntimeDiag_TxRingLevel(uint32_t bytes);
 
-void RuntimeDiag_MarkAudioHealthy(void);
-void RuntimeDiag_WatchdogRefreshIfHealthy(uint32_t now_ms);
+/* ── Watchdog and crash handling ─────────────────────────────────────────
+ * A stuck CPU does not stop the transmitter: the circular SAI DMA replays the
+ * last audio block into the QSE.  A CPU fault or Error_Handler therefore cuts
+ * RF at once and restarts; any other hang is ended by IWDG1 (2 s).  On reset
+ * the PA board's pull-downs clamp the bias and release T/R. */
+typedef enum {
+  CRASH_NONE = 0,
+  CRASH_WATCHDOG,        /* main loop stopped for 2 s */
+  CRASH_CPU_FAULT,       /* Hard, MemManage, Bus or Usage fault: see cfsr */
+  CRASH_NMI,
+  CRASH_ERROR_HANDLER,
+} RuntimeDiag_CrashCode_t;
+
+/* What ended the previous run; filled at boot, kept for SWD reading. */
+typedef struct {
+  uint32_t code;         /* RuntimeDiag_CrashCode_t */
+  uint32_t pc, lr;       /* 0 for a watchdog reset */
+  uint32_t cfsr, hfsr;
+  uint32_t rsr;          /* RCC->RSR of this boot */
+  uint32_t hold_ms;      /* reset → PW_HOLD driven again */
+} RuntimeDiag_Crash_t;
+extern volatile RuntimeDiag_Crash_t g_crash;
+
+void RuntimeDiag_BootCause(void);        /* before the RCC reset flags are cleared */
+void RuntimeDiag_WatchdogStart(void);    /* cannot be stopped again except by a reset */
+/* Call from every loop that keeps the main loop waiting for more than ~1 s.
+ * Not tied to the audio: a dead codec or SAI must not become a reset loop. */
+void RuntimeDiag_WatchdogKick(void);
+/* frame = stacked r0,r1,r2,r3,r12,lr,pc,xpsr, or NULL (then pc is used). */
+void RuntimeDiag_Crash(const uint32_t *frame, uint32_t code, uint32_t pc)
+  __attribute__((noreturn));
 
 #if defined(__has_include)
 # if __has_include("FreeRTOS.h") && __has_include("task.h")

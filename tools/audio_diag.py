@@ -6,6 +6,8 @@ HOTPLUG mode, so the radio is neither reset nor halted.  Windows only.
   python tools/audio_diag.py read
   python tools/audio_diag.py rx 60            capture for 60 s, then report
   python tools/audio_diag.py rx 30 --key MENU --times 10
+  python tools/audio_diag.py stack            lowest free stack since boot
+  python tools/audio_diag.py crash            what ended the previous run
 """
 import argparse
 import ctypes
@@ -125,6 +127,29 @@ def report(d, base=None, title=""):
         dif(k) for k in ("rx_underrun", "rx_overrun", "tx_underrun", "tx_overrun")), flush=True)
 
 
+def stack():
+    """RuntimeDiag_Init fills the unused stack; the first word changed above the
+    heap marks the deepest use."""
+    lo, hi = (sym("_ebss") + 3) & ~3, sym("_estack")
+    mem = parse(cli("-r32", hex(lo), hex(hi - lo)))
+    a = lo
+    while a < hi and mem.get(a) != 0xDEADC0DE:      # .bss end and heap
+        a += 4
+    start = a
+    while a < hi and mem.get(a) == 0xDEADC0DE:
+        a += 4
+    print("stack+heap %d B  heap %d B  deepest stack %d B  never used %d B" % (
+        hi - lo, start - lo, hi - a, a - start))
+
+
+def crash():
+    v = r32(sym("g_crash"), 7)
+    name = ["none", "WATCHDOG", "CPU FAULT", "NMI", "ERROR_HANDLER"]
+    print("last run ended by: %s  pc %08X  lr %08X  CFSR %08X  HFSR %08X" % (
+        name[v[0]] if v[0] < 5 else v[0], *v[1:5]))
+    print("RCC_RSR %08X  power hold back after %d ms" % (v[5], v[6]))
+
+
 def press(name, hold=0.0):
     """Fake a PCA9555 key: 0 = pressed.  The CLI call itself takes ~0.5 s or more."""
     a = sym("g_pca9555_raw")
@@ -218,11 +243,13 @@ class Stream:
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("cmd", choices=["read", "rx"])
+    ap.add_argument("cmd", choices=["read", "rx", "stack", "crash"])
     ap.add_argument("secs", nargs="?", type=float, default=30)
     ap.add_argument("--key", choices=list(KEYS))
     ap.add_argument("--times", type=int, default=10)
     a = ap.parse_args()
+    if a.cmd in ("stack", "crash"):
+        return globals()[a.cmd]()
     offsets()
     if a.cmd == "read":
         report(snapshot(), title="now")

@@ -23,6 +23,7 @@
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
 #include "csdr_app.h"
+#include "runtime_diag.h"
 #include "lcd_bus_fmc.h"
 #include "pa_overcurrent.h"
 #include "input_scan.h"
@@ -327,6 +328,7 @@ int main(void)
   CSDR_Init();
   MX_USB_DEVICE_Init();
   CSDR_VerifyIRQConfig();
+  RuntimeDiag_WatchdogStart();   /* last: init has waits longer than its 2 s */
   /* USER CODE END 2 */
 
   /* Infinite loop */
@@ -1295,8 +1297,8 @@ void MPU_Config(void)
 void Error_Handler(void)
 {
   /* USER CODE BEGIN Error_Handler_Debug */
-  /* User can add his own implementation to report the HAL error return state */
-  __disable_irq();
+  /* Cuts RF, records the caller and restarts; does not return. */
+  RuntimeDiag_Crash(NULL, CRASH_ERROR_HANDLER, (uint32_t)__builtin_return_address(0));
   while (1)
   {
   }

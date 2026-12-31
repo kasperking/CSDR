@@ -13,6 +13,7 @@
 #include "lcd_dma.h"
 #include "pa_overcurrent.h"
 #include "input_scan.h"
+#include "runtime_diag.h"
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -37,6 +38,16 @@
 
 /* Private function prototypes -----------------------------------------------*/
 /* USER CODE BEGIN PFP */
+/* Naked: MSP must still point at the frame the CPU stacked.  MemManage is a
+ * separate exception here (HAL_MPU_Enable sets MEMFAULTENA); Bus and Usage
+ * faults arrive as HardFault unless they get enabled some day. */
+void NMI_Handler(void)        __attribute__((naked));
+void HardFault_Handler(void)  __attribute__((naked));
+void MemManage_Handler(void)  __attribute__((naked));
+void BusFault_Handler(void)   __attribute__((naked));
+void UsageFault_Handler(void) __attribute__((naked));
+#define CRASH_FROM_ISR(code)  __asm volatile("mrs r0, msp\n movs r1, %0\n movs r2, #0\n" \
+                                             " b RuntimeDiag_Crash\n" :: "i" (code))
 
 /* USER CODE END PFP */
 
@@ -68,7 +79,7 @@ extern PCD_HandleTypeDef  hpcd_USB_OTG_FS;
 void NMI_Handler(void)
 {
   /* USER CODE BEGIN NonMaskableInt_IRQn 0 */
-
+  CRASH_FROM_ISR(CRASH_NMI);
   /* USER CODE END NonMaskableInt_IRQn 0 */
   /* USER CODE BEGIN NonMaskableInt_IRQn 1 */
    while (1)
@@ -83,7 +94,7 @@ void NMI_Handler(void)
 void HardFault_Handler(void)
 {
   /* USER CODE BEGIN HardFault_IRQn 0 */
-
+  CRASH_FROM_ISR(CRASH_CPU_FAULT);
   /* USER CODE END HardFault_IRQn 0 */
   while (1)
   {
@@ -98,7 +109,7 @@ void HardFault_Handler(void)
 void MemManage_Handler(void)
 {
   /* USER CODE BEGIN MemoryManagement_IRQn 0 */
-
+  CRASH_FROM_ISR(CRASH_CPU_FAULT);
   /* USER CODE END MemoryManagement_IRQn 0 */
   while (1)
   {
@@ -113,7 +124,7 @@ void MemManage_Handler(void)
 void BusFault_Handler(void)
 {
   /* USER CODE BEGIN BusFault_IRQn 0 */
-
+  CRASH_FROM_ISR(CRASH_CPU_FAULT);
   /* USER CODE END BusFault_IRQn 0 */
   while (1)
   {
@@ -128,7 +139,7 @@ void BusFault_Handler(void)
 void UsageFault_Handler(void)
 {
   /* USER CODE BEGIN UsageFault_IRQn 0 */
-
+  CRASH_FROM_ISR(CRASH_CPU_FAULT);
   /* USER CODE END UsageFault_IRQn 0 */
   while (1)
   {

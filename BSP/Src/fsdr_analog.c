@@ -7,6 +7,7 @@
 
 #include "fsdr_analog.h"
 #include "csdr_app.h"
+#include "runtime_diag.h"
 #include "stm32h7xx_ll_adc.h"   /* factory-calibration macros for the die sensor */
 #include <math.h>
 #include <string.h>
@@ -173,6 +174,7 @@ void PWR_Init(void)
 void PWR_BootGuard(void)
 {
   /* USER CODE BEGIN PWR_BootGuard_0 */
+  RuntimeDiag_BootCause();   /* reads the reset flags cleared below */
 #if PWR_BOOT_REQUIRE_BUTTON
   bool por = (__HAL_RCC_GET_FLAG(RCC_FLAG_PORRST) != 0U) ||
              (__HAL_RCC_GET_FLAG(RCC_FLAG_BORRST) != 0U);
@@ -205,7 +207,9 @@ void PWR_Shutdown(void)
   /* USER CODE BEGIN PWR_Shutdown_0 */
   HAL_GPIO_WritePin(PW_HOLD_GPIO_Port, PW_HOLD_Pin, GPIO_PIN_RESET);
   s_pwr_held = false;
-  while (1) { __WFI(); }
+  /* PW still held keeps the supply up after the latch opens.  Without the kick
+   * the watchdog would restart the radio, which latches the supply again. */
+  while (1) { RuntimeDiag_WatchdogKick(); __WFI(); }
   /* USER CODE END PWR_Shutdown_0 */
 }
 

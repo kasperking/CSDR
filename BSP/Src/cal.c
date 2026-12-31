@@ -940,7 +940,7 @@ static void txiq_test_run(void)
     CSDR_PollTxSequencing();
     PA_OC_HandleFaultInLoop();
     uint32_t now = HAL_GetTick();
-    RuntimeDiag_WatchdogRefreshIfHealthy(now);
+    RuntimeDiag_WatchdogKick();
     if ((now - t_pa)     >=   20U) { t_pa     = now; PA_Protect_Update(); }
     if ((now - t_analog) >=  100U) { t_analog = now; Analog_Update(); }
     if ((now - t_fan)    >= 1000U) { t_fan    = now; Fan_Update(g_analog.temp_c); }
@@ -1035,9 +1035,8 @@ static bool swr_cal_prompt(const char *l1, const char *l2)
   Key_Sync(&k_enc); Key_Sync(&k_f4);
   render_gps_status(l1, l2);
   for (;;) {
-    Input_Scan();
+    CSDR_ProcessAudioPending();   /* audio/USB alive; also Input_Scan and watchdog */
     Key_Poll(&k_enc); Key_Poll(&k_f4);
-    RuntimeDiag_WatchdogRefreshIfHealthy(HAL_GetTick());
     if (Key_Press(&k_enc)) return true;
     if (Key_Press(&k_f4))  return false;
   }
@@ -1074,7 +1073,7 @@ static bool swr_cal_measure(float *gamma_raw, uint32_t *fwd_mw, const char **why
       CSDR_PollTxSequencing();
       PA_OC_HandleFaultInLoop();
       uint32_t now = HAL_GetTick();
-      RuntimeDiag_WatchdogRefreshIfHealthy(now);
+      RuntimeDiag_WatchdogKick();
       if ((now - t_pa) >=  20U) { t_pa = now; PA_Protect_Update(); }
       if ((now - t_an) >= 100U) { t_an = now; Analog_Update(); }
       uint32_t el = now - t0;

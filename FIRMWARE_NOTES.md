@@ -535,6 +535,13 @@ Frame must be **37 data characters** before `;` (38 total). Hamlib 4.7.1 `kenwoo
 - Bias source default DAC (`PA_BIAS_SRC_DEFAULT`; trimmer path DNP). EEPROM `pa_bias_src`: 1 = DAC, 2 = FIXED, 0 = old blob → default.
 - `CSDR_PrepareShutdown` drops PA_BIAS_EN before the power-off animation (Q6 turns off slowly, ~30 ms).
 
+**Hang and crash protection (2027-01-01, `runtime_diag.c`):**
+- A stopped CPU does not stop the transmitter: the circular SAI DMA replays the last block into the QSE. CPU faults and `Error_Handler` go to `RuntimeDiag_Crash()`: PA_BIAS_EN low, SAI muted, 5 ms, T/R released, cause stored in RTC BKP2–7, restart. IWDG1 (2 s) ends every other hang.
+- Three crashes in a row, each within 10 s of its start: the radio stays stopped with RF off; PW still turns it off.
+- After such a restart the INFO strip shows "RESTARTED: SYSTEM HANG" or "RESTARTED: SYSTEM FAULT". `python tools/audio_diag.py crash` prints the cause and address, `... stack` the unused stack.
+- **Any new loop that holds the main loop for more than about 1 s must call `CSDR_ProcessAudioPending()` or `RuntimeDiag_WatchdogKick()`.**
+- The watchdog starts at the end of `main()` init and only a reset stops it. Flash over SWD with `mode=NORMAL` or `UR`, not `HOTPLUG`.
+
 ---
 
 ## 15. Flash Storage

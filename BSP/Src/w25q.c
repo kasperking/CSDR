@@ -6,6 +6,7 @@
 /* USER CODE END Header */
 
 #include "w25q.h"
+#include "runtime_diag.h"
 #include <string.h>
 
 /* USER CODE BEGIN PV */
@@ -141,6 +142,7 @@ HAL_StatusTypeDef W25Q_WaitBusy(W25Q_Handle_t *dev, uint32_t timeout_ms)
     _CS_H(dev);
     if (!(sr & W25Q_SR1_BUSY)) return HAL_OK;
     if ((HAL_GetTick() - t0) > timeout_ms) return HAL_TIMEOUT;
+    RuntimeDiag_WatchdogKick();   /* bounded by timeout_ms; a 64K erase takes up to 2 s */
     HAL_Delay(1U);
   }
   /* USER CODE END W25Q_WaitBusy_0 */

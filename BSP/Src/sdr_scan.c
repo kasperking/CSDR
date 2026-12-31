@@ -127,7 +127,7 @@ static void scan_pump(void)
     Flash_SaveTick(&g_flash);
     PA_OC_HandleFaultInLoop();
     uint32_t now = HAL_GetTick();
-    RuntimeDiag_WatchdogRefreshIfHealthy(now);
+    RuntimeDiag_WatchdogKick();
     if ((now - t_pa)     >=  20U) { t_pa     = now; PA_Protect_Update(); }
     if ((now - t_analog) >= 100U) { t_analog = now; Analog_Update(); }
 }

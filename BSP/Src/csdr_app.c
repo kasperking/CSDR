@@ -1065,6 +1065,9 @@ void CSDR_Init(void)
    * release doesn't latch the FN layer. */
   Key_Sync(&k_pw);
 
+  if (g_crash.code != CRASH_NONE)
+    SDR_UI_ShowMessage(g_crash.code == CRASH_WATCHDOG ? "RESTARTED: SYSTEM HANG"
+                                                      : "RESTARTED: SYSTEM FAULT");
   g_sdr.pwr_hold = true;
 }
 
@@ -1423,6 +1426,7 @@ static void csdr_cat_ptt_guard(uint32_t now)
  * render trip the USB ring throttle path hundreds of times per second. */
 void CSDR_ProcessAudioPending(void)
 {
+  RuntimeDiag_WatchdogKick();   /* full-screen pages and waits pump through here */
   csdr_process_audio_pending();
 #if LCD_SHOT_ENABLE
   LCD_Wait();
@@ -1834,7 +1838,7 @@ void CSDR_Loop(void)
       csdr_draw_hw_fault_warning();
     }
     RuntimeDiag_ServiceSlow(now_c);
-    RuntimeDiag_WatchdogRefreshIfHealthy(now_c);
+    RuntimeDiag_WatchdogKick();
     PWR_Poll();
     FlashProto_Process();
     if (g_sdr.usb_mode != 0U) {
@@ -2156,7 +2160,7 @@ void CSDR_Loop(void)
   csdr_cat_ptt_guard(now);
 
   RuntimeDiag_ServiceSlow(now);
-  RuntimeDiag_WatchdogRefreshIfHealthy(now);
+  RuntimeDiag_WatchdogKick();
 
   if (now - t_cat    >= 10U) {
     t_cat = now;
