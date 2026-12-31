@@ -162,12 +162,8 @@ static inline void LCD_WriteData16(uint16_t data)
 
 /* Core LCD operations — colors are raw RGB565 (no byte-swap) */
 void LCD_SetWindow(uint16_t x0, uint16_t y0, uint16_t x1, uint16_t y1);
-void LCD_WritePixel(uint16_t x, uint16_t y, uint16_t color);
 void LCD_FillRect(uint16_t x0, uint16_t y0, uint16_t x1, uint16_t y1, uint16_t color);
 void LCD_Clear(uint16_t color);
-
-/* Raw RGB565 buffer write — caller owns SetWindow/RAMWR context */
-void LCD_WriteDataBuffer(const uint16_t *buf, uint32_t count);
 
 /* ── UI push helpers ─────────────────────────────────────────────────────────
  * Zone buffers from sdr_ui.c use the SWAP16 byte-swap convention inherited

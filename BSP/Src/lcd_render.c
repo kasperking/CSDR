@@ -22,21 +22,11 @@ static uint16_t s_line[LCD_W] CACHED_RAM;
 
 /* USER CODE BEGIN 0 */
 
-/* ── LCD_LineFill / Rect ── */
+/* ── LCD_LineFill ── */
 void LCD_LineFill(uint16_t *ln, uint16_t x0, uint16_t w, uint16_t color)
 { uint16_t sw=SWAP16(color);
   uint16_t x1=(uint16_t)(x0+w); if(x1>LCD_W)x1=LCD_W;
   for(uint16_t x=x0;x<x1;x++) ln[x]=sw; }
-
-void LCD_LineRect(uint16_t *ln, uint16_t x0, uint16_t w,
-                  uint16_t row, uint16_t total_h,
-                  uint16_t border, uint16_t fill, uint16_t border_color)
-{ uint16_t x1=(uint16_t)(x0+w); if(x1>LCD_W)x1=LCD_W;
-  bool top=(row==0), bot=(row==total_h-1U);
-  uint16_t sb=SWAP16(border_color), sf=SWAP16(fill);
-  for(uint16_t x=x0;x<x1;x++){
-    bool edge=(x==x0)||(x==x1-1U)||top||bot;
-    ln[x]= edge ? sb : sf; } }
 
 /* ── Anti-aliased fonts ────────────────────────────────────────────────────
  * Glyph data: aa_font_data.h (generated, included only here).  Coverage is

@@ -263,10 +263,6 @@ void SDR_UI_DrawVFO(const SDR_UI_State_t *ui);
 void SDR_UI_DrawSidebarRight(const SDR_UI_State_t *ui);
 void SDR_UI_DrawMeter(const SDR_UI_State_t *ui);
 
-/* Convenience wrappers (backward compat) */
-void SDR_UI_DrawTopBar(const SDR_UI_State_t *ui);
-void SDR_UI_DrawStatusPanel(const SDR_UI_State_t *ui);
-
 /* Spectrum: full redraw, single FMC burst.
  * bw_lo_ratio / bw_hi_ratio: signed passband extents (fraction of ADC rate)
  * left/right of the carrier column; negative = edge on the opposite side
@@ -335,7 +331,6 @@ void SDR_UI_GetSpecSkipStats(uint32_t *skip_hits, uint32_t *draw_hits);
 
 /* Waterfall adaptive-skip control (called by csdr_app) */
 void SDR_UI_SetWaterfallSuppressed(bool suppressed);
-bool SDR_UI_GetWaterfallSuppressed(void);
 
 /* TX mode UI policy.
  *   SetTXMode(true)  — no-op; SPEC+WF blanking deferred to first DrawTXSpectrum call.

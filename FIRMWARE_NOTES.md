@@ -558,7 +558,7 @@ Settings: 4 sectors at `0x000000` used in turn, each copy with a sequence number
 
 **RAM_D1 sections** (`STM32H750VBTX_FLASH.ld`, MPU set in `main.c`): `.DMA_SRAM` is not cacheable and holds the SAI buffers; `.cached_ram` starts on the next 64 KB boundary, is cacheable and is for the CPU only. Never give a `CACHED_RAM` buffer to a DMA.
 
-**Flash constraint:** 128 KB is tight — heavy stub use for diagnostics and lesser-used CAT commands.
+**Flash:** about 280 KB of the 2 MB on the STM32H743. Some lesser-used CAT commands are still stubs with fixed replies.
 
 ### Hardware config tool
 
@@ -603,9 +603,9 @@ Editable via Menu → Calibration:
 
 | # | Issue | Status |
 |---|-------|--------|
-| 1 | **TX FM/CW modulation** is AM placeholder — no phase integrator, no deviation control, no pre-emphasis | Open |
-| 2 | **NR (Noise Reduction)** — stub, not implemented | Open |
-| 3 | **128 KB flash** is tight; several CAT commands are stubs with fixed replies | Ongoing |
+| 1 | **TX FM modulation** was an AM placeholder; now a real modulator, ±5 kHz deviation with pre-emphasis | Fixed 2026-07-05 |
+| 2 | **NR (Noise Reduction)** — NR1 line enhancer (`sdr_dsp.c`), NR2 spectral (`nr_spec.c`) | Done 2026-07-02 |
+| 3 | Several CAT commands are stubs with fixed replies | Ongoing |
 | 4 | **CMSIS FFT mirror bug** — twiddle factors use +exponent convention; fix: pre-conjugate `buf[i].im` in `FFT_Precomp` before `arm_cfft_f32` | Fixed 2026-05-24 |
 | 5 | **USB Audio RX hard-lock** — never call `USB_Audio_WriteRX` from DMA ISR | Fixed; must not regress |
 | 6 | **Hamlib RIG_EPROTO** — `CAT_BuildIF` must emit exactly 37 data chars before `;`; P15 `'0'` at offset [36] | Fixed 2026-05-28 |
@@ -628,6 +628,17 @@ Editable via Menu → Calibration:
 | `BSP/Src/csdr_app.c` | Main loop, mode dispatch, CAT integration |
 | `BSP/Src/sdr_dsp.c` | All DSP: NCO, FFT, FIR, AGC, demod, Hilbert, TX |
 | `BSP/Src/sdr_ui.c` | Display rendering, S-meter, menu overlay |
-| `BSP/Src/usb_cat.c` | CAT protocol handler (`CAT_BuildIF` at ~line 860) |
+| `BSP/Src/lcd_bus_fmc.c` | LCD bus, panel init, pixel pushes, panel health check |
+| `BSP/Src/nr_spec.c` | NR2 spectral noise reduction |
+| `BSP/Src/menu.c`, `cal.c` | Menu; full-screen Calibration pages |
+| `BSP/Src/ft8_*.c`, `kiss_fft*.c` | FT8 receiver (ft8_lib port) and its full-screen page |
+| `BSP/Src/pa_protect.c`, `pa_overcurrent.c`, `pa_bias.c` | PA protection, INA226 current trip, bias |
+| `BSP/Src/si5351.c`, `bpf_lpf.c`, `atu.c` | LO, band filters, antenna tuner |
+| `BSP/Src/w25q.c`, `spi_assets.c`, `usb_flash_proto.c` | SPI flash, settings, flashing over CAT |
+| `BSP/Src/runtime_diag.c` | Audio deadline counters, watchdog, crash record |
+| `BSP/Inc/mem_sections.h` | `CACHED_RAM` and the rule for DMA buffers |
+| `BSP/Src/usb_cat.c` | CAT protocol handler |
 | `BSP/Src/usb_audio.c` | USB Audio streaming, ring buffer, drift correction |
 | `tools/hw_config.py` | Hardware config generator |
+| `tools/audio_diag.py` | Audio/USB measurements, stack and crash record over ST-Link |
+| `tools/lcd_shot.py` | Screenshot read back from the LCD (`LCD_SHOT_ENABLE 1`) |

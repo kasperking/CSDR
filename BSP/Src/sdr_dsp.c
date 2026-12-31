@@ -123,11 +123,11 @@ static uint8_t s_fft_tw_init = 0U;
 /* USER CODE END PV */
 
 /* USER CODE BEGIN PFP */
-static void bit_reverse(Complex_f *buf, uint16_t n);
 static void FFT_Precomp(Complex_f *buf, uint16_t n);
 /* USER CODE END PFP */
 
 /* USER CODE BEGIN 0 */
+#ifndef SDR_USE_CMSIS_FFT
 static void bit_reverse(Complex_f *buf, uint16_t n)
 {
   uint16_t i, j = 0U;
@@ -139,6 +139,7 @@ static void bit_reverse(Complex_f *buf, uint16_t n)
     if (i < j) { Complex_f tmp = buf[i]; buf[i] = buf[j]; buf[j] = tmp; }
   }
 }
+#endif
 /* FFT with precomputed twiddle table — eliminates per-stage sinf/cosf and
  * per-butterfly incremental twiddle rotation (saves ~4 FP mults per butterfly).
  * Requires s_fft_tw_cos/sin built by DSP_Init before first call.
@@ -738,37 +739,6 @@ void FFT_Hann_Window(float *w, uint16_t n)
   for (uint16_t i = 0U; i < n; i++)
     w[i] = 0.5f - 0.5f * cosf(DSP_TWO_PI * (float)i / (float)(n - 1U));
   /* USER CODE END FFT_Hann_Window_0 */
-}
-
-void FFT_Radix2(Complex_f *buf, uint16_t n)
-{
-  /* USER CODE BEGIN FFT_Radix2_0 */
-  bit_reverse(buf, n);
-  for (uint16_t len = 2U; len <= n; len <<= 1U)
-  {
-    float ang = -DSP_TWO_PI / (float)len;
-    float wr  = cosf(ang);
-    float wi  = sinf(ang);
-    for (uint16_t i = 0U; i < n; i += len)
-    {
-      float cr = 1.0f, ci = 0.0f;
-      for (uint16_t j = 0U; j < (len >> 1U); j++)
-      {
-        uint16_t  even = i + j;
-        uint16_t  odd  = i + j + (len >> 1U);
-        Complex_f u    = buf[even];
-        Complex_f v;
-        v.re = buf[odd].re * cr - buf[odd].im * ci;
-        v.im = buf[odd].re * ci + buf[odd].im * cr;
-        buf[even].re = u.re + v.re; buf[even].im = u.im + v.im;
-        buf[odd].re  = u.re - v.re; buf[odd].im  = u.im - v.im;
-        float new_cr = cr * wr - ci * wi;
-        ci = cr * wi + ci * wr;
-        cr = new_cr;
-      }
-    }
-  }
-  /* USER CODE END FFT_Radix2_0 */
 }
 
 void FFT_ComputeMag_dB(const Complex_f *buf, float *mag_db,

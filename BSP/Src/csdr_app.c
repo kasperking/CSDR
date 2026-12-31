@@ -2036,7 +2036,7 @@ void CSDR_Loop(void)
       bool spec_ring_pressure = g_usb_audio.rx_streaming &&
                                 (g_usb_audio.rx_overrun_pending ||
                                  (g_usb_audio.rx_count > USB_AUDIO_OVERRUN_BYTES));
-      /* Do NOT use RuntimeDiag_IsUiOverload() here: that flag reflects waterfall
+      /* Do NOT use the waterfall load flag (dbg_ui_load_high) here: it reflects waterfall
        * suppression state and creates a circular feedback loop that permanently
        * kills spectrum whenever waterfall is suppressed (even spuriously). */
       if (spec_ring_pressure) {
@@ -2262,8 +2262,10 @@ void CSDR_Loop(void)
       csdr_apply_nco_if();
     }
     /* Debounced freq save: write flash 3 s after the last freq change,
-     * or immediately if flrig disconnected with a pending unsaved change. */
-    if (s_save_on_disconnect || (s_freq_save_tick && (now - s_freq_save_tick) >= 3000U)) {
+     * or immediately if flrig disconnected with a pending unsaved change.
+     * Fresh tick: CAT_Process above may have armed it after `now` was read, and
+     * the difference would wrap and save on every CAT step. */
+    if (s_save_on_disconnect || (s_freq_save_tick && (HAL_GetTick() - s_freq_save_tick) >= 3000U)) {
       s_freq_save_tick      = 0U;
       s_save_on_disconnect  = false;
       csdr_save_settings();
@@ -2485,11 +2487,6 @@ void HAL_SAI_ErrorCallback(SAI_HandleTypeDef *h)
   /* Restarting here failed (DMA stream still locked by its own abort interrupt)
    * and left the radio silent until the next power cycle. */
   s_sai_restart_req = true;
-}
-
-void HAL_SPI_TxCpltCallback(SPI_HandleTypeDef *h)
-{
-  (void)h;
 }
 
 /* ══════════════════════════════════════════════════════════
@@ -5105,9 +5102,6 @@ static uint8_t cat_get_cw_wpm(void) { return g_sdr.cw_wpm; }
 static void    cat_set_usb_stream(uint8_t m) { g_sdr.usb_iq_stream = (m == 0U); g_sdr.display_dirty |= DIRTY_SBR; }
 static uint8_t cat_get_usb_stream(void)      { return g_sdr.usb_iq_stream ? 0U : 1U; }
 
-int32_t *CSDR_GetTxBuf(void) { return s_tx_buf; }
-int32_t *CSDR_GetRxBuf(void) { return s_rx_buf; }
-
 /* Called from main() AFTER MX_USB_DEVICE_Init() so OTG_FS priority is live.
  * Priority encoding (STM32H7, NVIC_PRIORITYGROUP_4):
  *   HAL_NVIC_SetPriority(x, N, 0) → N in IPR; lower N = higher urgency.
@@ -5128,4 +5122,3 @@ void CSDR_VerifyIRQConfig(void)
 #endif
   }
 }
-void CSDR_ClearDspFlags(void) { s_rx_ready_seq[0] = s_rx_done_seq[0]; s_rx_ready_seq[1] = s_rx_done_seq[1]; }

@@ -460,11 +460,6 @@ void SDR_UI_SetWaterfallSuppressed(bool suppressed)
   s_wf_suppressed = suppressed;
 }
 
-bool SDR_UI_GetWaterfallSuppressed(void)
-{
-  return s_wf_suppressed;
-}
-
 /* Forward declaration — defined later in this file */
 static void     draw_footer_rows(uint32_t half_hz);
 /* FFT bins on each side of the carrier in the TX panel; 0 = the footer shows
@@ -2043,20 +2038,6 @@ void SDR_UI_SetClock(uint8_t h, uint8_t m, uint8_t s)
 void SDR_UI_GetClock(uint8_t *h, uint8_t *m, uint8_t *s)
 {
   RTC_Clock_GetTime(h, m, s);
-}
-
-/* ── Compat wrappers ─────────────────────────────────────────────────────── */
-void SDR_UI_DrawTopBar(const SDR_UI_State_t *ui)
-{
-  SDR_UI_DrawHeader(ui);
-  SDR_UI_DrawVFO(ui);
-  SDR_UI_DrawMeter(ui);
-}
-
-void SDR_UI_DrawStatusPanel(const SDR_UI_State_t *ui)
-{
-  SDR_UI_DrawSidebarLeft(ui);
-  SDR_UI_DrawSidebarRight(ui);
 }
 
 /* Push columns [x_lo..x_hi] of a full-width (SPEC_W) zone buffer of h rows to

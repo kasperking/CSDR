@@ -35,9 +35,6 @@ extern "C" {
 
 /* ── Line-buffer render helpers ─────────────────────── */
 void LCD_LineFill(uint16_t *ln, uint16_t x0, uint16_t w, uint16_t color);
-void LCD_LineRect(uint16_t *ln, uint16_t x0, uint16_t w,
-                  uint16_t row, uint16_t total_h, uint16_t border,
-                  uint16_t fill, uint16_t border_color);
 
 /* ── Anti-aliased fonts (tools/gen_aa_fonts.py → aa_font_data.h) ─────────── *
  * Proportional TrueType-derived glyphs, 4-bit coverage, one ink box each.

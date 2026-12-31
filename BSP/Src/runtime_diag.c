@@ -118,19 +118,6 @@ void RuntimeDiag_SetFault(uint32_t fault_mask)
   __set_PRIMASK(primask);
 }
 
-void RuntimeDiag_ClearFaults(uint32_t fault_mask)
-{
-  uint32_t primask = __get_PRIMASK();
-  __disable_irq();
-  runtime_fault_flags &= ~fault_mask;
-  __set_PRIMASK(primask);
-}
-
-uint32_t RuntimeDiag_GetFaults(void)
-{
-  return runtime_fault_flags;
-}
-
 void RuntimeDiag_AudioBlockBegin(void)
 {
   s_audio_block_start_cyc = DWT->CYCCNT;
@@ -379,11 +366,6 @@ void RuntimeDiag_WfSkipReport(uint32_t skip_count, bool load_high)
 {
   s_wf_skip_count = skip_count;
   s_ui_load_high  = load_high ? 1U : 0U;
-}
-
-bool RuntimeDiag_IsUiOverload(void)
-{
-  return (s_ui_load_high != 0U);
 }
 
 void RuntimeDiag_LcdChunkReport(uint32_t chunk_count, uint32_t abort_count,

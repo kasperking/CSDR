@@ -227,14 +227,10 @@ extern SwrCal_t     g_swr_cal[BAND_COUNT];    /* per-band SWR coupler cal (fsdr_
 
 void CSDR_Init(void);
 
-int32_t *CSDR_GetTxBuf(void);
-int32_t *CSDR_GetRxBuf(void);
-void     CSDR_ClearDspFlags(void);
-
 /* Drain pending SAI DMA halves into the USB ring.
  * ONLY call from top-level CSDR_Loop context.
- * DO NOT call from inside LCD/FMC strip loops — causes USB ring throttle
- * runaway due to BASEPRI/DMA TC ISR interaction (confirmed by testing). */
+ * DO NOT call from inside LCD/FMC strip loops: repeated calls within one
+ * render once caused a USB ring throttle runaway. */
 void CSDR_ProcessAudioPending(void);
 
 void CSDR_Loop(void);

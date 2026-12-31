@@ -461,11 +461,6 @@ static void cat_tx_enqueue(const char *s)
     cat_fifo_snap('E');
 }
 
-void CAT_SendResponse(const char *resp)
-{
-    cat_tx_enqueue(resp);
-}
-
 /* =========================================================
  * Forensic helpers
  * ========================================================= */

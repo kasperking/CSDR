@@ -67,38 +67,6 @@ void LCD_WriteData8(uint8_t data)
     *LCD_FMC_DATA_ADDR = (lcd_bus_t)data;
 }
 
-/* ── LCD_WriteDataBuffer ──────────────────────────────────────────────────────
- * Raw RGB565 buffer (NOT SWAP16 encoded): sends each pixel to the LCD.
- * 8-bit mode : MSB then LSB per pixel (two byte-writes).
- * 16-bit mode: single halfword-write per pixel.
- * 4× loop unroll reduces branch overhead for large spectrum/waterfall blasts.
- */
-void LCD_WriteDataBuffer(const uint16_t *buf, uint32_t count)
-{
-#if HW_FMC_16BIT
-    while (count >= 4U) {
-        *LCD_FMC_DATA_ADDR = (lcd_bus_t)buf[0];
-        *LCD_FMC_DATA_ADDR = (lcd_bus_t)buf[1];
-        *LCD_FMC_DATA_ADDR = (lcd_bus_t)buf[2];
-        *LCD_FMC_DATA_ADDR = (lcd_bus_t)buf[3];
-        buf += 4U; count -= 4U;
-    }
-    while (count--) { *LCD_FMC_DATA_ADDR = (lcd_bus_t)*buf++; }
-#else
-    while (count >= 4U) {
-        *LCD_FMC_DATA_ADDR = (lcd_bus_t)(buf[0] >> 8); *LCD_FMC_DATA_ADDR = (lcd_bus_t)(buf[0]);
-        *LCD_FMC_DATA_ADDR = (lcd_bus_t)(buf[1] >> 8); *LCD_FMC_DATA_ADDR = (lcd_bus_t)(buf[1]);
-        *LCD_FMC_DATA_ADDR = (lcd_bus_t)(buf[2] >> 8); *LCD_FMC_DATA_ADDR = (lcd_bus_t)(buf[2]);
-        *LCD_FMC_DATA_ADDR = (lcd_bus_t)(buf[3] >> 8); *LCD_FMC_DATA_ADDR = (lcd_bus_t)(buf[3]);
-        buf += 4U; count -= 4U;
-    }
-    while (count--) {
-        *LCD_FMC_DATA_ADDR = (lcd_bus_t)(*buf >> 8);
-        *LCD_FMC_DATA_ADDR = (lcd_bus_t)(*buf++);
-    }
-#endif
-}
-
 /* ── LCD_PushWindow ───────────────────────────────────────────────────────────
  * Sets the CASET/RASET window then writes a SWAP16-encoded pixel buffer.
  *
@@ -168,12 +136,6 @@ void LCD_SetWindow(uint16_t x0, uint16_t y0, uint16_t x1, uint16_t y1)
     LCD_WriteData8((uint8_t)(y1));
 
     LCD_WriteCmd(ST7796_RAMWR);
-}
-
-void LCD_WritePixel(uint16_t x, uint16_t y, uint16_t color)
-{
-    LCD_SetWindow(x, y, x, y);
-    LCD_WriteData16(color);
 }
 
 void LCD_FillRect(uint16_t x0, uint16_t y0, uint16_t x1, uint16_t y1, uint16_t color)

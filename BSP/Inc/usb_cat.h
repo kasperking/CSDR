@@ -463,12 +463,6 @@ void CAT_DropPending(CAT_Handle_t *cat);
 void CAT_FlushTX (CAT_Handle_t *cat);  /*!< Call from main loop to flush TX queue */
 
 /**
-  * @brief  Gửi chuỗi response qua USB CDC.
-  *         Gọi nội bộ sau khi parse lệnh.
-  */
-void CAT_SendResponse(const char *resp);
-
-/**
   * @brief  Tạo chuỗi IF (Information) response từ trạng thái SDR hiện tại.
   * @param  buf  Output buffer (≥100 byte)
   */

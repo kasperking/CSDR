@@ -78,8 +78,6 @@ extern volatile uint32_t runtime_fault_flags;
 
 void RuntimeDiag_Init(void);
 void RuntimeDiag_SetFault(uint32_t fault_mask);
-void RuntimeDiag_ClearFaults(uint32_t fault_mask);
-uint32_t RuntimeDiag_GetFaults(void);
 
 void RuntimeDiag_AudioBlockBegin(void);
 void RuntimeDiag_AudioBlockEnd(void);
@@ -94,12 +92,6 @@ void RuntimeDiag_ResetPeaks(void);
 
 /* Report waterfall adaptive-skip state from the main-loop waterfall tick */
 void RuntimeDiag_WfSkipReport(uint32_t skip_count, bool load_high);
-
-/* Quick overload query used by sdr_ui between LCD chunks.
- * Returns true when the adaptive waterfall hysteresis flag is raised,
- * signalling that the system is under enough load to warrant aborting
- * a partially-rendered waterfall strip rather than stalling further. */
-bool RuntimeDiag_IsUiOverload(void);
 
 /* Called by sdr_ui after every waterfall render to sync chunk counters
  * into the runtime-diag snapshot.  Passing the cumulative totals is safe
