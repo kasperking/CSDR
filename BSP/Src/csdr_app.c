@@ -1144,10 +1144,10 @@ static void csdr_process_audio_half(uint8_t half)
     if (g_dsp.mic_buf != NULL) g_dsp.mic_buf = rx;
     DSP_ProcessTX(&g_dsp, tx, CSDR_AUDIO_BLOCK_SIZE);
   } else {
-    DSP_Process(&g_dsp, rx, tx, CSDR_AUDIO_BLOCK_SIZE);
-  }
     /* Track mode: tuning moves the marker, not the centre. */
     DSP_SetDisplayCentre((uint32_t)((int32_t)g_sdr.freq_hz - g_sdr.marker_offset_hz));
+    DSP_Process(&g_dsp, rx, tx, CSDR_AUDIO_BLOCK_SIZE);
+  }
   /* Every codec write stops the SAI clock for 76 µs (WM8731_QuietSai), i.e. a
    * T/R cycle takes ~58 B out of the RX ring and quick switching ran it dry.
    * While transmitting the PC gets silence, so top the ring up here, one packet
