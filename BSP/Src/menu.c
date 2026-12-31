@@ -72,6 +72,7 @@ static int32_t _atuon_val, _atuauto_val, _atubyp_val;
 
 /* System group */
 static int32_t _fan_val;   /* mirrors Fan_IsEnabled(), refreshed on menu open like the ATU block */
+static int32_t _spk_val;   /* mirrors CSDR_IsSpeakerAuto(), same scheme */
 static int32_t _bl_val, _usb_val, _iq_stream_val, _tx_src_val;
 static int32_t _clk_val;   /* seconds 0-86399, decomposed to HH:MM:SS for display */
 static int32_t _utcofs_val; /* Time Zone: RTC = UTC + offset (giờ, -12..+14) */
@@ -81,7 +82,7 @@ static uint8_t s_pa_watts = 0U;
 
 static const char *agc_strs[]   = { "SLOW", "FAST", "AUTO" };
 static const char *onoff_strs[] = { "OFF",  "ON"   };
-static const char *fan_strs[]   = { "OFF", "AUTO" };
+static const char *offauto_strs[] = { "OFF", "AUTO" };   /* Cooling Fan, Speaker */
 static const char *nr_strs[]    = { "OFF", "NR1", "NR2" };
 static const char *bc_strs[]    = { "OFF", "BC1", "BC2" };
 static const char *keyer_strs[] = { "STRAIGHT", "IAMBIC-A", "IAMBIC-B" };
@@ -121,6 +122,12 @@ static void apply_utcofs(void)
 static void apply_fan(void)
 {
   Fan_SetEnabled(_fan_val != 0);
+}
+
+/* Speaker: OFF for a line-in on the PHONE jack, which HP_DET cannot see. */
+static void apply_spk(void)
+{
+  CSDR_SetSpeakerAuto(_spk_val != 0);
 }
 
 /* ATU: push straight into the tuner module.  ATU_SetEnabled/SetBypass move
@@ -175,7 +182,7 @@ static const uint8_t s_view_order[] = {
   /* RTTY */
   18, 60, 64,                             /* Decode Baud Shift */
   /* System: everyday → hardware → calibration → info → destructive last */
-  55, 45, 46, 47, 76, 48, 49, 50, 67, 51, /* Clock Backlight USB USBStream Fan ExtPA ATU Calibration About FactoryReset */
+  55, 45, 79, 46, 47, 76, 48, 49, 50, 67, 51, /* Clock Backlight Speaker USB USBStream Fan ExtPA ATU Calibration About FactoryReset */
   /* System → External PA */
   34, 57, 58, 59, 75,                     /* Enable KeyDelay DriveMax ALCInput ALCRange */
   /* System → ATU */
@@ -428,7 +435,8 @@ void Menu_Init(Menu_Handle_t *m)
   m->items[45] = (MenuItem_t){ "Backlight",   MENU_TYPE_INT,   0,100,10,&_bl_val,        NULL,          0U,NULL,NULL,5 };
   m->items[46] = (MenuItem_t){ "USB",         MENU_TYPE_ENUM,  0,0,0,   &_usb_val,       usb_strs,      2U,NULL,NULL,5 };
   m->items[47] = (MenuItem_t){ "USB Stream",  MENU_TYPE_ENUM,  0,0,0,   &_iq_stream_val, iq_stream_strs,2U,NULL,NULL,5 };
-  m->items[76] = (MenuItem_t){ "Cooling Fan", MENU_TYPE_ENUM,  0,0,0,   &_fan_val,       fan_strs,      2U,apply_fan,NULL,5 };
+  m->items[76] = (MenuItem_t){ "Cooling Fan", MENU_TYPE_ENUM,  0,0,0,   &_fan_val,       offauto_strs,  2U,apply_fan,NULL,5 };
+  m->items[79] = (MenuItem_t){ "Speaker",     MENU_TYPE_ENUM,  0,0,0,   &_spk_val,       offauto_strs,  2U,apply_spk,NULL,5 };
   m->items[48] = (MenuItem_t){ "External PA", MENU_TYPE_GROUP, 0,0,0,   NULL,NULL,           0U,NULL,NULL,5 };
   m->items[49] = (MenuItem_t){ "ATU",          MENU_TYPE_GROUP, 0,0,0,   NULL,NULL,           0U,NULL,NULL,5 };
   m->items[50] = (MenuItem_t){ "Calibration", MENU_TYPE_ACTION,0,0,0,   NULL,NULL,           0U,NULL,NULL,5 };
@@ -497,6 +505,7 @@ void Menu_Toggle(Menu_Handle_t *m)
     _atuauto_val = g_atu.auto_tune ? 1 : 0;
     _atubyp_val  = g_atu.bypass    ? 1 : 0;
     _fan_val     = Fan_IsEnabled() ? 1 : 0;
+    _spk_val     = CSDR_IsSpeakerAuto() ? 1 : 0;
     m->time_field = 0U;
   }
   Menu_BuildView(m);

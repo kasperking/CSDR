@@ -243,6 +243,13 @@ void CSDR_Loop(void);
  * cập nhật trong CSDR_Loop.  true = đang cắm tai nghe. */
 bool CSDR_HeadphoneInserted(void);
 
+/* Speaker (menu System → Speaker).  true = AUTO: loa kêu, tự tắt khi HP_DET
+ * nhận tai nghe.  false = OFF: loa luôn tắt — dùng khi cắm jack PHONE vào
+ * line-in, tải ≥ ~10 kΩ hoặc có tụ nối tiếp nên HP_DET không nhận ra.
+ * Chỉ ghi GPIO, không chạm codec/SAI/USB. */
+void CSDR_SetSpeakerAuto(bool on);
+bool CSDR_IsSpeakerAuto(void);
+
 /* Immediate TX/RX transition for full-screen apps (ft8_app beacon).
  * Call ONLY from CSDR_Loop-equivalent context — runs the full apply chain
  * (relays, codec, SI5351, PA_Protect OnTxStart/Stop). */

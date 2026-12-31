@@ -464,6 +464,7 @@ static void csdr_save_settings(void)
   fs.ext_alc_on      = g_sdr.ext_alc_on;
   fs.ext_alc_range   = g_sdr.ext_alc_range;
   fs.fan_off         = Fan_IsEnabled() ? 0U : 1U;       /* 0 = old blob → AUTO */
+  fs.spk_off         = CSDR_IsSpeakerAuto() ? 0U : 1U;  /* 0 = old blob → AUTO */
   fs.ext_pa_on      = g_sdr.ext_pa_on ? 1U : 0U;
   fs.ext_pa_delay_p1 = (uint8_t)(g_sdr.ext_pa_delay_ms + 1U); /* ms+1: 0 = old blob */
   fs.ext_pa_drv      = g_sdr.ext_pa_max_drive;
@@ -616,6 +617,7 @@ void CSDR_Init(void)
       /* Carved from si5351_cal tail: old blobs read 0 → −4 V */
       g_sdr.ext_alc_range = (fs.ext_alc_range <= 2U) ? fs.ext_alc_range : 0U;
       Fan_SetEnabled(fs.fan_off != 1U);   /* 0 = old blob → AUTO */
+      CSDR_SetSpeakerAuto(fs.spk_off != 1U);   /* 0 = old blob → AUTO */
       /* Ext PA: fields carved from si5351_cal tail — 0 = pre-ext-pa blob */
       g_sdr.ext_pa_on       = (fs.ext_pa_on == 1U);
       g_sdr.ext_pa_delay_ms = (fs.ext_pa_delay_p1 >= 1U && fs.ext_pa_delay_p1 <= 51U)
@@ -2508,6 +2510,7 @@ static void csdr_factory_reset(void)
   ATU_SetEnabled(false);
   ATU_SetAuto(false);
   Fan_SetEnabled(true);   /* AUTO is the safe default: harmless with no fan fitted */
+  CSDR_SetSpeakerAuto(true);
   g_sdr.mic_gain         = 50;
   g_sdr.digi_gain        = 70;
   g_sdr.tx_power         = 100U;
@@ -3453,7 +3456,8 @@ static void csdr_refresh_display(void)
     ui.freq_b_hz = g_sdr.vfo_b.freq_hz; /* inactive VFO shown in sub-line */
     ui.active_vfo = g_sdr.active_vfo;
     ui.fn_active  = s_fn_active;
-    ui.hp_inserted = CSDR_HeadphoneInserted();
+    /* Speaker = OFF: audio cũng chỉ ra jack → nhãn "HP", khỏi tưởng loa hỏng */
+    ui.hp_inserted = CSDR_HeadphoneInserted() || !CSDR_IsSpeakerAuto();
 
     if (BandSel_IsOpen()) {
       BandSel_Render();
@@ -3810,6 +3814,7 @@ static bool     s_hp_raw_last    = false;
 static bool     s_hp_primed      = false;
 static uint32_t s_hp_raw_edge_ms = 0U;
 static bool     s_spk_tx_mute    = false;
+static bool     s_spk_auto       = true;   /* menu System → Speaker: false = OFF */
 
 /* Speaker amp gate (SPK_SD = PC13).  Mạch (PCB 2026-12-02):
  *   SPK_SD (pull-up R13 47k lên MCU_VDD) → R27 10k → base Q1 (S8050 NPN,
@@ -3817,12 +3822,13 @@ static bool     s_spk_tx_mute    = false;
  *   lên SPK_VCC 5V.
  * Q1 ĐẢO CỰC:  SPK_SD HIGH → Q1 bão hòa → SHUTDOWN≈0V → amp TẮT;
  *              SPK_SD LOW  → Q1 tắt → SHUTDOWN=5V → amp BẬT.
- * Loa chỉ bật khi KHÔNG TX-mute và KHÔNG cắm tai nghe (HP_DET).
+ * Loa chỉ bật khi menu Speaker = AUTO, KHÔNG TX-mute và KHÔNG cắm tai nghe
+ * (HP_DET).
  * PHONE1.2 để hở (đã bỏ nối PHONE.2→SPK_SD).  Chỉ ghi GPIO — không I2C,
  * không chạm SAI/USB. */
 static void csdr_spk_apply(void)
 {
-  bool on = !s_spk_tx_mute && !s_hp_inserted;
+  bool on = s_spk_auto && !s_spk_tx_mute && !s_hp_inserted;
   HAL_GPIO_WritePin(AUDIO_SD_GPIO_Port, AUDIO_SD_Pin, on ? GPIO_PIN_RESET : GPIO_PIN_SET);
 }
 
@@ -3830,6 +3836,21 @@ static void csdr_spk_set_tx_mute(bool mute)
 {
   s_spk_tx_mute = mute;
   csdr_spk_apply();
+}
+
+void CSDR_SetSpeakerAuto(bool on)
+{
+  s_spk_auto = on;
+  /* Nạp cài đặt lúc boot chạy trước khi codec sẵn sàng: chỉ ghi nhớ, amp vẫn
+   * tắt; csdr_hp_det_poll() lần đầu sẽ áp (tránh bụp loa). */
+  if (!s_hp_primed) return;
+  csdr_spk_apply();
+  g_sdr.display_dirty |= DIRTY_SBL;
+}
+
+bool CSDR_IsSpeakerAuto(void)
+{
+  return s_spk_auto;
 }
 
 static void csdr_hp_det_poll(uint32_t now)
