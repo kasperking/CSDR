@@ -37,6 +37,7 @@ extern "C" {
 #endif
 
 #include <stdint.h>
+#include <stdbool.h>
 #include <stddef.h>
 #include "hw_config_active.h"
 
@@ -180,6 +181,11 @@ void LCD_WriteDataBuffer(const uint16_t *buf, uint32_t count);
  */
 void LCD_PushWindow(uint16_t x0, uint16_t y0, uint16_t x1, uint16_t y1,
                     const uint16_t *buf_swap16, uint32_t npix);
+
+/* Main loop, no LCD DMA in flight: checks the panel twice a second and restarts
+ * it without blocking if noise on the bus has reset it.  True = just restarted,
+ * redraw everything.  Does nothing on a board whose panel cannot be read. */
+bool LCD_HealthPoll(uint32_t now);
 
 /* ── Screen read-back for tools/lcd_shot.py (bench builds only) ──────────────
  * 1 = copy the panel's own GRAM into RAM on request, half a screen at a time;

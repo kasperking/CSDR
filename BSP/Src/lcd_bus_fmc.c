@@ -195,11 +195,33 @@ void LCD_Clear(uint16_t color)
     LCD_FillRect(0U, 0U, LCD_W - 1U, LCD_H - 1U, color);
 }
 
+/* ── Panel reads ─────────────────────────────────────────────────────────────
+ * Reads need NOE to rise between words and a strobe far longer than a write:
+ * extended mode A with its own read timing, only while something is read. */
+static uint32_t s_rd_bcr, s_rd_btr;
+
+static void lcd_read_begin(void)
+{
+    __DSB();
+    s_rd_bcr = FMC_Bank1_R->BTCR[0];
+    s_rd_btr = FMC_Bank1_R->BTCR[1];
+    FMC_Bank1E_R->BWTR[0] = s_rd_btr & 0x300FFFFFU;
+    FMC_Bank1_R->BTCR[1]  = 0x000F80FFU;       /* read: ~0.5 us low, mode A */
+    FMC_Bank1_R->BTCR[0]  = s_rd_bcr | FMC_BCRx_EXTMOD;
+    __DSB();
+}
+
+static void lcd_read_end(void)
+{
+    __DSB();
+    FMC_Bank1_R->BTCR[0] = s_rd_bcr;
+    FMC_Bank1_R->BTCR[1] = s_rd_btr;
+    __DSB();
+}
+
 #if LCD_SHOT_ENABLE
 /* ── Screen read-back (see lcd_bus_fmc.h) ────────────────────────────────────
- * g_lcd_shot_req: 0 idle/done, 1 = rows 0..159, 2 = rows 160..319.
- * Reads need NOE to rise between pixels and a strobe far longer than a write:
- * extended mode A with its own read timing, only while the rows are read. */
+ * g_lcd_shot_req: 0 idle/done, 1 = rows 0..159, 2 = rows 160..319. */
 #if !HW_FMC_16BIT
 #  error "LCD_SHOT_ENABLE: 16-bit bus only"
 #endif
@@ -216,11 +238,7 @@ void LCD_ShotPoll(void)
     uint32_t req = g_lcd_shot_req;
     if (req == 0U || req > 2U) { s_row = 0U; return; }
 
-    uint32_t bcr = FMC_Bank1_R->BTCR[0], btr = FMC_Bank1_R->BTCR[1];
-    FMC_Bank1E_R->BWTR[0] = btr & 0x300FFFFFU;
-    FMC_Bank1_R->BTCR[1]  = 0x000F80FFU;       /* read: ~0.5 us low, mode A */
-    FMC_Bank1_R->BTCR[0]  = bcr | FMC_BCRx_EXTMOD;
-    __DSB();
+    lcd_read_begin();
 
     /* A strobe is lost now and then on long wires and shifts what follows, so
      * read short runs and repeat each until two readings in a row agree. */
@@ -241,11 +259,7 @@ void LCD_ShotPoll(void)
         }
         if (!same) g_lcd_shot_bad++;
     }
-    __DSB();
-
-    FMC_Bank1_R->BTCR[0] = bcr;
-    FMC_Bank1_R->BTCR[1] = btr;
-    __DSB();
+    lcd_read_end();
 
     s_row++;
     if (s_row >= SHOT_ROWS) { s_row = 0U; g_lcd_shot_req = 0U; }
@@ -254,17 +268,26 @@ void LCD_ShotPoll(void)
 
 /* ── ST7796S initialisation sequence ─────────────────────────────────────── */
 
+/* One step of the power-up sequence; returns the ms to wait before the next
+ * one, or LCD_INIT_DONE.  Boot runs the steps with HAL_Delay, LCD_HealthPoll
+ * runs them without blocking the main loop. */
+#define LCD_INIT_DONE    0xFFFFU
+
 #if LCD_CONTROLLER == LCD_PANEL_ST7796
-static void lcd_init_sequence(void)
+static uint16_t lcd_init_step(uint8_t step)
 {
+    switch (step) {
+    case 0U:
     /* Software reset */
     LCD_WriteCmd(ST7796_SWRESET);
-    HAL_Delay(120U);
+    return 120U;
 
+    case 1U:
     /* Sleep out */
     LCD_WriteCmd(ST7796_SLPOUT);
-    HAL_Delay(120U);
+    return 120U;
 
+    case 2U:
     /* Unlock extended command set (level 1 + 2) */
     LCD_WriteCmd(0xF0U); LCD_WriteData8(0xC3U);
     LCD_WriteCmd(0xF0U); LCD_WriteData8(0x96U);
@@ -297,8 +320,9 @@ static void lcd_init_sequence(void)
     /* VCOM */
     LCD_WriteCmd(0xC5U); LCD_WriteData8(0x18U);
 
-    HAL_Delay(120U);
+    return 120U;
 
+    case 3U:
     /* Positive gamma curve */
     LCD_WriteCmd(0xE0U);
     LCD_WriteData8(0xF0U); LCD_WriteData8(0x09U); LCD_WriteData8(0x0BU);
@@ -321,11 +345,16 @@ static void lcd_init_sequence(void)
 
     /* Normal display mode on */
     LCD_WriteCmd(ST7796_NORON);
-    HAL_Delay(10U);
+    return 10U;
 
+    case 4U:
     /* Display on */
     LCD_WriteCmd(ST7796_DISPON);
-    HAL_Delay(25U);
+    return 25U;
+
+    default:
+    return LCD_INIT_DONE;
+    }
 }
 #endif /* LCD_PANEL_ST7796 */
 
@@ -346,12 +375,15 @@ static void lcd_init_sequence(void)
  *  analog registers before leaving sleep avoids a flash of uncalibrated gamma.
  */
 #if LCD_CONTROLLER == LCD_PANEL_ILI9488
-static void lcd_init_sequence(void)
+static uint16_t lcd_init_step(uint8_t step)
 {
+    switch (step) {
+    case 0U:
     /* Software reset — wait 120 ms (worst case per datasheet) */
     LCD_WriteCmd(ILI9488_SWRESET);
-    HAL_Delay(120U);
+    return 120U;
 
+    case 1U:
     /* Positive gamma */
     LCD_WriteCmd(ILI9488_PGAMCTRL);
     LCD_WriteData8(0x00U); LCD_WriteData8(0x03U); LCD_WriteData8(0x09U);
@@ -429,21 +461,114 @@ static void lcd_init_sequence(void)
 
     /* Sleep out — 120 ms before the next command */
     LCD_WriteCmd(ILI9488_SLPOUT);
-    HAL_Delay(120U);
+    return 120U;
 
+    case 2U:
     /* Normal display mode on */
     LCD_WriteCmd(ILI9488_NORON);
-    HAL_Delay(10U);
+    return 10U;
 
+    case 3U:
     /* Display on */
     LCD_WriteCmd(ILI9488_DISPON);
-    HAL_Delay(25U);
+    return 25U;
+
+    default:
+    return LCD_INIT_DONE;
+    }
 }
 #endif /* LCD_PANEL_ILI9488 */
 
 #if (LCD_CONTROLLER != LCD_PANEL_ST7796) && (LCD_CONTROLLER != LCD_PANEL_ILI9488)
 #  error "lcd_bus_fmc.c: no init sequence for this LCD_CONTROLLER (HW_LCD_PANEL)"
 #endif
+
+/* ── Panel health ────────────────────────────────────────────────────────────
+ * Interference can make the panel take a data byte for a command.  01h, the high
+ * byte of any x or y >= 256, is SWRESET: a white, sleeping screen while the
+ * firmware goes on drawing (seen 2026-12-30 after 4 h).  It comes in bursts: a
+ * bench stress test gave one reset per ~500 000 windows for some minutes, with
+ * fast and slow write timing alike, and none in 23 million a little later.  So ask
+ * the panel twice a second (~15 us) and run the init again when it is not in the
+ * state the init left it in.  It keeps its picture meanwhile.
+ * Signature: 0Ah/0Bh/0Ch = 08 E8 55 after SWRESET, 08 00 66 after a RESX pulse. */
+#define LCD_HEALTH_PERIOD_MS  500U
+#define LCD_POWER_OK          0x9CU    /* booster, sleep out, normal mode, display on; not idle */
+#define LCD_SUSPECT_MS        20U      /* a read can fail for a moment: ask again ... */
+#define LCD_SUSPECT_READS     5U       /* ... and restart only if every answer is wrong */
+#define LCD_RECOVER_TRIES     3U       /* a panel that never once answered as expected: give up */
+
+volatile uint32_t g_lcd_recover_count = 0U;   /* times the panel had to be restarted */
+volatile uint32_t g_lcd_read_fail     = 0U;   /* wrong answers, momentary ones included */
+volatile uint32_t g_lcd_recover_regs  = 0U;   /* what it answered then: 0Ah 0Bh 0Ch 0Dh */
+static bool     s_health_on = false;   /* the panel answers reads (LCD_RD wired) */
+static uint8_t  s_image_ok  = 0U;      /* register 0Dh as it reads after the init */
+static bool     s_restart   = false;
+static uint8_t  s_suspect   = 0U;      /* wrong answers in a row */
+static bool     s_seen_ok   = false;
+static uint8_t  s_init_step = 0U;
+static uint8_t  s_init_tries = 0U;
+static uint16_t s_init_wait = 0U;
+static uint32_t s_health_tick = 0U;
+
+static uint8_t lcd_read_reg(uint8_t cmd)
+{
+    LCD_WriteCmd(cmd);
+    __DSB();
+    (void)*LCD_FMC_DATA_ADDR;          /* dummy read */
+    return (uint8_t)*LCD_FMC_DATA_ADDR;
+}
+
+/* 0Ah power mode, 0Bh MADCTL, 0Ch pixel format, 0Dh inversion / scroll: same
+ * on ST7796 and ILI9488. */
+static bool lcd_panel_ok(void)
+{
+    const uint32_t good = ((uint32_t)LCD_POWER_OK << 24) | ((uint32_t)HW_LCD_MADCTL << 16) |
+                          (0x05UL << 8) | s_image_ok;
+    uint32_t v = 0U;
+    lcd_read_begin();
+    for (uint8_t n = 0U; n < 3U; n++) {        /* one bad read is not a dead panel */
+        v  = (uint32_t)lcd_read_reg(0x0AU) << 24;
+        v |= (uint32_t)lcd_read_reg(0x0BU) << 16;
+        v |= (uint32_t)lcd_read_reg(0x0CU) << 8;
+        v |= lcd_read_reg(0x0DU);
+        if ((v & 0xFFFF07FFU) == good) break;
+    }
+    lcd_read_end();
+    if ((v & 0xFFFF07FFU) == good) return true;
+    g_lcd_recover_regs = v;
+    return false;
+}
+
+bool LCD_HealthPoll(uint32_t now)
+{
+    if (!s_health_on) return false;
+
+    if (!s_restart) {
+        if ((now - s_health_tick) < (s_suspect ? LCD_SUSPECT_MS : LCD_HEALTH_PERIOD_MS)) return false;
+        s_health_tick = now;
+        if (lcd_panel_ok()) { s_suspect = 0U; s_seen_ok = true; return false; }
+        g_lcd_read_fail++;
+        if (++s_suspect < LCD_SUSPECT_READS) return false;
+        s_suspect = 0U;
+        g_lcd_recover_count++;
+        s_restart    = true;
+        s_init_tries = 0U;
+        s_init_step  = 0U;
+        s_init_wait  = 0U;
+    }
+    if (s_init_wait != 0U && (now - s_health_tick) <= s_init_wait) return false;
+
+    s_health_tick = now;
+    s_init_wait = lcd_init_step(s_init_step++);
+    if (s_init_wait != LCD_INIT_DONE) return false;
+
+    s_init_wait = 0U;
+    s_init_step = 0U;
+    if (lcd_panel_ok()) { s_restart = false; return true; }
+    if (!s_seen_ok && ++s_init_tries >= LCD_RECOVER_TRIES) { s_restart = false; s_health_on = false; }
+    return false;
+}
 
 /* ── Public init ─────────────────────────────────────────────────────────── */
 
@@ -456,7 +581,7 @@ static void lcd_init_sequence(void)
  *   restart, or warm reboot.  All internal registers return to factory
  *   defaults and the display controller halts any ongoing DBI transfer.
  *
- * Software reset (command 0x01, SWRESET) that follows in lcd_init_sequence():
+ * Software reset (command 0x01, SWRESET) that follows in lcd_init_step(0):
  *   Provides an additional full reset of the ST7796 digital and analog
  *   sections after any startup oscillator transients have settled.  The
  *   datasheet recommends issuing SWRESET after RESX to guarantee a clean
@@ -480,10 +605,21 @@ void LCD_Bus_Init(void)
     HAL_GPIO_WritePin(LCD_RESET_GPIO_Port, LCD_RESET_Pin, GPIO_PIN_RESET);
     HAL_Delay(10U);
     /* Deassert and wait ≥120 ms for display oscillator and analog supply to settle
-     * before the first command (SWRESET in lcd_init_sequence).                    */
+     * before the first command (SWRESET in lcd_init_step).                        */
     HAL_GPIO_WritePin(LCD_RESET_GPIO_Port, LCD_RESET_Pin, GPIO_PIN_SET);
     HAL_Delay(120U);
 #endif
 
-    lcd_init_sequence(); /* begins with SWRESET + 120 ms, then full register prog */
+    /* begins with SWRESET + 120 ms, then full register prog */
+    uint16_t wait;
+    for (uint8_t step = 0U; (wait = lcd_init_step(step)) != LCD_INIT_DONE; step++)
+        HAL_Delay(wait);
+
+    /* Watch the panel only if it can be read at all: a board without LCD_RD
+     * must not restart a healthy panel. */
+    lcd_read_begin();
+    s_health_on = lcd_read_reg(0x0BU) == HW_LCD_MADCTL &&
+                  lcd_read_reg(0x0BU) == HW_LCD_MADCTL;
+    s_image_ok  = lcd_read_reg(0x0DU);
+    lcd_read_end();
 }

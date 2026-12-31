@@ -1381,6 +1381,7 @@ void CSDR_ProcessAudioPending(void)
   LCD_Wait();
   LCD_ShotPoll();
 #endif
+  if (!LCD_IsBusy() && LCD_HealthPoll(HAL_GetTick())) g_sdr.display_dirty |= DIRTY_ALL;
   Flash_SaveTick(&g_flash);   /* saves queued by a full-screen page */
   /* PCA9555 keys (F1-F4/BAND/MODE/TUNE) are only refreshed by Input_Scan()
    * (INT-driven since 06-22).  Full-screen loops that pump here but never
@@ -1768,6 +1769,7 @@ void CSDR_Loop(void)
   LCD_Wait();
   LCD_ShotPoll();
 #endif
+  if (!LCD_IsBusy() && LCD_HealthPoll(HAL_GetTick())) g_sdr.display_dirty |= DIRTY_ALL;
 
   /* PA overcurrent: xử lý fault từ EXTI ISR (tắt TX, báo lỗi UI, xóa INA226 latch) */
   PA_OC_HandleFaultInLoop();
