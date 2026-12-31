@@ -10,7 +10,6 @@
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
 #include "csdr_app.h"
-#include "lcd_dma.h"
 #include "pa_overcurrent.h"
 #include "input_scan.h"
 #include "runtime_diag.h"
@@ -261,16 +260,6 @@ void OTG_FS_IRQHandler(void)
 }
 
 /* USER CODE BEGIN 1 */
-/**
-  * @brief  DMA2 stream0 global interrupt — LCD async pixel DMA.
-  *         Priority 5: below audio DMA (0) and USB (2).
-  *         TC callback in lcd_dma.c clears the busy flag; no other work done.
-  */
-void DMA2_Stream0_IRQHandler(void)
-{
-  LCD_DMA_IRQHandler();
-}
-
 /**
   * @brief  EXTI15_10 — hai nguồn active-LOW falling edge dùng chung vector:
   *           PB13: PA overcurrent ALERT từ INA226 → PA_OC_AlertISR()

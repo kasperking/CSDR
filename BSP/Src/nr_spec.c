@@ -28,6 +28,9 @@
 #include <string.h>
 #include <stdbool.h>
 
+/* Runs in every audio block or frame: speed over size (rest of the build: -Os). */
+#pragma GCC optimize ("O2")
+
 #define NRS_N      512U
 #define NRS_HOP    256U               /* 50 % overlap                */
 #define NRS_BINS   (NRS_N / 2U + 1U)  /* real-signal half-spectrum   */

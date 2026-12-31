@@ -27,7 +27,6 @@
 #include "lcd_bus_fmc.h"
 #include "pa_overcurrent.h"
 #include "input_scan.h"
-#include "lcd_dma.h"
 #include "boot_dfu.h"
 #include "fsdr_analog.h"   /* PWR_BootGuard */
 /* USER CODE END Includes */
@@ -292,6 +291,15 @@ int main(void)
     rg.IsShareable      = MPU_ACCESS_NOT_SHAREABLE;
     rg.IsCacheable      = MPU_ACCESS_NOT_CACHEABLE; /* DMA buffers - bypass cache */
     rg.IsBufferable     = MPU_ACCESS_NOT_BUFFERABLE;
+    HAL_MPU_ConfigRegion(&rg);
+    /* Region 2 over it: from .cached_ram (CPU-only buffers) to the end of
+     * SRAM1 cacheable, write-back.  The subregions below, with the DMA buffers,
+     * are disabled here and stay with region 0. */
+    extern uint32_t _cached_ram_start;
+    rg.Number           = MPU_REGION_NUMBER2;
+    rg.SubRegionDisable = (uint8_t)((1UL << (((uint32_t)&_cached_ram_start - 0x24000000U) >> 16)) - 1U);
+    rg.IsCacheable      = MPU_ACCESS_CACHEABLE;
+    rg.IsBufferable     = MPU_ACCESS_BUFFERABLE;
     HAL_MPU_ConfigRegion(&rg);
     HAL_MPU_Enable(MPU_PRIVILEGED_DEFAULT);
   }
@@ -1079,7 +1087,6 @@ static void MX_FMC_Init(void)
           /* Init LCD only for the DFU confirmation screen; MPU Region 1
            * (Strongly-Ordered, 0x60000000) is installed inside LCD_Bus_Init(). */
           LCD_Bus_Init();
-          LCD_DMA_Init();
           ui_show_dfu_screen();
           HAL_Delay(1000U);
           boot_enter_dfu();   /* never returns */
@@ -1089,11 +1096,6 @@ static void MX_FMC_Init(void)
   /* Normal boot: install MPU Region 1 and bring up LCD bus.
    * Without this region the D-Cache can corrupt 8080-mode writes. */
   LCD_Bus_Init();
-
-  /* Async DMA overlay: DMA2 Stream0, M2M, MEDIUM priority.
-   * Must follow LCD_Bus_Init() (needs FMC + MPU Region 1 already active).
-   * Priority 5 ISR: below audio (0) and USB (2); clears one flag per TC. */
-  LCD_DMA_Init();
   /* USER CODE END FMC_Init 2 */
 }
 

@@ -122,7 +122,11 @@ void LCD_PushWindow(uint16_t x0, uint16_t y0, uint16_t x1, uint16_t y1,
                     const uint16_t *buf, uint32_t npix)
 {
     LCD_SetWindow(x0, y0, x1, y1);
+    LCD_WritePixels(buf, npix);
+}
 
+void LCD_WritePixels(const uint16_t *buf, uint32_t npix)
+{
 #if HW_FMC_16BIT
     while (npix >= 4U) {
         *LCD_FMC_DATA_ADDR = (lcd_bus_t)__builtin_bswap16(buf[0]);

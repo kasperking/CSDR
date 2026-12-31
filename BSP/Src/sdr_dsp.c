@@ -26,6 +26,7 @@
 /* USER CODE END Header */
 
 #include "sdr_dsp.h"
+#include "mem_sections.h"
 #include "lcd_bus_fmc.h"   /* LCD_SHOT_ENABLE */
 /* USER CODE BEGIN Includes */
 #include <math.h>
@@ -69,6 +70,10 @@ volatile uint32_t dbg_agc_nan_resets = 0U;
 static const arm_cfft_instance_f32 *s_cfft_inst;
 static arm_cfft_instance_f32        s_cfft_ram_inst; /* filled from SPI flash tables */
 #endif /* SDR_USE_CMSIS_FFT */
+
+/* Runs in every audio block or frame: speed over size (rest of the build: -Os). */
+#pragma GCC optimize ("O2")
+
 
 /* USER CODE BEGIN PD */
 #define DSP_TWO_PI      6.28318530717958647692f
@@ -240,19 +245,36 @@ void FIR_Init_LPF(FIR_Filter_t *fir, float cutoff_norm, uint16_t taps)
   /* USER CODE END FIR_Init_LPF_0 */
 }
 
+/* sum c[k] * x[-k], k = 0..n-1.  Four accumulators keep the FPU busy while one
+ * multiply-add finishes; a wrap test per tap cost several times the MAC. */
+static inline float fir_mac(const float *c, const float *x, uint32_t n)
+{
+  float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+  for (; n >= 4U; n -= 4U) {
+    a0 += c[0] * x[ 0];
+    a1 += c[1] * x[-1];
+    a2 += c[2] * x[-2];
+    a3 += c[3] * x[-3];
+    c += 4; x -= 4;
+  }
+  for (; n > 0U; n--) a0 += *c++ * *x--;
+  return (a0 + a1) + (a2 + a3);
+}
+
+/* Store one sample without computing an output (decimator, skipped phase) */
+static inline void FIR_Push(FIR_Filter_t *fir, float x)
+{
+  fir->buf[fir->idx] = x;
+  fir->idx = (uint16_t)((fir->idx + 1U < fir->taps) ? (fir->idx + 1U) : 0U);
+}
+
 float FIR_Process(FIR_Filter_t *fir, float x)
 {
   /* USER CODE BEGIN FIR_Process_0 */
-  fir->buf[fir->idx] = x;
-  float    acc = 0.0f;
-  uint16_t k   = fir->idx;
-  for (uint16_t i = 0U; i < fir->taps; i++)
-  {
-    acc += fir->coeff[i] * fir->buf[k];
-    k    = (k == 0U) ? (fir->taps - 1U) : (k - 1U);
-  }
-  fir->idx = (uint16_t)(fir->idx + 1U) % fir->taps;
-  return acc;
+  uint32_t w = fir->idx, n = w + 1U;         /* newest .. slot 0, then the rest */
+  FIR_Push(fir, x);
+  return fir_mac(fir->coeff, &fir->buf[w], n)
+       + fir_mac(&fir->coeff[n], &fir->buf[fir->taps - 1U], fir->taps - n);
   /* USER CODE END FIR_Process_0 */
 }
 
@@ -297,22 +319,31 @@ void ChanFilter_Process(ChanFilter_t *f, float *i, float *q)
   const float *c  = f->coeff;
   const float *ia = &f->buf_i[w + 1U], *ib = &f->buf_i[w + CHF_TAPS];
   const float *qa = &f->buf_q[w + 1U], *qb = &f->buf_q[w + CHF_TAPS];
-  float i0 = 0.0f, i1 = 0.0f, q0 = 0.0f, q1 = 0.0f;
+  float i0 = 0.0f, i1 = 0.0f, i2 = 0.0f, i3 = 0.0f;
+  float q0 = 0.0f, q1 = 0.0f, q2 = 0.0f, q3 = 0.0f;
 
+  /* All sums first, then all multiply-adds: an FPU result is ready 3 cycles
+   * later, and sum and product of one tap back to back made it wait each time.
+   * This filter is over half of the RX DSP load. */
   uint32_t k = CHF_HALF;                                 /* 127 = 31*4 + 3 */
   for (; k >= 4U; k -= 4U) {
-    i0 += c[0] * (ia[0] + ib[ 0]);  q0 += c[0] * (qa[0] + qb[ 0]);
-    i1 += c[1] * (ia[1] + ib[-1]);  q1 += c[1] * (qa[1] + qb[-1]);
-    i0 += c[2] * (ia[2] + ib[-2]);  q0 += c[2] * (qa[2] + qb[-2]);
-    i1 += c[3] * (ia[3] + ib[-3]);  q1 += c[3] * (qa[3] + qb[-3]);
+    float si0 = ia[0] + ib[ 0], sq0 = qa[0] + qb[ 0];
+    float si1 = ia[1] + ib[-1], sq1 = qa[1] + qb[-1];
+    float si2 = ia[2] + ib[-2], sq2 = qa[2] + qb[-2];
+    float si3 = ia[3] + ib[-3], sq3 = qa[3] + qb[-3];
+    float c0 = c[0], c1 = c[1], c2 = c[2], c3 = c[3];
+    i0 += c0 * si0;  q0 += c0 * sq0;
+    i1 += c1 * si1;  q1 += c1 * sq1;
+    i2 += c2 * si2;  q2 += c2 * sq2;
+    i3 += c3 * si3;  q3 += c3 * sq3;
     c += 4; ia += 4; qa += 4; ib -= 4; qb -= 4;
   }
   for (; k > 0U; k--) {
     i0 += c[0] * (ia[0] + ib[0]);   q0 += c[0] * (qa[0] + qb[0]);
     c++; ia++; qa++; ib--; qb--;
   }
-  *i = i0 + i1 + c[0] * ia[0];                           /* centre tap */
-  *q = q0 + q1 + c[0] * qa[0];
+  *i = (i0 + i1) + (i2 + i3) + c[0] * ia[0];             /* centre tap */
+  *q = (q0 + q1) + (q2 + q3) + c[0] * qa[0];
 }
 
 /* ============================================================
@@ -772,8 +803,7 @@ void FFT_ComputeMag_dB(const Complex_f *buf, float *mag_db,
  * the latest one hid most of the signal and made the noise jump.  Runs in the
  * main loop, like DSP_Process and both readers.  Not used in TX. */
 #define FFT_AVG_MAX  16U    /* nobody reads (menu open): start over, stay recent */
-static float    s_fft_avg[DSP_AVG_COUNT][DSP_FFT_SIZE]
-    __attribute__((aligned(32), section(".DMA_SRAM")));
+static float    s_fft_avg[DSP_AVG_COUNT][DSP_FFT_SIZE] CACHED_RAM;
 static uint16_t s_fft_avg_n [DSP_AVG_COUNT];   /* 0 = holds a finished mean */
 static uint32_t s_fft_avg_centre[DSP_AVG_COUNT];
 static uint32_t s_fft_centre;
@@ -916,7 +946,7 @@ void DSP_Init(DSP_State_t *dsp, uint32_t sample_rate)
 
   AGC_Init(&dsp->agc, sample_rate);
   FFT_Hann_Window(dsp->fft_window, DSP_FFT_SIZE);
-  memset(s_fft_avg,   0, sizeof(s_fft_avg));   /* .DMA_SRAM is not cleared at boot */
+  memset(s_fft_avg,   0, sizeof(s_fft_avg));   /* .cached_ram is not cleared at boot */
   memset(s_fft_avg_n, 0, sizeof(s_fft_avg_n));
 
   for (int s = 0; s < 3; s++) {
@@ -1287,6 +1317,21 @@ volatile int32_t g_lcd_shot_tone_hz  = 0;   /* offset from the LO, Hz */
 volatile int32_t g_lcd_shot_tone_amp = 0;   /* ADC counts, 0 = off, < 0 = added to the ADC */
 #endif
 
+/* One decimate-by-2 stage; the output is computed only for the kept phase. */
+static inline void spec_decimate(DSP_State_t *dsp, uint32_t s,
+                                 float *i, float *q, bool *emit)
+{
+  dsp->spec_decim_cnt[s]++;
+  *emit = (dsp->spec_decim_cnt[s] & 1U) == 0U;
+  if (*emit) {
+    *i = FIR_Process(&dsp->spec_dec_i[s], *i);
+    *q = FIR_Process(&dsp->spec_dec_q[s], *q);
+  } else {
+    FIR_Push(&dsp->spec_dec_i[s], *i);
+    FIR_Push(&dsp->spec_dec_q[s], *q);
+  }
+}
+
 void DSP_Process(DSP_State_t *dsp,
                   const int32_t *iq_in,
                   int32_t       *audio_out,
@@ -1507,22 +1552,13 @@ void DSP_Process(DSP_State_t *dsp,
       bool  emit = true;
 
       if (dsp->spec_decim >= 2U) {
-        di = FIR_Process(&dsp->spec_dec_i[0], di);
-        dq = FIR_Process(&dsp->spec_dec_q[0], dq);
-        dsp->spec_decim_cnt[0]++;
-        emit = (dsp->spec_decim_cnt[0] & 1U) == 0U;
+        spec_decimate(dsp, 0U, &di, &dq, &emit);
       }
       if (emit && dsp->spec_decim >= 4U) {
-        di = FIR_Process(&dsp->spec_dec_i[1], di);
-        dq = FIR_Process(&dsp->spec_dec_q[1], dq);
-        dsp->spec_decim_cnt[1]++;
-        emit = (dsp->spec_decim_cnt[1] & 1U) == 0U;
+        spec_decimate(dsp, 1U, &di, &dq, &emit);
       }
       if (emit && dsp->spec_decim >= 8U) {
-        di = FIR_Process(&dsp->spec_dec_i[2], di);
-        dq = FIR_Process(&dsp->spec_dec_q[2], dq);
-        dsp->spec_decim_cnt[2]++;
-        emit = (dsp->spec_decim_cnt[2] & 1U) == 0U;
+        spec_decimate(dsp, 2U, &di, &dq, &emit);
       }
 
       if (emit && dsp->fft_fill < DSP_FFT_SIZE) {
@@ -1812,16 +1848,11 @@ void Hilbert_Init(Hilbert_t *h)
 
 float Hilbert_Process(Hilbert_t *h, float x)
 {
-  const int N = HILBERT_TAPS;
-  h->buf[h->idx] = x;
-  float acc = 0.0f;
-  int   k   = h->idx;
-  for (int n = 0; n < N; n++) {
-    acc += h->coeff[n] * h->buf[k];
-    k    = (k == 0) ? (N - 1) : (k - 1);
-  }
-  h->idx = (uint16_t)((h->idx + 1U) % N);
-  return acc;
+  uint32_t w = h->idx, n = w + 1U;
+  h->buf[w] = x;
+  h->idx = (uint16_t)((n < HILBERT_TAPS) ? n : 0U);
+  return fir_mac(h->coeff, &h->buf[w], n)
+       + fir_mac(&h->coeff[n], &h->buf[HILBERT_TAPS - 1U], HILBERT_TAPS - n);
 }
 
 /* ============================================================

@@ -62,6 +62,14 @@ static HAL_StatusTypeDef SI5351_WriteMS(SI5351_Handle_t *si, uint8_t base_reg,
 /* Private user code ---------------------------------------------------------*/
 /* USER CODE BEGIN 0 */
 
+/* Exactly 1 ms.  HAL_Delay(1) takes 1-2 ms and runs on every tuning step. */
+static void si5351_wait_1ms(void)
+{
+  if ((DWT->CTRL & DWT_CTRL_CYCCNTENA_Msk) == 0U) { HAL_Delay(1U); return; }
+  uint32_t start = DWT->CYCCNT;
+  while ((DWT->CYCCNT - start) < SystemCoreClock / 1000U) { }
+}
+
 /**
   * @brief  Ghi một byte vào thanh ghi SI5351.
   */
@@ -391,7 +399,7 @@ HAL_StatusTypeDef SI5351_SetQSDFrequency(SI5351_Handle_t *si, uint32_t freq_hz)
   ret = SI5351_WriteReg(si, SI5351_REG_PLL_RESET, SI5351_PLLA_RESET);
   if (ret != HAL_OK) { return ret; }
 
-  HAL_Delay(1U);   /* Wait for PLL lock */
+  si5351_wait_1ms();   /* PLL lock */
 
   /* ── 9. Enable CLK0 only; CLK1-7 remain disabled (0xFE) ─
    *  Reg3: bit=0 enables, bit=1 disables.

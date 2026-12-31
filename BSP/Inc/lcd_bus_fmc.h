@@ -22,7 +22,8 @@
  *    LCD_WriteData8 casts to uint16_t (DB15-DB8 = 0x00 → don't-care for params).
  *    LCD_WriteData16 collapses to a single write.
  *    LCD_PushWindow un-does the SWAP16 buffer convention per pixel (bswap16).
- *    DMA pixel path falls back to CPU (see lcd_dma.c).
+ *    Pixels are pushed by the CPU: DMA2 M2M to the FMC once shifted the
+ *    RAMWR stream by a byte and left the screen white.
  *
  *  IMPORTANT: LCD_Bus_Init() configures MPU Region 1 as Strongly-Ordered
  *  (TEX=0,C=0,B=0).  D-Cache must not buffer FMC writes.
@@ -110,7 +111,7 @@ extern "C" {
 
 /* ── ILI9488 command set (native 320×480, used landscape 480×320) ─────────── *
  * Standard MIPI DCS opcodes (CASET/RASET/RAMWR/MADCTL/COLMOD/SLPOUT/DISPON)  *
- * are identical to ST7796S — LCD_SetWindow / LCD_PushWindow / lcd_dma.c work *
+ * are identical to ST7796S — LCD_SetWindow and LCD_PushWindow work           *
  * unchanged.  MADCTL bit layout is also identical (MY|MX|MV|ML|BGR|MH).      *
  *                                                                           *
  * COLMOD NOTE: ILI9488 supports 16 bpp (0x55) ONLY on the DBI parallel       *
@@ -182,7 +183,11 @@ void LCD_WriteDataBuffer(const uint16_t *buf, uint32_t count);
 void LCD_PushWindow(uint16_t x0, uint16_t y0, uint16_t x1, uint16_t y1,
                     const uint16_t *buf_swap16, uint32_t npix);
 
-/* Main loop, no LCD DMA in flight: checks the panel twice a second and restarts
+/* Continue filling the open window (same pixel convention): rows of a wider
+ * buffer or the two parts of a ring go out under one LCD_SetWindow. */
+void LCD_WritePixels(const uint16_t *buf, uint32_t npix);
+
+/* Main loop, no LCD window open: checks the panel twice a second and restarts
  * it without blocking if noise on the bus has reset it.  True = just restarted,
  * redraw everything.  Does nothing on a board whose panel cannot be read. */
 bool LCD_HealthPoll(uint32_t now);

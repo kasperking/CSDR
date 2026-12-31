@@ -15,7 +15,6 @@
 #include "main.h"
 #include "lcd_render.h"
 #include "lcd_bus_fmc.h"
-#include "lcd_dma.h"
 #include "build_info.h"
 #include <string.h>
 #include <math.h>
@@ -312,7 +311,6 @@ static bool draw_flash_logo(W25Q_Handle_t *flash)
 /* ── Public API ─────────────────────────────────────────────────────────── */
 void BootSplash_Begin(W25Q_Handle_t *flash, bool flash_ok, const char *callsign)
 {
-  LCD_Wait();
   s_t0  = HAL_GetTick();
   s_pct = 0U;
   s_label[0] = '\0';

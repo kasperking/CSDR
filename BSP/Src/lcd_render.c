@@ -13,14 +13,12 @@
 
 /* Includes ------------------------------------------------------------------*/
 #include "lcd_render.h"
+#include "mem_sections.h"
 #include "lcd_bus_fmc.h"     /* LCD_FillRect — LCD_DrawTextDirect */
 #include "runtime_diag.h"
 
-/* ── DMA Buffers ─────────────────────────────────────────────────────────── */
-
 /* Working line: LCD_W × 2 B */
-static uint16_t s_line[LCD_W]
-    __attribute__((aligned(32), section(".DMA_SRAM")));
+static uint16_t s_line[LCD_W] CACHED_RAM;
 
 /* USER CODE BEGIN 0 */
 
@@ -45,6 +43,9 @@ void LCD_LineRect(uint16_t *ln, uint16_t x0, uint16_t w,
  * 4 bit; a 16-entry SWAP16 LUT blends fg over bg and is rebuilt only when
  * the colour pair changes (labels and values alternate, so keep two). */
 #include "aa_font_data.h"
+
+/* Runs in every audio block or frame: speed over size (rest of the build: -Os). */
+#pragma GCC optimize ("O2")
 
 typedef struct { uint16_t fg, bg; bool ok; uint16_t lut[16]; } AALut_t;
 static AALut_t s_aa_lut[2];

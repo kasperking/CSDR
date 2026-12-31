@@ -30,7 +30,6 @@
 #include "pa_protect.h"
 #include "pa_overcurrent.h"
 #include "fsdr_analog.h"
-#include "lcd_dma.h"
 
 #include <string.h>
 #include <stdio.h>
@@ -115,7 +114,6 @@ static const char s_charset[] = " 0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ/";
  * audio pumps instead of one blocking LCD_Clear. */
 static void app_clear_screen(void)
 {
-  LCD_Wait();   /* let any in-flight waterfall strip DMA finish first */
   uint16_t *ln = LCD_GetLineBuf();
   for (uint16_t y = 0U; y < LCD_H; y++) {
     LCD_LineFill(ln, 0U, LCD_W, APP_BG);

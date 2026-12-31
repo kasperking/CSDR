@@ -28,7 +28,6 @@
 #include "cal.h"
 #include "sdr_scan.h"
 #include "usb_composite.h"  /* Composite_AudioIN_IsStreaming */
-#include "lcd_dma.h"        /* LCD_Wait */
 #include "runtime_diag.h"
 #include "rf_agc.h"
 #include "pa_overcurrent.h"
@@ -230,7 +229,8 @@ static volatile uint32_t dbg_spec_skip_count = 0U; /* spectrum frames suppressed
 static volatile uint32_t dbg_rx_drift_corrections    = 0U; /* RX ring trims applied for chronic overrun drift */
 static volatile uint32_t dbg_rx_underdrift_corrections = 0U; /* RX ring refills applied for chronic underflow drift */
 
-/* Set to 1 in debugger to skip waterfall/LCD DMA while diagnosing USB audio. */
+/* Set to 1 in debugger to stop the spectrum and waterfall (USB audio
+ * diagnosis, tools/lcd_shot.py). */
 static volatile uint8_t dbg_disable_lcd_dma = 0;
 
 /* Forward declarations for functions used before their definition */
@@ -1433,22 +1433,20 @@ static void csdr_cat_ptt_guard(uint32_t now)
 /* CSDR_ProcessAudioPending — public wrapper around csdr_process_audio_pending.
  *
  * SAFE call sites: top-level CSDR_Loop body, or equivalent main-loop context
- *   where no LCD/FMC strip DMA is in flight and no outer audio call is active.
+ *   where no LCD window is half written and no outer audio call is active.
  *
  * DO NOT call from inside LCD strip loops (spec_push_partial, SDR_UI_DrawSpectrum
  * full-push loop, or any tight render loop).  Doing so caused a runaway overrun
- * explosion in testing: USB_Audio_WriteRX's BASEPRI critical section interacts
- * badly with the LCD DMA TC ISR timing, and repeated calls within a single
- * render trip the USB ring throttle path hundreds of times per second. */
+ * explosion in testing: repeated calls within a single render trip the USB
+ * ring throttle path hundreds of times per second. */
 void CSDR_ProcessAudioPending(void)
 {
   RuntimeDiag_WatchdogKick();   /* full-screen pages and waits pump through here */
   csdr_process_audio_pending();
 #if LCD_SHOT_ENABLE
-  LCD_Wait();
   LCD_ShotPoll();
 #endif
-  if (!LCD_IsBusy() && LCD_HealthPoll(HAL_GetTick())) g_sdr.display_dirty |= DIRTY_ALL;
+  if (LCD_HealthPoll(HAL_GetTick())) g_sdr.display_dirty |= DIRTY_ALL;
   Flash_SaveTick(&g_flash);   /* saves queued by a full-screen page */
   /* PCA9555 keys (F1-F4/BAND/MODE/TUNE) are only refreshed by Input_Scan()
    * (INT-driven since 06-22).  Full-screen loops that pump here but never
@@ -1833,10 +1831,9 @@ void CSDR_Loop(void)
 {
   RuntimeDiag_MainLoopBeat();
 #if LCD_SHOT_ENABLE
-  LCD_Wait();
   LCD_ShotPoll();
 #endif
-  if (!LCD_IsBusy() && LCD_HealthPoll(HAL_GetTick())) g_sdr.display_dirty |= DIRTY_ALL;
+  if (LCD_HealthPoll(HAL_GetTick())) g_sdr.display_dirty |= DIRTY_ALL;
 
   /* PA overcurrent: xử lý fault từ EXTI ISR (tắt TX, báo lỗi UI, xóa INA226 latch) */
   PA_OC_HandleFaultInLoop();
@@ -3468,10 +3465,9 @@ static void csdr_update_waterfall(void)
 }
 
 /* Between two zones of a redraw: a full repaint takes longer than one audio
- * block.  LCD_Wait first, so no strip DMA is in flight during the DSP. */
+ * block. */
 static void csdr_zone_pump(void)
 {
-  LCD_Wait();
   csdr_process_audio_pending();
 }
 

@@ -178,6 +178,17 @@ SECTIONS
     . = ALIGN(32);
   } >RAM_D1
 
+  /* CPU-only buffers (LCD zones, averages): cacheable, see mem_sections.h.
+   * Starts on a 64K boundary because main.c opens the cache per MPU subregion
+   * (1/8 of RAM_D1) from _cached_ram_start to the end of RAM_D1. */
+  .cached_ram (NOLOAD) : ALIGN(0x10000)
+  {
+    _cached_ram_start = .;
+    *(.cached_ram)
+    *(.cached_ram*)
+    . = ALIGN(32);
+  } >RAM_D1
+
   /* FT8 decoder working set – D2 SRAM (0x30000000, 288K), CPU-only (no DMA).
    * Waterfall + FFT buffers từ ft8_mode.c: __attribute__((section(".ft8_ram")))
    * NOLOAD: startup không đụng tới; ft8_mode.c tự init khi dùng.

@@ -28,7 +28,7 @@ The LCD controller is chosen with `python tools/hw_config.py` → **LCD Controll
 | 3 | ILI9488 | own init sequence; "Color Inversion" option for IPS modules |
 
 Both are 320×480 glass driven 480×320 landscape and share the single UI
-layout below (~253 KB RAM_D1 for zone buffers). ID 2 (ST7789 240×320 compact)
+layout below (~253 KB of cacheable RAM_D1 for zone buffers). ID 2 (ST7789 240×320 compact)
 was removed 2026-11-12 and is retired.
 
 ---
@@ -75,7 +75,7 @@ Y=320 └───────────────────────�
 **VFO:** three 3-digit groups in large font (3× scale), step label top-right. Sub-line shows inactive VFO freq or RIT offset.  
 **METER:** ruler ticks + 24-stick progressive density S-meter (RX) or ALC/SWR (TX).  
 **INFO strip:** function-key hint labels; redrawn on mode/menu state change.  
-**Rendering model:** each zone has a dedicated DMA\_SRAM line buffer; rendered to buffer then pushed as a single FMC block transfer. Menu overwrites SPEC+WF area directly.
+**Rendering model:** each zone has its own buffer in cacheable RAM (`CACHED_RAM`); it is drawn there, then the CPU pushes it in one LCD window. There is no LCD DMA (removed 2027-01-01; it once left the screen white). The menu draws full screen.
 
 ---
 
@@ -133,7 +133,7 @@ All keys are debounced (20 ms) via `Key_Poll` / `Key_Press` / `Key_PressOrRepeat
 - **IIR smoothing (RX):** `s_wf_smooth[b] = 0.30×prev + 0.70×new` (`WF_SMOOTH_ALPHA`); each row is already a mean of FFTs.
 - **Level mapping:** same automatic reference level as the spectrum → 0–255 index.
 - **Colour palette:** 256-entry LUT that ends yellow→orange→red, not white.
-- **Scroll:** ring-slot push — single new row written to ring head slot; head pointer decrements. FMC push sends the single new row only (72× bandwidth reduction vs. full-frame).
+- **Scroll:** ring. The new row replaces the oldest (`s_wf_top` moves), then the whole zone is pushed starting there (1.9 ms).
 - **Hardware scroll rejected:** MADCTL landscape mode breaks the scroll axis on these controllers; software ring is the correct approach.
 - **Rate cap:** one waterfall line per 100 ms (10 fps, `CSDR_UI_WF_RX_PERIOD_MS`), enforced in `CSDR_Loop`.
 - **Suppressed when menu is open or TX active.**
@@ -554,7 +554,9 @@ Settings: 4 sectors at `0x000000` used in turn, each copy with a sequence number
 
 ## 16. Build System
 
-**Toolchain:** GCC ARM (STM32CubeIDE 2.1.1), optimization `-Os`, define `ARM_MATH_CM7`.
+**Toolchain:** GCC ARM (STM32CubeIDE 2.1.1), optimization `-Os`, define `ARM_MATH_CM7`. `sdr_dsp.c`, `nr_spec.c`, `sdr_ui.c` and `lcd_render.c` set `-O2` by pragma.
+
+**RAM_D1 sections** (`STM32H750VBTX_FLASH.ld`, MPU set in `main.c`): `.DMA_SRAM` is not cacheable and holds the SAI buffers; `.cached_ram` starts on the next 64 KB boundary, is cacheable and is for the CPU only. Never give a `CACHED_RAM` buffer to a DMA.
 
 **Flash constraint:** 128 KB is tight — heavy stub use for diagnostics and lesser-used CAT commands.
 

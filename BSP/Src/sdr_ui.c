@@ -6,12 +6,11 @@
   *
   *  One layout: 480×320 landscape, 9 zones with sidebars.  Shared by every
   *  supported controller (ST7796S, ILI9488 — see lcd_panel_config.h).
-  *  All zone buffers live in DMA_SRAM (RAM_D1).  Spectrum/waterfall use async
-  *  DMA2 Stream0 M2M.  Total RAM_D1 footprint: ~253 KB.
+  *  Zone buffers live in cacheable RAM_D1 (CACHED_RAM, mem_sections.h) and
+  *  every push is done by the CPU.
   *
-  *  Single-zone transfer times (8-bit FMC, 116.7 ns/byte):
-  *    Spectrum  (480×72):   ~8.06 ms   (9 × 8-row strips)
-  *    WF row   (480×1):     ~112 µs
+  *  Transfer times (16-bit FMC, 54 ns/pixel):
+  *    Spectrum or waterfall zone (480×72):  1.9 ms
   ******************************************************************************
   */
 /* USER CODE END Header */
@@ -20,7 +19,7 @@
 #include "sdr_dsp.h"    /* DSP_FFT_SIZE */
 #include "vfo_font.h"   /* VFO frequency digit bitmaps (generated) */
 #include "runtime_diag.h"
-#include "lcd_dma.h"    /* LCD_Wait / LCD_PushWindowAsync / diagnostics */
+#include "mem_sections.h"
 #include "selftest.h"   /* g_selftest, SelfTest_AnyFail — top-bar HW warnings */
 #include "tx_unlock.h"  /* TxUnlock_IsUnlocked — persistent OOB-TX header tag */
 #include "pa_protect.h" /* PA_State_t / PA_Fault_t for TX warning overlay */
@@ -31,6 +30,9 @@
 #include <string.h>
 #include <stdio.h>
 #include <math.h>
+
+/* Runs in every audio block or frame: speed over size (rest of the build: -Os). */
+#pragma GCC optimize ("O2")
 
 /* ── Private defines ─────────────────────────────────────────────────────── */
 /* VFO frequency digit cells — anti-aliased bold sans, see vfo_font.h */
@@ -49,12 +51,8 @@
                                   * signals fade 5 dB per row instead of smearing */
 #define WF_SMOOTH_TX     0.72f   /* TX: one FFT per row */
 
-/* ── Chunked LCD push parameters ────────────────────────────────────────────
- * SPEC_CHUNK_ROWS: spectrum pushed in strips with abort capability.
- * Value comes from HW_DMA_CHUNK_ROWS in the active hardware profile.
- * At 8-bit FMC (116.7 ns/byte): 8 rows × 480 px × 2 B = 7,680 B → ~896 µs.
- *
- * WF uses the same SPEC_CHUNK_ROWS value for its full-frame memmove push. */
+/* Rows per push while blanking the spectrum and waterfall for TX; the audio
+ * pump runs between two pushes. */
 #define SPEC_CHUNK_ROWS  HW_DMA_CHUNK_ROWS
 
 /* TX compact panel geometry — centred inside the SPEC and WF zones.
@@ -76,7 +74,7 @@ static inline uint32_t ui_cyc_to_us(uint32_t cycles)
   return (mhz > 0U) ? (cycles / mhz) : 0U;
 }
 
-/* ── DMA-accessible zone buffers (RAM_D1, 512 KB) ───────────────────────── *
+/* ── Zone buffers (cacheable RAM_D1, never handed to a DMA) ─────────────── *
  *
  *   s_hdr_buf  : 24×480×2 =  23,040 B
  *   s_sbl_buf  : 96×80 ×2 =  15,360 B
@@ -87,35 +85,23 @@ static inline uint32_t ui_cyc_to_us(uint32_t cycles)
  *   s_wf_buf   : 72×480×2 =  69,120 B
  *   Total UI             : ~253 KB
  */
-static uint16_t s_hdr_buf[HDR_H  * LCD_W]
-    __attribute__((aligned(32), section(".DMA_SRAM")));
-static uint16_t s_sbl_buf[SBL_H  * SBL_W]
-    __attribute__((aligned(32), section(".DMA_SRAM")));
-static uint16_t s_sbr_buf[SBR_H  * SBR_W]
-    __attribute__((aligned(32), section(".DMA_SRAM")));
-static uint16_t s_vfo_buf[VFO_H  * VFO_W]
-    __attribute__((aligned(32), section(".DMA_SRAM")));
-static uint16_t s_mtr_buf[MTR_H  * MTR_W]
-    __attribute__((aligned(32), section(".DMA_SRAM")));
-static uint16_t s_spec_buf[SPEC_H][SPEC_W]
-    __attribute__((aligned(32), section(".DMA_SRAM")));
-static uint16_t s_wf_buf[WF_H][WF_W]
-    __attribute__((aligned(32), section(".DMA_SRAM")));
+static uint16_t s_hdr_buf[HDR_H  * LCD_W] CACHED_RAM;
+static uint16_t s_sbl_buf[SBL_H  * SBL_W] CACHED_RAM;
+static uint16_t s_sbr_buf[SBR_H  * SBR_W] CACHED_RAM;
+static uint16_t s_vfo_buf[VFO_H  * VFO_W] CACHED_RAM;
+static uint16_t s_mtr_buf[MTR_H  * MTR_W] CACHED_RAM;
+static uint16_t s_spec_buf[SPEC_H][SPEC_W] CACHED_RAM;
+/* Waterfall ring: row s_wf_top is the newest (top of the screen). */
+static uint16_t s_wf_buf[WF_H][WF_W] CACHED_RAM;
+static uint16_t s_wf_top = 0U;
 
 /* Spectrum compute arrays — static (avoid large stack frame per call) */
-static float    s_spec_yf     [SPEC_W]
-    __attribute__((aligned(32), section(".DMA_SRAM")));
-static uint16_t s_spec_py     [SPEC_W]
-    __attribute__((aligned(32), section(".DMA_SRAM")));
-/* Strip buffer: one SPEC_CHUNK_ROWS-tall slice for partial-column FMC pushes.
- * Worst case: SPEC_CHUNK_ROWS × SPEC_W = 8 × SPEC_W pixels. */
-static uint16_t s_spec_strip[SPEC_CHUNK_ROWS * SPEC_W]
-    __attribute__((aligned(32), section(".DMA_SRAM")));
+static float    s_spec_yf     [SPEC_W] CACHED_RAM;
+static uint16_t s_spec_py     [SPEC_W] CACHED_RAM;
 
 /* PA warn zone: full INFO-zone buffer (24×480×2 = 23 KB). */
 #if INFO_H > 0
-static uint16_t s_info_buf[INFO_H][LCD_W]
-    __attribute__((aligned(32), section(".DMA_SRAM")));
+static uint16_t s_info_buf[INFO_H][LCD_W] CACHED_RAM;
 #endif
 
 /* WF pre-compute: two uint8_t line buffers (double-buffer for DSP/UI split) */
@@ -486,8 +472,8 @@ static void     draw_footer_rows(uint32_t half_hz);
 static uint16_t s_tx_ruler_bins  = 0U;
 static float    s_tx_ruler_bin_hz = 0.0f;
 static uint32_t spec_push_partial(uint16_t x_lo, uint16_t x_hi);
-static uint32_t zone_push_partial(const uint16_t *buf, uint16_t y0, uint16_t h,
-                                  uint16_t x_lo, uint16_t x_hi);
+static uint32_t zone_push_cols(const uint16_t *buf, uint16_t y0, uint16_t h,
+                               uint16_t top, uint16_t x_lo, uint16_t x_hi);
 
 static void (*s_yield)(void) = NULL;
 void SDR_UI_SetYield(void (*yield)(void)) { s_yield = yield; }
@@ -518,11 +504,10 @@ void SDR_UI_SetTXMode(bool tx_active)
       for (uint16_t strip = 0U; strip < SPEC_H; strip += SPEC_CHUNK_ROWS) {
         uint16_t rows = (uint16_t)(SPEC_H - strip);
         if (rows > SPEC_CHUNK_ROWS) rows = SPEC_CHUNK_ROWS;
-        LCD_Wait();
-        LCD_PushWindowAsync(SPEC_X, (uint16_t)(SPEC_Y + strip),
-                            (uint16_t)(SPEC_X + SPEC_W - 1U),
-                            (uint16_t)(SPEC_Y + strip + rows - 1U),
-                            &s_spec_buf[strip][0], (uint32_t)SPEC_W * rows * 2U);
+        LCD_PushWindow(SPEC_X, (uint16_t)(SPEC_Y + strip),
+                       (uint16_t)(SPEC_X + SPEC_W - 1U),
+                       (uint16_t)(SPEC_Y + strip + rows - 1U),
+                       &s_spec_buf[strip][0], (uint32_t)SPEC_W * rows);
         ui_yield();
       }
       /* Blank WF zone */
@@ -530,14 +515,12 @@ void SDR_UI_SetTXMode(bool tx_active)
       for (uint16_t strip = 0U; strip < WF_H; strip += SPEC_CHUNK_ROWS) {
         uint16_t rows = (uint16_t)(WF_H - strip);
         if (rows > SPEC_CHUNK_ROWS) rows = SPEC_CHUNK_ROWS;
-        LCD_Wait();
-        LCD_PushWindowAsync(WF_X, (uint16_t)(WF_Y + strip),
-                            (uint16_t)(WF_X + WF_W - 1U),
-                            (uint16_t)(WF_Y + strip + rows - 1U),
-                            &s_wf_buf[strip][0], (uint32_t)WF_W * rows * 2U);
+        LCD_PushWindow(WF_X, (uint16_t)(WF_Y + strip),
+                       (uint16_t)(WF_X + WF_W - 1U),
+                       (uint16_t)(WF_Y + strip + rows - 1U),
+                       &s_wf_buf[strip][0], (uint32_t)WF_W * rows);
         ui_yield();
       }
-      LCD_Wait();
       s_tx_zone_blanked = true;
       /* Invalidate delta-skip cache now: even if do_trip() fires before
        * SetTXMode(false) is called (race via cat_tx_dirty, up to 10 ms),
@@ -555,6 +538,13 @@ void SDR_UI_SetTXMode(bool tx_active)
   }
 }
 
+/* Scroll the waterfall one row down; returns the new top row to fill. */
+static uint16_t *wf_new_row(void)
+{
+  s_wf_top = (uint16_t)((s_wf_top == 0U) ? (WF_H - 1U) : (s_wf_top - 1U));
+  return s_wf_buf[s_wf_top];
+}
+
 /* SDR_UI_DrawTXSpectrum – compact 128 px audio-band spectrum for TX monitor.
  *
  * First call per TX session: lazily blanks the full SPEC and WF zones once,
@@ -565,8 +555,8 @@ void SDR_UI_SetTXMode(bool tx_active)
  *   – bpp = n_vis / TX_PANEL_W → near-native bin density, no stretching.
  *   – Audio-band window: ±3.5 kHz (USB/LSB/CW), ±6 kHz (AM), ±8 kHz (FM).
  *   – Renders into s_spec_buf columns [TX_PANEL_X .. TX_PANEL_X+TX_PANEL_W-1].
- *   – Pushed via spec_push_partial: ≈ 2.1 ms for 128 × SPEC_H px strip.
- *   – Scrolls the WF down one row at panel columns only: ≈ 1 ms.
+ *   – Pushed via spec_push_partial.
+ *   – Scrolls the WF down one row, pushes the panel columns only.
  *   – Reuses s_spec_py, s_spec_buf, s_wf_smooth, s_wf_buf (mutually exclusive
  *     with RX DrawSpectrum / WaterfallPush). */
 void SDR_UI_DrawTXSpectrum(const float *fft_db, uint16_t bins,
@@ -656,7 +646,7 @@ void SDR_UI_DrawTXSpectrum(const float *fft_db, uint16_t bins,
   uint16_t *div_row = &s_spec_buf[SPEC_H - 1U][TX_PANEL_X];
   for (uint16_t x = 0U; x < TX_PANEL_W; x++) div_row[x] = div_sw;
 
-  /* ── Compact async SPEC push: TX_PANEL_W × SPEC_H px ≈ 2.1 ms ──────────── */
+  /* ── Compact SPEC push: TX_PANEL_W × SPEC_H px ────────────────────────────── */
   (void)spec_push_partial(TX_PANEL_X, (uint16_t)(TX_PANEL_X + TX_PANEL_W - 1U));
 
   /* ── TX waterfall ────────────────────────────────────────────────────────── *
@@ -666,12 +656,7 @@ void SDR_UI_DrawTXSpectrum(const float *fft_db, uint16_t bins,
     s_wf_smooth[b] = WF_SMOOTH_TX * s_wf_smooth[b]
                    + (1.0f - WF_SMOOTH_TX) * fft_db[b];
 
-  /* s_wf_buf must not be written while any previous WF DMA is still reading it. */
-  LCD_Wait();
-  for (uint16_t y = (uint16_t)(WF_H - 1U); y > 0U; y--)
-    memcpy(&s_wf_buf[y][TX_PANEL_X], &s_wf_buf[y - 1U][TX_PANEL_X],
-           TX_PANEL_W * sizeof(uint16_t));
-  uint16_t *wf_row = &s_wf_buf[0][TX_PANEL_X];
+  uint16_t *wf_row = &wf_new_row()[TX_PANEL_X];
   for (uint16_t x = 0U; x < TX_PANEL_W; x++) {
     float    fbin = (float)b_lo + (float)x * bpp;
     uint16_t bi   = (uint16_t)(fbin + 0.5f);
@@ -681,10 +666,8 @@ void SDR_UI_DrawTXSpectrum(const float *fft_db, uint16_t bins,
     wf_row[x] = s_wf_lut[(uint8_t)idx];
   }
 
-  /* Ends with LCD_Wait(): csdr_refresh_display may follow in the same loop
-   * pass with synchronous pushes, which must not overlap a DMA in flight. */
-  (void)zone_push_partial(&s_wf_buf[0][0], WF_Y, WF_H, TX_PANEL_X,
-                          (uint16_t)(TX_PANEL_X + TX_PANEL_W - 1U));
+  (void)zone_push_cols(&s_wf_buf[0][0], WF_Y, WF_H, s_wf_top, TX_PANEL_X,
+                       (uint16_t)(TX_PANEL_X + TX_PANEL_W - 1U));
 }
 
 /* ── Spectrum zoom state ─────────────────────────────────────────────────────
@@ -2076,43 +2059,28 @@ void SDR_UI_DrawStatusPanel(const SDR_UI_State_t *ui)
   SDR_UI_DrawSidebarRight(ui);
 }
 
-/* ── zone_push_partial ───────────────────────────────────────────────────────
- * Push only columns [x_lo..x_hi] of a full-width (SPEC_W) zone buffer of h
- * rows to the LCD at row y0, chunked by
- * SPEC_CHUNK_ROWS rows.  For each strip, columns are packed into s_spec_strip
- * (a contiguous tile) and sent as a single LCD_PushWindow call, keeping the
- * window-command count the same as a full push while reducing data transfer
- * proportionally to the dirty column fraction.
- * Returns the elapsed µs for the full partial push. */
-static uint32_t zone_push_partial(const uint16_t *buf, uint16_t y0, uint16_t h,
-                                  uint16_t x_lo, uint16_t x_hi)
+/* Push columns [x_lo..x_hi] of a full-width (SPEC_W) zone buffer of h rows to
+ * the LCD at row y0, in one window.  Buffer row `top` goes to the first screen
+ * row, wrapping at h (the waterfall is a ring; 0 for a plain buffer).
+ * Returns the elapsed µs. */
+static uint32_t zone_push_cols(const uint16_t *buf, uint16_t y0, uint16_t h,
+                               uint16_t top, uint16_t x_lo, uint16_t x_hi)
 {
   uint16_t w    = (uint16_t)(x_hi - x_lo + 1U);
   uint32_t cyc0 = DWT->CYCCNT;
-  for (uint16_t strip = 0U; strip < h; strip += SPEC_CHUNK_ROWS) {
-    uint16_t rows = (uint16_t)(h - strip);
-    if (rows > SPEC_CHUNK_ROWS) rows = SPEC_CHUNK_ROWS;
-    /* Wait for previous DMA to finish reading s_spec_strip before overwriting. */
-    LCD_Wait();
-    for (uint16_t r = 0U; r < rows; r++) {
-      memcpy(&s_spec_strip[(uint32_t)r * w],
-             &buf[(uint32_t)(strip + r) * SPEC_W + x_lo],
-             (uint32_t)w * 2U);
-    }
-    LCD_PushWindowAsync((uint16_t)(SPEC_X + x_lo), (uint16_t)(y0 + strip),
-                        (uint16_t)(SPEC_X + x_hi),
-                        (uint16_t)(y0 + strip + rows - 1U),
-                        s_spec_strip, (uint32_t)w * rows * 2U);
-    RuntimeDiag_MainLoopBeat();
+  LCD_SetWindow((uint16_t)(SPEC_X + x_lo), y0,
+                (uint16_t)(SPEC_X + x_hi), (uint16_t)(y0 + h - 1U));
+  for (uint16_t r = 0U; r < h; r++) {
+    LCD_WritePixels(&buf[(uint32_t)top * SPEC_W + x_lo], w);
+    if (++top >= h) top = 0U;
   }
-  /* Wait for the final strip DMA before returning so timing is accurate. */
-  LCD_Wait();
+  RuntimeDiag_MainLoopBeat();
   return ui_cyc_to_us(DWT->CYCCNT - cyc0);
 }
 
 static uint32_t spec_push_partial(uint16_t x_lo, uint16_t x_hi)
 {
-  return zone_push_partial(&s_spec_buf[0][0], SPEC_Y, SPEC_H, x_lo, x_hi);
+  return zone_push_cols(&s_spec_buf[0][0], SPEC_Y, SPEC_H, 0U, x_lo, x_hi);
 }
 
 /* ── vfo_push_x_band ─────────────────────────────────────────────────────────
@@ -2378,22 +2346,7 @@ void SDR_UI_DrawSpectrum(const float *fft_db, uint16_t bins,
     s_spec_partial_count++;
     if (us > s_max_spec_partial_us) s_max_spec_partial_us = us;
   } else {
-    /* Full chunked async push — 8-row strips, no abort path for spectrum.
-     * LCD_Wait() before each strip ensures the previous DMA has finished
-     * (source buffer safe to reuse) and gives audio ISRs a preemption window. */
-    for (uint16_t strip = 0U; strip < SPEC_H; strip += SPEC_CHUNK_ROWS) {
-      uint16_t rows   = (uint16_t)(SPEC_H - strip);
-      if (rows > SPEC_CHUNK_ROWS) rows = SPEC_CHUNK_ROWS;
-      uint16_t lcd_y0 = (uint16_t)(SPEC_Y + strip);
-      uint16_t lcd_y1 = (uint16_t)(lcd_y0 + rows - 1U);
-      LCD_Wait();
-      LCD_PushWindowAsync(SPEC_X, lcd_y0,
-                          (uint16_t)(SPEC_X + SPEC_W - 1U), lcd_y1,
-                          &s_spec_buf[strip][0], (uint32_t)SPEC_W * rows * 2U);
-      RuntimeDiag_MainLoopBeat();
-    }
-    /* Ensure the final strip DMA completes before leaving this function. */
-    LCD_Wait();
+    (void)spec_push_partial(0U, (uint16_t)(SPEC_W - 1U));
   }
 
   RuntimeDiag_SpecReport(s_spec_partial_count, s_spec_skip_hits, s_max_spec_partial_us);
@@ -2439,20 +2392,8 @@ uint8_t SDR_UI_WaterfallPrecompute(const float *fft_db, uint16_t bins)
 /* ════════════════════════════════════════════════════════════════════════════
  *  SDR_UI_WaterfallPush  (call from UI task)
  *
- *  memmove scroll: shift all rows down by one, write newest at s_wf_buf[0],
- *  then push the full WF zone in SPEC_CHUNK_ROWS strips.  Newest data always
- *  appears at WF_Y (top); history scrolls toward WF_Y2 (bottom).
- *
- *  CPU: memmove (WF_H-1) × WF_W × 2 B ≈ 230 µs on D1 AXI.
- *  DMA: WF_W × WF_H × 2 B = 69,120 B ≈ 8.1 ms over 8-bit FMC.
- *  At 100 ms frame period (10 fps): ~8.3 ms / 100 ms = 8 % FMC time.
- *
- *  Synchronisation invariant:
- *    s_wf_buf must not be modified (memmove or row write) while LCD DMA is
- *    actively reading from it.  Two explicit LCD_Wait() barriers enforce this:
- *      1. Before memmove — guards the entire buffer rewrite.
- *      2. After the final strip push — ensures the function never exits with
- *         an in-flight DMA on s_wf_buf; any subsequent buffer touch is safe.
+ *  s_wf_buf is a ring: the new row replaces the oldest one and becomes the top
+ *  row, then the whole zone is pushed from there.  Newest data appears at WF_Y.
  *
  *  Skipped when s_wf_suppressed is set by adaptive load control.
  * ════════════════════════════════════════════════════════════════════════════ */
@@ -2463,27 +2404,12 @@ void SDR_UI_WaterfallPush(uint8_t buf_idx)
 
   RuntimeDiag_UiSectionBegin(RUNTIME_DIAG_UI_WF_SCROLL);
 
-  /* Wait for any in-flight spec DMA before memmove touches s_wf_buf. */
-  LCD_Wait();
-
-  memmove(&s_wf_buf[1][0], &s_wf_buf[0][0],
-          (WF_H - 1U) * WF_W * sizeof(uint16_t));
   const uint8_t *src = s_wf_idx[buf_idx];
-  uint16_t      *row = s_wf_buf[0];
+  uint16_t      *row = wf_new_row();
   for (uint16_t x = 0U; x < WF_W; x++) row[x] = s_wf_lut[src[x]];
 
-  /* Synchronous CPU push — no DMA.
-   * The ring-buffer code (1 row/frame, async DMA) never produced white screen.
-   * The memmove code (9 strips/frame, async DMA) does.  Root-cause hypothesis:
-   * DMA2 M2M FIFO (FULL threshold) occasionally generates a spurious extra byte
-   * to the FMC data register under SAI DMA bus contention.  At 9 strips × 13fps
-   * the FIFO runs ~72× more operations per second than the old ring path; the
-   * extra byte shifts the LCD RAMWR counter, eventually desyncing the command
-   * stream and producing a fully-white display.  CPU writes are byte-exact. */
   uint32_t cyc0 = DWT->CYCCNT;
-  LCD_PushWindow(WF_X, WF_Y,
-                 (uint16_t)(WF_X + WF_W - 1U), (uint16_t)(WF_Y + WF_H - 1U),
-                 &s_wf_buf[0][0], (uint32_t)WF_W * WF_H);
+  (void)zone_push_cols(&s_wf_buf[0][0], WF_Y, WF_H, s_wf_top, 0U, (uint16_t)(WF_W - 1U));
   uint32_t row_us = ui_cyc_to_us(DWT->CYCCNT - cyc0);
 
   s_lcd_chunk_count++;
@@ -2663,7 +2589,6 @@ void SDR_UI_InfoTick(void)                {}
 void SDR_UI_SetOverlayActive(bool on)
 {
   if (on == s_ui_overlay) return;
-  LCD_Wait();                       /* no zone DMA in flight across the switch */
   s_ui_overlay = on;
   if (on) return;
 
