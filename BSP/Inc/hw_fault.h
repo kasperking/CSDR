@@ -10,7 +10,8 @@
   *  Sources:
   *    Boot   — CSDR_Init maps g_selftest failures → HW_Fault_Set after SelfTest_Run
   *    Runtime — Input_Scan (PCA9555 retry ×3) → HW_FAULT_KEYS
-  *             PA_OC_ReadCurrent (INA226 retry ×3) → HW_FAULT_INA226
+  *             PA_OC_ReadCurrent (INA226 retry ×3) → HW_FAULT_INA226;
+  *             cleared there when the chip answers again
   *
   *  Enable:
   *    Set HW_FAULT_WARN to 1 once hardware population is complete.
@@ -59,6 +60,9 @@ extern volatile uint32_t g_hw_fault_mask;
 
 /** @brief  Assert one or more fault bits (OR-assign, idempotent). */
 static inline void HW_Fault_Set(uint32_t bits) { g_hw_fault_mask |= bits; }
+
+/** @brief  Clear fault bits of a component that answers again. */
+static inline void HW_Fault_Clear(uint32_t bits) { g_hw_fault_mask &= ~bits; }
 
 /** @brief  true when at least one hardware component is flagged faulty. */
 static inline bool HW_Fault_Any(void) { return g_hw_fault_mask != 0U; }

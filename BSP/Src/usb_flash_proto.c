@@ -137,6 +137,7 @@ static void execute(void)
             build_resp(FP_STATUS_ERR_ADDR, NULL, 0U);
             break;
         }
+        if (addr < FLASH_ADDR_BAND_CAL) Flash_SettingsForget();
         r = W25Q_Write(&g_flash, addr, s_data, dlen);
         build_resp((r == HAL_OK) ? FP_STATUS_OK : FP_STATUS_ERR_FLASH, NULL, 0U);
         break;
@@ -155,6 +156,7 @@ static void execute(void)
             build_resp(FP_STATUS_ERR_ADDR, NULL, 0U);
             break;
         }
+        if (addr < FLASH_ADDR_BAND_CAL) Flash_SettingsForget();
         r = W25Q_SectorErase(&g_flash, addr);
         build_resp((r == HAL_OK) ? FP_STATUS_OK : FP_STATUS_ERR_FLASH, NULL, 0U);
         break;
@@ -190,6 +192,7 @@ static void execute(void)
             build_resp(FP_STATUS_ERR_ADDR, NULL, 0U);
             break;
         }
+        if (addr < FLASH_ADDR_BAND_CAL) Flash_SettingsForget();
         r = W25Q_BlockErase64K(&g_flash, addr);
         build_resp((r == HAL_OK) ? FP_STATUS_OK : FP_STATUS_ERR_FLASH, NULL, 0U);
         break;

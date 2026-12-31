@@ -2013,6 +2013,7 @@ void SDR_UI_UpdatePAWarn(PA_State_t state, PA_Fault_t fault)
   const char *fault_s = (fault == PA_FAULT_OVERCURRENT) ? "! OVERCURRENT"
                       : (fault == PA_FAULT_OVERTEMP)    ? "! OVERTEMP"
                       : (fault == PA_FAULT_HIGH_SWR)    ? "! HIGH SWR"
+                      : (fault == PA_FAULT_INA226)      ? "! INA226 LOST"
                       :                                    "! PA PROTECT";
   const char *state_s = (state == PA_STATE_FOLDBACK)    ? "FOLDBACK"
                       : (state == PA_STATE_LIMIT)        ? "POWER LIMIT"

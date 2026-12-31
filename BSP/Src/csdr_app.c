@@ -274,6 +274,11 @@ static bool     s_tx_from_ptt_key  = false;
 /* TX carrier latched at key-down: a mid-TX retune may not leave its BPF/LPF
  * (filters never switch under RF) — see csdr_tx_retune_ok (F-02). */
 static uint32_t s_tx_carrier_hz    = 0U;
+/* Split latched with it: FT/SP/DC over CAT may change g_cat.split_on while the
+ * LO, filters and tuner still carry the old choice.  Valid from key-down until
+ * csdr_finish_rx_hw — read it through csdr_tx_split(). */
+static bool     s_tx_latched       = false;
+static bool     s_tx_split         = false;
 /* SWR scan TX frequency override (0 = none) — see CSDR_SetTxFreqOverride. */
 static uint32_t s_tx_freq_override = 0U;
 static uint32_t s_rx_drain_tick    = 0U;
@@ -296,11 +301,19 @@ static bool csdr_tx_retune_ok(uint32_t new_hz)
   return ok;
 }
 
-/* In split TX the LO carries VFO B; RX-side retunes (freq_hz) must leave it
- * alone — csdr_finish_rx_hw restores the RX LO on the TX→RX release. */
+/* Split state of the over on the air, or of the next one when receiving. */
+static bool csdr_tx_split(void)
+{
+  return s_tx_latched ? s_tx_split : g_cat.split_on;
+}
+
+/* In split TX the LO carries VFO B, and in the release drain the last RF is
+ * still leaving: RX-side retunes (freq_hz) must leave the LO alone —
+ * csdr_finish_rx_hw restores the RX LO on the TX→RX release. */
 static bool csdr_lo_follows_freq(void)
 {
-  return !(g_sdr.tx_mode && g_cat.split_on);
+  if (s_rx_drain_pending) return false;
+  return !(g_sdr.tx_mode && csdr_tx_split());
 }
 
 
@@ -432,7 +445,7 @@ static void     cat_set_tune(bool on);
 static bool     cat_get_tune(void);
 
 /* ── Settings persistence helper ──────────────────────────
- * Serialises g_sdr to Flash_Settings_t and calls Flash_SaveSettings.
+ * Serialises g_sdr to Flash_Settings_t and calls Flash_SaveSettingsAsync.
  * Call from menu_apply_cb and rf_agc_on toggle. */
 static void csdr_save_settings(void)
 {
@@ -586,7 +599,8 @@ void CSDR_Init(void)
     Flash_Settings_t fs;
     if (Flash_LoadSettings(&g_flash, &fs) == HAL_OK) {
       /* VFO A */
-      g_sdr.freq_hz       = fs.freq_hz;
+      if (fs.freq_hz >= CSDR_FREQ_MIN_HZ && fs.freq_hz <= CSDR_FREQ_MAX_HZ)
+        g_sdr.freq_hz     = fs.freq_hz;
       /* Clamp against MODE_COUNT: an older firmware image may have persisted
        * a mode index (e.g. the now-removed FreeDV=7) that is out of range
        * for the current build's mode table — fall back to USB rather than
@@ -793,12 +807,14 @@ void CSDR_Init(void)
   BootSplash_Step(50U, "FILTERS + ATU");
   /* BPF + LPF */
   BPF_LPF_Init();
-  csdr_apply_band(g_sdr.band_idx);
+  /* Filters only: the LO is already on the restored freq_hz.  Not
+   * csdr_apply_band: it jumps to the band's default frequency, which threw the
+   * saved one away at every power-on (G-09). */
+  BPF_LPF_SetFrequency(g_sdr.freq_hz);
 
   /* ATU: 595 chain on the PA board, shared CTL bus + own RCLK/OE (atu.h).  Parks the relays in bypass
    * and, when the tuner is enabled, recalls the stored solution for the
-   * restored frequency.  Runs after csdr_apply_band so band_idx/freq_hz are
-   * final — the recall is keyed off freq_hz. */
+   * restored frequency — the recall is keyed off freq_hz. */
   ATU_Init();
   if (g_atu.enabled) ATU_OnFreqChange(g_sdr.freq_hz);
 
@@ -4395,15 +4411,19 @@ static void csdr_finish_rx_hw(void)
      * LPF relay swap here (overlapping the T/R release) switches cold. */
     (void)BPF_LPF_Select(RF_MODE_RX, g_sdr.freq_hz);
     ATU_OnTxEnd(g_sdr.freq_hz);   /* split: back to the RX frequency's match */
-    /* Restore RX LO = freq_hz − marker_offset + RX offset (covers split
-     * return, the marker-track TX hop and the AM low-IF hop; the mode is
-     * re-checked here so a mid-TX mode change still lands on the right LO). */
-    if ((g_cat.split_on || g_sdr.marker_offset_hz != 0 ||
-         g_sdr.mode == MODE_AM || s_tx_freq_override != 0U) && g_sdr.si5351_ok)
-      SI5351_SetQSDFrequency(&g_si5351,
-        (uint32_t)((int32_t)g_sdr.freq_hz - g_sdr.marker_offset_hz)
-        + CSDR_RxLoOffset());
   }
+  /* Restore RX LO = freq_hz − marker_offset + RX offset (covers split return,
+   * a retune held back during split TX or the drain, the marker-track TX hop
+   * and the AM low-IF hop; the mode is re-checked here so a mid-TX mode change
+   * still lands on the right LO).  Without a PA the LO never hopped at
+   * key-down, so what it missed since is not known: always restore. */
+  if ((!pa_fitted || s_tx_split || g_sdr.freq_hz != s_tx_carrier_hz ||
+       g_sdr.marker_offset_hz != 0 || g_sdr.mode == MODE_AM ||
+       s_tx_freq_override != 0U) && g_sdr.si5351_ok)
+    SI5351_SetQSDFrequency(&g_si5351,
+      (uint32_t)((int32_t)g_sdr.freq_hz - g_sdr.marker_offset_hz)
+      + CSDR_RxLoOffset());
+  s_tx_latched = false;
   g_dsp.mic_buf = NULL;  /* TX → RX: DSP_ProcessTX sẽ không được gọi, clear cho an toàn */
   csdr_spk_set_tx_mute(false); /* amp enable (trừ khi đang cắm tai nghe) */
   WM8731_SetInputSource(&hi2c1, WM8731_I2C_ADDR, false); /* TX → RX: quay về LINE IN (QSD) */
@@ -4515,10 +4535,10 @@ static void csdr_apply_tx(void)
   static bool s_tx_applied = false;
 
   /* INA226 chết I2C → ALERT open-drain thả nổi → pullup giữ Q1 ON → lớp cắt
-   * cứng OC biến mất KHÔNG dấu hiệu.  Policy: chặn TX MỚI khi PA có gắn.
-   * TX đang chạy dở không bị ngắt giữa chừng (SWR/temp qua ADC vẫn còn, và
-   * PA_OC_ReadCurrent retry 5 s có thể khôi phục); một chốt duy nhất ở đây
-   * phủ mọi nguồn keying: PTT, CAT, VOX, keyer, TUNE, FT8 app, bias cal. */
+   * cứng OC biến mất KHÔNG dấu hiệu.  Policy: chặn TX MỚI khi PA có gắn; mất
+   * giữa lúc phát thì pa_protect cắt drive về 0 (PA_FAULT_INA226).  Một chốt
+   * duy nhất ở đây phủ mọi nguồn keying: PTT, CAT, VOX, keyer, TUNE, FT8 app,
+   * bias cal. */
   if (g_sdr.tx_mode && !s_tx_applied && pa_fitted && !g_pa_oc.ina_ok) {
     g_sdr.tx_mode = false;
     csdr_clear_tune_flags();   /* refused TUNE must not linger (F-12b) */
@@ -4587,6 +4607,8 @@ static void csdr_apply_tx(void)
   } else if (tx_transition && g_sdr.tx_mode) {
     uint32_t relay_settle_ms = 0U;      /* ATU/LPF relay moved on this key-down */
     s_tx_carrier_hz = tx_carrier_hz;    /* filters chosen for this carrier (F-02) */
+    s_tx_split      = g_cat.split_on;
+    s_tx_latched    = true;
     PA_Protect_OnTxStart();
     /* Drive ramps up from 0 (2 ms soft start), TX ALC / meter state fresh. */
     DSP_TxResetForKeyDown(&g_dsp);
@@ -4649,7 +4671,7 @@ static void csdr_apply_tx(void)
       if (g_sdr.si5351_ok) {
         if (s_tx_freq_override != 0U)   /* SWR scan point (F-10) */
           SI5351_SetQSDFrequency(&g_si5351, s_tx_freq_override + g_sdr.lo_offset_hz);
-        else if (g_cat.split_on)
+        else if (s_tx_split)
           SI5351_SetQSDFrequency(&g_si5351, g_sdr.vfo_b.freq_hz + g_sdr.lo_offset_hz);
         else if (g_sdr.marker_offset_hz != 0 || g_sdr.mode == MODE_AM)
           SI5351_SetQSDFrequency(&g_si5351, g_sdr.freq_hz + g_sdr.lo_offset_hz);
@@ -4702,7 +4724,8 @@ static void csdr_apply_tx(void)
       pwr_pct = g_sdr.ext_pa_max_drive;
     if (tx_transition && g_sdr.tx_mode && g_sdr.mode == MODE_CW)
       csdr_apply_sidetone(pwr_pct);   /* drive is still 0 here: no RF to disturb */
-    int16_t tx_trim = g_band_cal[g_sdr.band_idx].tx_drive_trim;
+    /* Trim of the band carrying RF: split may TX on another band than RX. */
+    int16_t tx_trim = g_band_cal[CSDR_SwrBandIdx()].tx_drive_trim;
     /* drive = everything except the mic/digi gain source — constant-envelope
      * modes (FM) use it directly as carrier amplitude so PA foldback and
      * tx_power act on real RF power while mic gain only sets deviation. */
@@ -4791,7 +4814,7 @@ static void csdr_tune_stop(void)
 uint32_t CSDR_TxCarrierHz(void)
 {
   if (s_tx_freq_override != 0U) return s_tx_freq_override;
-  return g_cat.split_on ? g_sdr.vfo_b.freq_hz : g_sdr.freq_hz;
+  return csdr_tx_split() ? g_sdr.vfo_b.freq_hz : g_sdr.freq_hz;
 }
 
 void CSDR_SetTxFreqOverride(uint32_t hz)

@@ -81,7 +81,8 @@ typedef enum {
     PA_FAULT_NONE,
     PA_FAULT_OVERCURRENT,   /*!< INA226 filtered current exceeded threshold   */
     PA_FAULT_OVERTEMP,      /*!< NTC temperature exceeded threshold            */
-    PA_FAULT_HIGH_SWR       /*!< Reflected power / antenna mismatch           */
+    PA_FAULT_HIGH_SWR,      /*!< Reflected power / antenna mismatch           */
+    PA_FAULT_INA226         /*!< Current sensor lost mid-over: no OC cut-off  */
 } PA_Fault_t;
 
 /* ─── Configurable thresholds ────────────────────────────────────────────── */

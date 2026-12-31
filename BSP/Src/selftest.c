@@ -28,6 +28,13 @@ void SelfTest_Run(bool flash_ok, bool codec_ok, bool pll_ok,
     g_selftest.complete = true;
 }
 
+void SelfTest_MarkOk(uint8_t idx)
+{
+    if (!g_selftest.complete || idx >= SELFTEST_COUNT || g_selftest.items[idx].ok) return;
+    g_selftest.items[idx].ok = true;
+    g_selftest.fail_count--;
+}
+
 bool SelfTest_AnyFail(void)
 {
     return g_selftest.complete && (g_selftest.fail_count > 0U);

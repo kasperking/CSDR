@@ -546,7 +546,9 @@ Frame must be **37 data characters** before `;` (38 total). Hamlib 4.7.1 `kenwoo
 
 ## 15. Flash Storage
 
-**W25Q128** (128 Mbit) via SPI3 (PC10/PC11/PC12), CS=PD0. Currently used for settings/calibration persistence (implementation in progress).
+**W25Q128** (128 Mbit) via SPI3 (PC10/PC11/PC12), CS=PD0. Used for settings, calibration, ATU memory, TX licence and boot logo (map in `BSP/Inc/w25q.h`).
+
+Settings: 4 sectors at `0x000000` used in turn, each copy with a sequence number and CRC; boot takes the newest valid one. A save with unchanged content is skipped. Firmware before 2027-01-01 reads sector 0 only.
 
 ---
 

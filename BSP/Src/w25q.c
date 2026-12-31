@@ -245,35 +245,54 @@ HAL_StatusTypeDef W25Q_Write(W25Q_Handle_t *dev, uint32_t addr,
   /* USER CODE END W25Q_Write_0 */
 }
 
-HAL_StatusTypeDef Flash_SaveSettings(W25Q_Handle_t *dev,
-                                      const Flash_Settings_t *s)
-{
-  /* USER CODE BEGIN Flash_SaveSettings_0 */
-  Flash_Settings_t tmp;
-  memcpy(&tmp, s, sizeof(tmp));
-  tmp.magic = FLASH_SETTINGS_MAGIC;
-  tmp.crc32 = crc32_simple((const uint8_t*)&tmp,
-                             sizeof(tmp) - sizeof(tmp.crc32));
-  HAL_StatusTypeDef r = W25Q_SectorErase(dev, FLASH_ADDR_SETTINGS);
-  if (r != HAL_OK) return r;
-  return W25Q_Write(dev, FLASH_ADDR_SETTINGS,
-                    (const uint8_t*)&tmp, sizeof(tmp));
-  /* USER CODE END Flash_SaveSettings_0 */
-}
+/* Settings slots: the 16 KB settings zone is 4 sectors used in turn, so one
+ * sector is erased only every 4th save and the previous copy is still there if
+ * power fails during a write.  A slot is the settings block followed by its
+ * sequence number; the valid slot with the highest number is the current one.
+ * Firmware before 2027-01-01 wrote sector 0 only, without a number: such a
+ * block counts as number 0, the oldest. */
+#define SETTINGS_SLOTS  ((FLASH_ADDR_BAND_CAL - FLASH_ADDR_SETTINGS) / W25Q_SECTOR_SIZE)
+
+typedef struct {
+  Flash_Settings_t s;
+  uint32_t         seq;
+  uint32_t         seq_inv;    /* ~seq; anything else = no number */
+} SettingsSlot_t;
+
+static SettingsSlot_t s_fsave_settings;     /* latest block saved or loaded     */
+static bool           s_set_known;          /* it is (being) stored in flash    */
+static uint8_t        s_set_slot = (uint8_t)(SETTINGS_SLOTS - 1U);  /* last good slot */
+static uint32_t       s_set_seq;            /* its number                       */
 
 HAL_StatusTypeDef Flash_LoadSettings(W25Q_Handle_t *dev,
                                       Flash_Settings_t *s)
 {
   /* USER CODE BEGIN Flash_LoadSettings_0 */
-  HAL_StatusTypeDef r = W25Q_Read(dev, FLASH_ADDR_SETTINGS,
-                                   (uint8_t*)s, sizeof(*s));
-  if (r != HAL_OK) return r;
-  if (s->magic != FLASH_SETTINGS_MAGIC) return HAL_ERROR;
-
-  uint32_t crc_calc = crc32_simple((const uint8_t*)s,
-                                    sizeof(*s) - sizeof(s->crc32));
-  return (crc_calc == s->crc32) ? HAL_OK : HAL_ERROR;
+  SettingsSlot_t slot;
+  bool found = false;
+  for (uint8_t i = 0U; i < (uint8_t)SETTINGS_SLOTS; i++) {
+    if (W25Q_Read(dev, FLASH_ADDR_SETTINGS + (uint32_t)i * W25Q_SECTOR_SIZE,
+                  (uint8_t *)&slot, sizeof(slot)) != HAL_OK) continue;
+    if (slot.s.magic != FLASH_SETTINGS_MAGIC) continue;
+    if (crc32_simple((const uint8_t *)&slot.s,
+                     sizeof(slot.s) - sizeof(slot.s.crc32)) != slot.s.crc32) continue;
+    uint32_t seq = (slot.seq_inv == ~slot.seq) ? slot.seq : 0U;
+    if (found && seq <= s_set_seq) continue;
+    found            = true;
+    s_set_slot       = i;
+    s_set_seq        = seq;
+    s_fsave_settings = slot;
+  }
+  s_set_known = found;
+  if (!found) return HAL_ERROR;
+  *s = s_fsave_settings.s;
+  return HAL_OK;
   /* USER CODE END Flash_LoadSettings_0 */
+}
+
+void Flash_SettingsForget(void)
+{
+  s_set_known = false;
 }
 
 HAL_StatusTypeDef Flash_ReadLogoScanline(W25Q_Handle_t *dev,
@@ -505,14 +524,14 @@ typedef enum {
 } FSave_State_t;
 
 typedef union {     /* large enough for any block */
-  Flash_Settings_t settings;
+  SettingsSlot_t   settings;
   BandCalBlock_t   band_cal;
   TxIqCalBlock_t   tx_iq;
   SwrCalBlock_t    swr;
   AtuMemBlock_t    atu;
 } FSave_Blob_t;
 
-static Flash_Settings_t s_fsave_settings;    /* latest snapshot per job   */
+/* latest snapshot per job (settings: s_fsave_settings above) */
 static BandCalBlock_t   s_fsave_band_cal;
 static TxIqCalBlock_t   s_fsave_tx_iq;
 static SwrCalBlock_t    s_fsave_swr;
@@ -520,6 +539,7 @@ static AtuMemBlock_t    s_fsave_atu;
 
 static const struct { uint32_t addr; void *snap; uint32_t size; }
 s_fsave_job[FSAVE_JOB_COUNT] = {
+  /* settings: the slot is chosen in fsave_start_next */
   [FSAVE_JOB_SETTINGS]  = { FLASH_ADDR_SETTINGS,  &s_fsave_settings, sizeof(s_fsave_settings) },
   [FSAVE_JOB_BAND_CAL]  = { FLASH_ADDR_BAND_CAL,  &s_fsave_band_cal, sizeof(s_fsave_band_cal) },
   [FSAVE_JOB_TX_IQ_CAL] = { FLASH_ADDR_TX_IQ_CAL, &s_fsave_tx_iq,    sizeof(s_fsave_tx_iq)    },
@@ -530,6 +550,7 @@ s_fsave_job[FSAVE_JOB_COUNT] = {
 static FSave_State_t s_fsave_state = FSAVE_IDLE;
 static FSave_Blob_t  s_fsave_blob;           /* block being written       */
 static FSave_Job_t   s_fsave_cur;            /* its job                   */
+static uint32_t      s_fsave_addr;           /* its sector                */
 static uint32_t      s_fsave_pending;        /* bit per job: snapshot not started */
 static uint8_t       s_fsave_retry[FSAVE_JOB_COUNT];
 static uint32_t      s_fsave_off;            /* bytes programmed so far   */
@@ -539,11 +560,12 @@ volatile uint32_t dbg_fsave_started  = 0U;
 volatile uint32_t dbg_fsave_done     = 0U;
 volatile uint32_t dbg_fsave_errors   = 0U;
 volatile uint32_t dbg_fsave_queued   = 0U;
+volatile uint32_t dbg_fsave_skipped  = 0U;   /* settings unchanged, not written */
 
 /* Issue the sector erase without waiting for completion. */
 static HAL_StatusTypeDef fsave_start_erase(W25Q_Handle_t *dev)
 {
-  uint32_t addr = s_fsave_job[s_fsave_cur].addr;
+  uint32_t addr = s_fsave_addr;
   HAL_StatusTypeDef r = w25q_write_enable(dev);
   if (r != HAL_OK) return r;
   uint8_t b[4] = { W25Q_CMD_SECTOR_ERASE,
@@ -557,7 +579,7 @@ static HAL_StatusTypeDef fsave_start_erase(W25Q_Handle_t *dev)
  * The SPI transfer itself (≤260 B) is synchronous but takes only tens of µs. */
 static HAL_StatusTypeDef fsave_program_chunk(W25Q_Handle_t *dev)
 {
-  uint32_t addr  = s_fsave_job[s_fsave_cur].addr + s_fsave_off;
+  uint32_t addr  = s_fsave_addr + s_fsave_off;
   uint32_t chunk = W25Q_PAGE_SIZE - (addr % W25Q_PAGE_SIZE);
   uint32_t left  = s_fsave_job[s_fsave_cur].size - s_fsave_off;
   if (chunk > left) chunk = left;
@@ -585,6 +607,8 @@ static void fsave_abort(void)
   if (s_fsave_retry[s_fsave_cur] < FSAVE_RETRIES) {
     s_fsave_retry[s_fsave_cur]++;
     s_fsave_pending |= 1UL << s_fsave_cur;              /* snapshot is still there */
+  } else if (s_fsave_cur == FSAVE_JOB_SETTINGS) {
+    s_set_known = false;                                /* the next request writes again */
   }
 }
 
@@ -595,7 +619,14 @@ static void fsave_start_next(W25Q_Handle_t *dev)
     s_fsave_pending &= ~(1UL << j);
     s_fsave_cur = (FSave_Job_t)j;
     s_fsave_off = 0U;
+    s_fsave_addr = s_fsave_job[j].addr;
     memcpy(&s_fsave_blob, s_fsave_job[j].snap, s_fsave_job[j].size);
+    if (s_fsave_cur == FSAVE_JOB_SETTINGS) {
+      /* The slot after the last good one; a retry takes the same slot again. */
+      s_fsave_addr += (((uint32_t)s_set_slot + 1U) % SETTINGS_SLOTS) * W25Q_SECTOR_SIZE;
+      s_fsave_blob.settings.seq     = s_set_seq + 1U;
+      s_fsave_blob.settings.seq_inv = ~(s_set_seq + 1U);
+    }
     if (fsave_start_erase(dev) != HAL_OK) { fsave_abort(); return; }
     s_fsave_state = FSAVE_ERASE;
     dbg_fsave_started++;
@@ -620,12 +651,19 @@ static HAL_StatusTypeDef fsave_submit(W25Q_Handle_t *dev, FSave_Job_t job,
 HAL_StatusTypeDef Flash_SaveSettingsAsync(W25Q_Handle_t *dev,
                                            const Flash_Settings_t *s)
 {
-  Flash_Settings_t tmp;
-  memcpy(&tmp, s, sizeof(tmp));
-  tmp.magic = FLASH_SETTINGS_MAGIC;
-  tmp.crc32 = crc32_simple((const uint8_t *)&tmp,
-                           sizeof(tmp) - sizeof(tmp.crc32));
-  return fsave_submit(dev, FSAVE_JOB_SETTINGS, &tmp, sizeof(tmp));
+  SettingsSlot_t tmp = { .s = *s };      /* seq is set when the write starts */
+  tmp.s.magic = FLASH_SETTINGS_MAGIC;
+  tmp.s.crc32 = crc32_simple((const uint8_t *)&tmp.s,
+                             sizeof(tmp.s) - sizeof(tmp.s.crc32));
+  /* CAT programs repeat FA with an unchanged frequency and every one of them
+   * arms a save: do not wear the flash for a block that is already in it. */
+  if (s_set_known && memcmp(&tmp.s, &s_fsave_settings.s, sizeof(tmp.s)) == 0) {
+    dbg_fsave_skipped++;
+    return HAL_OK;
+  }
+  HAL_StatusTypeDef r = fsave_submit(dev, FSAVE_JOB_SETTINGS, &tmp, sizeof(tmp));
+  if (r == HAL_OK && Flash_SaveBusy()) s_set_known = true;
+  return r;
 }
 
 void Flash_SaveTick(W25Q_Handle_t *dev)
@@ -655,6 +693,10 @@ void Flash_SaveTick(W25Q_Handle_t *dev)
 
   /* Last page confirmed done (BUSY clear, nothing left to program). */
   dbg_fsave_done++;
+  if (s_fsave_cur == FSAVE_JOB_SETTINGS) {
+    s_set_slot = (uint8_t)((s_set_slot + 1U) % SETTINGS_SLOTS);
+    s_set_seq++;
+  }
   s_fsave_state = FSAVE_IDLE;
   fsave_start_next(dev);
 }

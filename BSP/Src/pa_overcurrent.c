@@ -9,6 +9,8 @@
 #include "pa_overcurrent.h"
 #include "csdr_app.h"   /* g_sdr.tx_mode, g_sdr.cat_tx_dirty, g_sdr.display_dirty */
 #include "hw_fault.h"
+#include "selftest.h"
+#include "sdr_ui.h"     /* DIRTY_HDR */
 #include "pa_bias.h"    /* PA_Bias_OnFault: DAC về 0 trước khi xóa latch */
 #include <string.h>
 
@@ -86,16 +88,25 @@ float PA_OC_ReadCurrent(void)
 #endif
             return 0.0f;
         }
-        /* Khôi phục thành công — tái cấu hình chip */
-        INA226_Configure(&g_pa_oc.ina, INA226_CFG_FASTEST, INA226_MASK_SOL_LATCH);
-        INA226_SetAlertLimitAmps(&g_pa_oc.ina, g_pa_oc.limit_a);
+        /* Chip trả lời lại — tái cấu hình; chỉ coi là khôi phục khi ngưỡng cắt
+         * cứng đã nạp được, không thì ALERT không bao giờ kích. */
+        if (INA226_Configure(&g_pa_oc.ina, INA226_CFG_FASTEST, INA226_MASK_SOL_LATCH) != HAL_OK ||
+            INA226_SetAlertLimitAmps(&g_pa_oc.ina, g_pa_oc.limit_a) != HAL_OK) {
+            g_pa_oc.ina_retry_ms = now;
+            return 0.0f;
+        }
         g_pa_oc.ina_ok = true;
+        /* Lỗi ghi lúc boot hết hiệu lực: không xóa thì mức drive bị giữ ở 0. */
+        HW_Fault_Clear(HW_FAULT_INA226);
+        SelfTest_MarkOk(3U);
+        g_sdr.display_dirty |= DIRTY_HDR;
         s_ina_reinit_fail_count = 0U;
     }
 
     /* Lỗi thoáng qua: giữ trị cũ (0 A giả sẽ kéo bộ lọc bảo vệ xuống).
      * PA_OC_READ_FAIL_MAX lần liên tiếp (~60 ms ở nhịp 20 ms) = coi như mất
-     * INA226: csdr_apply_tx chặn TX mới, Idq cal / Current Monitor tự dừng.
+     * INA226: csdr_apply_tx chặn TX mới, pa_protect cắt drive của lượt phát
+     * đang chạy, Idq cal / Current Monitor tự dừng.
      * Trước 2026-12-29 ina_ok không bao giờ hạ sau lúc boot nên các chốt đó
      * không chạy khi chip chết giữa chừng. */
     if (INA226_ReadCurrentAmps(&g_pa_oc.ina, &s_last_a) == HAL_OK) {

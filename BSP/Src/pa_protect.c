@@ -176,6 +176,13 @@ static bool power_alc_mode_ok(void)
     }
 }
 
+/* A PA protection sensor is dead: INA226 off the bus (no overcurrent cut-off)
+ * or NTC open/shorted (temperature reading meaningless). */
+static bool pa_sensor_lost(void)
+{
+    return g_sdr.pa_watts > 0U && (!g_pa_oc.ina_ok || g_analog.ntc_fault);
+}
+
 /* Re-apply audio gain without toggling the T/R relay.
  * Sets cat_tx_dirty → csdr_apply_tx() picks it up within the 10 ms CAT tick. */
 static void request_gain_reapply(void)
@@ -258,7 +265,7 @@ void PA_Protect_OnTxStop(void)
 
 void PA_Protect_ManualReset(void)
 {
-    if (s_state == PA_STATE_COOLDOWN) {
+    if (s_state == PA_STATE_COOLDOWN && !pa_sensor_lost()) {
         s_state         = PA_STATE_NORMAL;
         s_fault         = PA_FAULT_NONE;
         s_drive_pct     = 100U;
@@ -303,6 +310,10 @@ void PA_Protect_Update(void)
                 recover = oc_ok && swr_ok && (elapsed >= 3000U);
             }
         }
+
+        /* A dead sensor reads 0 A / a cold heatsink, i.e. "all clear": no
+         * drive again until it is back, not even after the timeout. */
+        if (pa_sensor_lost()) recover = false;
 
         if (recover) {
             s_state         = PA_STATE_NORMAL;
@@ -396,7 +407,7 @@ void PA_Protect_Update(void)
         }
     }
 
-    /* ── Evaluate threshold conditions (priority: OC > temp > SWR) ──────── */
+    /* ── Evaluate threshold conditions (priority: INA226 lost > OC > temp > SWR) ──────── */
 
     bool oc_warn  = (s_filt_curr >= g_pa_cfg.current_warn_a);
     bool oc_trip  = (s_filt_curr >= g_pa_cfg.current_trip_a);
@@ -414,7 +425,10 @@ void PA_Protect_Update(void)
     bool swr_warn = !g_sdr.tune_mode && (s_filt_swr >= g_pa_cfg.swr_warn * 100.0f);
     bool swr_trip = !g_sdr.tune_mode && (s_filt_swr >= g_pa_cfg.swr_trip * 100.0f);
 
-    bool any_trip = oc_trip || tmp_trip || swr_trip;
+    /* INA226 mất giữa lúc TX: lớp cắt cứng quá dòng không còn → cắt drive. */
+    bool ina_trip = (g_sdr.pa_watts > 0U && !g_pa_oc.ina_ok);
+
+    bool any_trip = ina_trip || oc_trip || tmp_trip || swr_trip;
     bool any_warn = oc_warn || tmp_warn || swr_warn;
 
     /* ── State machine ───────────────────────────────────────────────────── */
@@ -424,7 +438,8 @@ void PA_Protect_Update(void)
         /* ── NORMAL: full power, monitoring ────────────────────────────── */
         case PA_STATE_NORMAL:
             if (any_trip) {
-                PA_Fault_t f = oc_trip  ? PA_FAULT_OVERCURRENT
+                PA_Fault_t f = ina_trip ? PA_FAULT_INA226
+                             : oc_trip  ? PA_FAULT_OVERCURRENT
                              : tmp_trip ? PA_FAULT_OVERTEMP
                              :            PA_FAULT_HIGH_SWR;
                 do_trip(f);
@@ -441,7 +456,8 @@ void PA_Protect_Update(void)
         case PA_STATE_FOLDBACK:  /* intentional fall-through */
         case PA_STATE_LIMIT:
             if (any_trip) {
-                PA_Fault_t f = oc_trip  ? PA_FAULT_OVERCURRENT
+                PA_Fault_t f = ina_trip ? PA_FAULT_INA226
+                             : oc_trip  ? PA_FAULT_OVERCURRENT
                              : tmp_trip ? PA_FAULT_OVERTEMP
                              :            PA_FAULT_HIGH_SWR;
                 do_trip(f);

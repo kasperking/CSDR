@@ -83,7 +83,7 @@ extern "C" {
 
 /* Flash layout addresses */
 /* Flash layout — DO NOT overlap regions.
- *  0x000000–0x003FFF  Settings   16KB
+ *  0x000000–0x003FFF  Settings   16KB  (4 slots of 4KB, w25q.c)
  *  0x004000–0x007FFF  Band cal   16KB  (0x004000 band cal, 0x005000 TX IQ cal)
  *  0x008000–0x052FFF  Logo       300KB max (480×320×2 = 307200 B)
  *  0x053000–0x057FFF  [gap 20KB]
@@ -93,7 +93,7 @@ extern "C" {
  *  0x068000–0x06BFFF  TX unlock log / ATU mem / SWR cal / TX license (4KB each)
  *  0x06C000–0xFFFFFF  free (15.6 MB on W25Q128)
  *  Keep tools/flash_tool.py FLASH_REGIONS in step with this map.     */
-#define FLASH_ADDR_SETTINGS      0x000000UL   /* 16KB: system settings  */
+#define FLASH_ADDR_SETTINGS      0x000000UL   /* 16KB: system settings, 4 slots of 4KB in turn */
 #define FLASH_ADDR_BAND_CAL      0x004000UL   /* 16KB: band / SI5351 cal */
 #define FLASH_ADDR_TX_IQ_CAL     0x005000UL   /* 4KB: per-band TX (QSE) IQ cal — own
                                                * sector inside the band-cal zone so the
@@ -132,7 +132,7 @@ typedef struct {
   bool               present;    /* true nếu chip phát hiện  */
 } W25Q_Handle_t;
 
-/* Settings structure stored in flash sector 0.
+/* Settings structure stored in the settings zone (4 slots, see w25q.c).
  * Layout: 4-byte fields first, 2-byte next, 1-byte/bool last.  crc32 covers
  * all bytes except itself (last 4) — including any implicit padding, which is
  * always zero because csdr_save_settings() memsets the struct before filling.
@@ -425,16 +425,19 @@ HAL_StatusTypeDef W25Q_ReadSR1(W25Q_Handle_t *dev, uint8_t *sr);
 HAL_StatusTypeDef W25Q_WriteSR1(W25Q_Handle_t *dev, uint8_t new_sr);
 
 /* Settings API */
-HAL_StatusTypeDef Flash_SaveSettings(W25Q_Handle_t *dev,
-                                      const Flash_Settings_t *s);
+/* Flash_LoadSettings: newest valid copy of the 4 slots (boot only).
+ * Flash_SettingsForget: something else changed the settings zone (USB flash
+ *   protocol) — the next save must write even if the settings are unchanged. */
 HAL_StatusTypeDef Flash_LoadSettings(W25Q_Handle_t *dev,
                                       Flash_Settings_t *s);
+void Flash_SettingsForget(void);
 
-/* Async settings save — main-loop friendly replacement for Flash_SaveSettings.
- * The synchronous path blocks 45–400 ms on the sector erase (audio/CAT/key
- * stall); this engine issues each flash op without waiting and advances one
- * step per Flash_SaveTick() call, polling BUSY with a single SR1 read (~µs).
- *   Flash_SaveSettingsAsync: snapshot *s (magic+CRC applied) and start.
+/* Async settings save.  A synchronous save would block 45–400 ms on the sector
+ * erase (audio/CAT/key stall); this engine issues each flash op without waiting
+ * and advances one step per Flash_SaveTick() call, polling BUSY with a single
+ * SR1 read (~µs).
+ *   Flash_SaveSettingsAsync: snapshot *s (magic+CRC applied) and start, in the
+ *     next of the 4 slots; settings equal to the stored ones are not written.
  *     A request while a save is in flight is queued (latest wins) and starts
  *     as soon as the current one finishes.
  * The band / TX IQ / SWR cal and ATU memory saves below use the same engine:

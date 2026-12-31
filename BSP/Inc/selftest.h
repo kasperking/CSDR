@@ -54,6 +54,9 @@ extern SelfTest_Result_t g_selftest;
 void SelfTest_Run(bool flash_ok, bool codec_ok, bool pll_ok,
                   bool ina_ok,   bool sai_ok,   bool keys_ok);
 
+/** @brief  Item idx (order of SelfTest_Run) failed at boot but works now. */
+void SelfTest_MarkOk(uint8_t idx);
+
 /** @brief  true if at least one hardware item failed selftest. */
 bool SelfTest_AnyFail(void);
 
