@@ -1,6 +1,6 @@
 # CSDR Firmware – Developer & User Notes
 
-**MCU:** STM32H750VBT6 (Cortex-M7, 480 MHz) · **Display:** 480×320 FMC — ST7796S (default) or ILI9488 · **Audio codec:** WM8731 (SAI I²S) · **Last updated:** 2026-05-28
+**MCU:** STM32H750VBT6 (Cortex-M7, 480 MHz) · **Display:** 480×320 FMC — ST7796S (default) or ILI9488 · **Audio codec:** WM8731 (SAI I²S) · **Last updated:** 2026-12-31 (sections 5, 12, 13 and 18 only; older sections may be out of date)
 
 ---
 
@@ -122,19 +122,29 @@ All keys are debounced (20 ms) via `Key_Poll` / `Key_Press` / `Key_PressOrRepeat
 - **Center marker:** 1-px dark | 1-px white | 1-px dark tricolor at DC bin.
 - **Peak hold:** 1-px peak line persists until signal drops.
 - **TX mode:** SPEC zone replaced by amber compact TX mic spectrum (5 fps); RX SPEC/WF are disabled when `tx_mode == true`.
-- **Update rate:** ~28 fps (decoupled from waterfall).
+- **Update rate:** ~13 fps in RX (`CSDR_UI_SPEC_RX_PERIOD_MS` 75 ms). Each frame is the mean of every FFT since the last one, then averaged on the log scale, with a fast path for rises above 12 dB.
+- **Automatic reference level (RX):** the 80 dB scale moves up with the noise floor by up to 48 dB (`SPEC_REF_*` in `sdr_ui.c`), so trace height is relative to the noise. The S-meter stays absolute.
+- **Tuning:** the averages scroll with the display centre. Call `DSP_SetDisplayCentre()` *before* `DSP_Process()`, or a block is tagged with the previous centre.
 - **Suppressed when menu is open.**
 
 ### Waterfall (WF zone)
 
 - **Ring buffer:** `s_wf_buf[WF_H][LCD_W]` (72 rows × 480 columns on ST7796).
-- **IIR smoothing:** α=0.72 per bin (`s_wf_smooth[b] = 0.72×prev + 0.28×new`).
-- **Level mapping:** `10×log10(pwr) − K dB`, clipped to [−120 dB, −20 dB] → 0–255 index.
-- **Colour palette:** 256-entry thermal LUT (black→dark-blue→cyan→green→yellow→white).
+- **IIR smoothing (RX):** `s_wf_smooth[b] = 0.30×prev + 0.70×new` (`WF_SMOOTH_ALPHA`); each row is already a mean of FFTs.
+- **Level mapping:** same automatic reference level as the spectrum → 0–255 index.
+- **Colour palette:** 256-entry LUT that ends yellow→orange→red, not white.
 - **Scroll:** ring-slot push — single new row written to ring head slot; head pointer decrements. FMC push sends the single new row only (72× bandwidth reduction vs. full-frame).
 - **Hardware scroll rejected:** MADCTL landscape mode breaks the scroll axis on these controllers; software ring is the correct approach.
-- **Rate cap:** one waterfall line per ~77 ms (~13 fps), enforced in `CSDR_Loop`.
+- **Rate cap:** one waterfall line per 100 ms (10 fps, `CSDR_UI_WF_RX_PERIOD_MS`), enforced in `CSDR_Loop`.
 - **Suppressed when menu is open or TX active.**
+
+### Panel health
+
+Interference on the bus can make the panel take a data byte for a command; 01h (the high byte of any x or y ≥ 256) is SWRESET and leaves a white, sleeping screen. `LCD_HealthPoll()` (`lcd_bus_fmc.c`) reads registers 0Ah–0Dh every 500 ms (~15 µs). After 5 wrong answers in a row, 20 ms apart, it runs the init sequence again in steps, without blocking audio, and the caller redraws everything (~1 s in all).
+
+- Needs `LCD_RD`; a panel that does not answer correctly at boot is not watched.
+- Signature of 0Ah/0Bh/0Ch on ST7796: `9C E8 55` normal, `08 E8 55` after SWRESET, `08 00 66` after a RESX pulse.
+- Counters over SWD: `g_lcd_recover_count`, `g_lcd_read_fail`, `g_lcd_recover_regs`.
 
 ---
 
@@ -425,6 +435,8 @@ Single relay, PB2 GPIO. TX: assert relay + reprogram CLK0 + start codec TX. RX: 
   - SAI1_B RX: I/Q from QSD mixer (L=I, R=Q).
   - SAI1_A TX: demodulated audio to headphone jack (L=R=mono output) / TX IQ to QSE.
 - **DMA:** circular ping/pong, block size 256 samples (512-word DMA buffer per direction).
+- **Headphone detect (`HP_DET`, PD3, HIGH = plugged, 30 ms debounce):** Q2 is held on through R28/R29 and turned off either by the DC load of a headphone on `L_OUT` or, on boards with R166 (0 Ω, 2026-12-31), by PHONE1 pin 2 touching the plug's sleeve. Without R166 a line input (≥ ~10 kΩ or AC coupled) is not seen; System → Speaker = OFF covers that.
+- **Speaker gate:** `csdr_spk_apply()` only: on when Speaker = AUTO, not muted for TX and nothing plugged. `SPK_SD` HIGH = amplifier off.
 - **HP volume register:** range 90–121 (−31 dB to 0 dB); vol=0 → mute at 0x2F.
 - **IMPORTANT:** Do not call `USB_Audio_WriteRX` from the DMA ISR — causes a hard-lock when the host opens the audio stream. Call from main loop only.
 
@@ -442,7 +454,9 @@ Single relay, PB2 GPIO. TX: assert relay + reprogram CLK0 + start codec TX. RX: 
 | CDC_CTRL (CAT control) | Interrupt | EP2 IN |
 | CDC_DATA (CAT data) | Bulk | EP1 IN/OUT |
 
-**USB Audio ring:** 48 packets × 192 bytes = 9216 bytes (9 ms). Overrun threshold 83% (7680 B). Underrun prefill: 8 packets on `SetStreaming`. Drift correction: 3-second streak at >20 packets triggers `rx_rd` trim to 8 packets.
+**USB Audio ring:** 48 packets × 192 bytes = 9216 bytes (48 ms). RX cushion 14 packets. Drift: `USB_Audio_WriteRX` keeps the average level between 1664 and 2048 bytes by sending a block one sample shorter or longer (4-point cubic); the older trim and refill remain as a backstop. During TX the RX ring is fed silence. TX ring: the modulator starts reading at 12 packets.
+
+**USB lost during a CAT over:** TX is released about 1 s after the host disappears, at once on a USB reset or USB = Off. A hung program on a PC that keeps the bus alive is not detected.
 
 ### CAT Protocol (Kenwood TS-2000 emulation)
 
@@ -586,7 +600,8 @@ Editable via Menu → Calibration:
 | 6 | **Hamlib RIG_EPROTO** — `CAT_BuildIF` must emit exactly 37 data chars before `;`; P15 `'0'` at offset [36] | Fixed 2026-05-28 |
 | 7 | **CubeMX regen** overwrites USB composite + SAI callbacks — always use post-regen checklist | Ongoing care |
 | 8 | **FMC timing** sensitive to PCB trace impedance — use correct preset for board variant | Per-board |
-| 9 | **RX ring drift** — systematic 166 Hz underrun fixed by 8-pkt prefill + 3-sec streak drift correction | Fixed 2026-05-21 |
+| 9 | **RX ring drift** — level held sample by sample, see section 13 | Fixed 2026-12-29 |
+| 10 | **White screen after hours of running** — panel reset by interference, source not known; the panel is restarted automatically (section 5) | Mitigated 2026-12-31 |
 
 ---
 

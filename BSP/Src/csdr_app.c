@@ -1115,6 +1115,50 @@ static void csdr_sai_service(void)
   if (csdr_sai_start() != HAL_OK) s_sai_restart_req = true;
 }
 
+/* Render slot.  A waterfall or spectrum push holds the main loop for 3-4 ms and
+ * an audio block arrives every 5.33 ms: a push started at a random moment could
+ * leave the next block ready only 5 µs before the TX DMA plays it.  So a long
+ * render starts only right behind an audio block, one render per block; it is
+ * then done about when the next block arrives.  A block that was itself late,
+ * or other work since (encoder → SI5351 I2C), makes it wait for the next one. */
+#define RENDER_SLOT_LATE_US     1000U   /* block start delay + time since its end */
+#define RENDER_SLOT_MAX_SKIP    3U      /* the 3rd late slot in a row is used anyway */
+#define RENDER_SLOT_NO_AUDIO_MS 12U     /* SAI stopped: do not hold the screen */
+static bool     s_render_slot       = false;   /* cleared at the top of CSDR_Loop */
+static uint8_t  s_render_skips      = 0U;
+static uint32_t s_render_delay_us   = 0U;
+static uint32_t s_render_open_cyc   = 0U;
+static uint32_t s_render_audio_ms   = 0U;
+
+static void csdr_render_slot_open(uint32_t delay_us)
+{
+  s_render_delay_us = delay_us;
+  s_render_open_cyc = DWT->CYCCNT;
+  s_render_audio_ms = HAL_GetTick();
+  s_render_slot     = true;
+}
+
+/* Test the timer first: every call uses the slot up. */
+static bool csdr_render_slot_take(void)
+{
+  if (!s_render_slot)
+    return (HAL_GetTick() - s_render_audio_ms) >= RENDER_SLOT_NO_AUDIO_MS;
+  s_render_slot = false;
+  uint32_t late_us = s_render_delay_us
+                   + (DWT->CYCCNT - s_render_open_cyc) / (SystemCoreClock / 1000000U);
+  if (late_us > RENDER_SLOT_LATE_US && ++s_render_skips < RENDER_SLOT_MAX_SKIP)
+    return false;
+  s_render_skips = 0U;
+  return true;
+}
+
+/* Next due time.  Adding the period keeps the average frame rate although each
+ * frame waits for a slot; after a long pause the timer starts over. */
+static uint32_t csdr_render_next(uint32_t t, uint32_t now, uint32_t period)
+{
+  return (now - t >= 2U * period) ? now : (t + period);
+}
+
 /* Process one ready half (0 = ping, 1 = pong) of the SAI buffers. */
 static void csdr_process_audio_half(uint8_t half)
 {
@@ -1125,7 +1169,7 @@ static void csdr_process_audio_half(uint8_t half)
   int32_t *rx = s_rx_buf + (uint32_t)half * CSDR_AUDIO_BLOCK_SIZE * 2U;
   int32_t *tx = s_tx_buf + (uint32_t)half * CSDR_AUDIO_BLOCK_SIZE * 2U;
 
-  RuntimeDiag_AudioHalfStart(half);
+  uint32_t delay_us = RuntimeDiag_AudioHalfStart(half);
   /* The buffers are in .DMA_SRAM (MPU: NON_CACHEABLE), so the cache calls here
    * are no-ops.  Kept for safety if the MPU config ever changes. */
   SCB_InvalidateDCache_by_Addr((uint32_t*)rx,
@@ -1195,6 +1239,7 @@ static void csdr_process_audio_half(uint8_t half)
   RuntimeDiag_RxHalfConsumed(half, rx_seq);
   RuntimeDiag_AudioHalfEnd(half);
   s_rx_done_seq[half] = rx_seq;
+  csdr_render_slot_open(delay_us);
 }
 
 static void csdr_process_audio_pending(void)
@@ -1802,6 +1847,7 @@ void CSDR_Loop(void)
     return;
   }
 
+  s_render_slot = false;   /* a slot left from the last pass is stale by now */
   csdr_process_audio_pending();
 
   /* Input: refresh PCA9555 once, then dispatch encoder + keys */
@@ -1958,8 +2004,9 @@ void CSDR_Loop(void)
    *  b) rx ring occupancy > 75% — main-loop is falling behind
    *  c) RuntimeDiag UI-overload flag (set by waterfall hysteresis)
    * Hysteresis: once triggered, suppression holds for UI_OVERLOAD_DECAY_MS. */
-  if (!g_sdr.tx_mode && (now - t_spec >= CSDR_UI_SPEC_RX_PERIOD_MS)) {
-    t_spec = now;
+  if (!g_sdr.tx_mode && (now - t_spec >= CSDR_UI_SPEC_RX_PERIOD_MS)
+      && csdr_render_slot_take()) {
+    t_spec = csdr_render_next(t_spec, now, CSDR_UI_SPEC_RX_PERIOD_MS);
 #if HW_FAULT_WARN
     if (HW_Fault_Any()) { csdr_draw_hw_fault_warning(); } else
 #endif
@@ -1997,7 +2044,7 @@ void CSDR_Loop(void)
     /* Do NOT reset t_spec here: let the RX spectrum timer run down so it fires
      * immediately (or nearly so) when TX ends, rather than waiting a full
      * 75 ms period after the transition. */
-    if (now - t_tx_spec >= CSDR_UI_TX_SPEC_PERIOD_MS) {
+    if (now - t_tx_spec >= CSDR_UI_TX_SPEC_PERIOD_MS && csdr_render_slot_take()) {
       t_tx_spec = now;
       if (!dbg_disable_lcd_dma) {
         csdr_process_audio_pending();
@@ -2026,8 +2073,9 @@ void CSDR_Loop(void)
 
   /* Waterfall: 10 fps in RX.  Frozen in TX to avoid the 480×72 FMC push
    * (8.06ms) competing with SAI TX DMA fill at WSJT-X audio deadlines. */
-  if (!g_sdr.tx_mode && (now - t_wf >= CSDR_UI_WF_RX_PERIOD_MS)) {
-    t_wf = now;
+  if (!g_sdr.tx_mode && (now - t_wf >= CSDR_UI_WF_RX_PERIOD_MS)
+      && csdr_render_slot_take()) {
+    t_wf = csdr_render_next(t_wf, now, CSDR_UI_WF_RX_PERIOD_MS);
     /* Adaptive waterfall skip: suppress FMC push only under sustained ring load.
      *
      * Sole trigger: rx ring occupancy > 75% (real-time, same 100 ms tick).
@@ -2092,7 +2140,7 @@ void CSDR_Loop(void)
       (now - t_disp >= CSDR_UI_TX_DIRTY_MIN_MS)) {
     dirty_due = true;
   }
-  if (disp_due || dirty_due) {
+  if ((disp_due || dirty_due) && csdr_render_slot_take()) {
     t_disp = now;
     /* Piggyback the PW badge (measured fwd power) on the existing 1 Hz TX
      * meter cadence — same budget already spent on SWR/ALC, no new timer. */
@@ -3796,11 +3844,13 @@ static float csdr_vox_peek_level(void)
 /* ── Headphone detect (HP_DET = PD3) ─────────────────────────────────────
  * Mạch (PCB 2026-12-02): tai nghe = LHPOUT→C41 220µ→L_OUT→R142 33Ω→PHONE1
  * (tip+ring chung); loa = RHPOUT→C26→R_OUT→C37→R25→U4 TPA6211.
- * L_OUT kéo lên AVDD_CODEC qua R28 470k → R29 100k + C42 1µF (τ≈0.1 s, lọc
+ * L_OUT kéo lên AVDD_CODEC qua R28 47k → R29 100k + C42 1µF (τ≈0.1 s, lọc
  * audio) → base Q2 MMBT3904 (E=GND); collector Q2 = HP_DET, pull-up R30 100k
  * lên AVDD_CODEC.
- *   Không cắm: L_OUT ≈ 1.1 V DC (kẹp bởi Vbe) → Q2 dẫn → HP_DET LOW.
+ *   Không cắm: L_OUT ≈ 2.5 V DC (R28/R29, Vbe) → Q2 dẫn → HP_DET LOW.
  *   Cắm tai nghe: tải 16–32 Ω kéo L_OUT ≈ 0 → Q2 tắt → HP_DET HIGH.
+ *   Cắm phích bất kỳ (kể cả line-in), PCB 2026-12-31: PHONE1.2 chạm thân phích
+ *   = GND → R166 0Ω → base Q2 = 0 → HP_DET HIGH.
  * C42 trước đây 1nF (τ 0.1 ms) → audio trên L_OUT làm HP_DET nháy; đổi 1µF.
  * Hai kênh HP mang cùng audio RX (sdr_dsp L=R, RLHPBOTH) nên đảo L/R không ảnh hưởng FW.
  * CHƯA test HW — nếu đo thấy ngược thì đổi HP_DET_INSERTED_LEVEL. */
@@ -3824,7 +3874,7 @@ static bool     s_spk_auto       = true;   /* menu System → Speaker: false = O
  *              SPK_SD LOW  → Q1 tắt → SHUTDOWN=5V → amp BẬT.
  * Loa chỉ bật khi menu Speaker = AUTO, KHÔNG TX-mute và KHÔNG cắm tai nghe
  * (HP_DET).
- * PHONE1.2 để hở (đã bỏ nối PHONE.2→SPK_SD).  Chỉ ghi GPIO — không I2C,
+ * PHONE1.2 KHÔNG nối SPK_SD mà vào base Q2 (HP_DET).  Chỉ ghi GPIO — không I2C,
  * không chạm SAI/USB. */
 static void csdr_spk_apply(void)
 {

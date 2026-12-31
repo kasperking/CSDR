@@ -157,7 +157,7 @@ typedef struct {
 extern volatile RuntimeDiag_Audio_t g_audio_diag;
 
 /* half: block about to be / just processed (main loop) */
-void RuntimeDiag_AudioHalfStart(uint8_t half);
+uint32_t RuntimeDiag_AudioHalfStart(uint8_t half);   /* returns the delay since its ISR, µs */
 void RuntimeDiag_AudioHalfEnd(uint8_t half);
 /* Ring level in bytes just before a read; +1 is stored so that 0 = unset */
 void RuntimeDiag_RxRingLevel(uint32_t bytes);

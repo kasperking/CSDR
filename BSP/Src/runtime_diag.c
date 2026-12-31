@@ -281,7 +281,7 @@ volatile RuntimeDiag_Audio_t g_audio_diag;
 static volatile uint32_t s_half_isr_cyc[2] = { 0U, 0U };
 static volatile uint32_t s_last_half_isr_cyc = 0U;
 
-void RuntimeDiag_AudioHalfStart(uint8_t half)
+uint32_t RuntimeDiag_AudioHalfStart(uint8_t half)
 {
   uint32_t cyc    = (uint32_t)(DWT->CYCCNT - s_half_isr_cyc[half & 1U]);
   uint32_t per_us = SystemCoreClock / 1000000U;
@@ -292,6 +292,7 @@ void RuntimeDiag_AudioHalfStart(uint8_t half)
   if (cyc > per_us * AUDIO_HALF_US) g_audio_diag.late_start++;
   if (s_rx_dma_seq[0] != s_rx_consumed_seq[0] &&
       s_rx_dma_seq[1] != s_rx_consumed_seq[1]) g_audio_diag.both_pending++;
+  return cyc / per_us;
 }
 
 void RuntimeDiag_AudioHalfEnd(uint8_t half)

@@ -245,7 +245,7 @@ bool CSDR_HeadphoneInserted(void);
 
 /* Speaker (menu System → Speaker).  true = AUTO: loa kêu, tự tắt khi HP_DET
  * nhận tai nghe.  false = OFF: loa luôn tắt — dùng khi cắm jack PHONE vào
- * line-in, tải ≥ ~10 kΩ hoặc có tụ nối tiếp nên HP_DET không nhận ra.
+ * line-in mà bo chưa có R166 (tải ≥ ~10 kΩ hoặc có tụ: HP_DET không nhận ra).
  * Chỉ ghi GPIO, không chạm codec/SAI/USB. */
 void CSDR_SetSpeakerAuto(bool on);
 bool CSDR_IsSpeakerAuto(void);
