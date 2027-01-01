@@ -17,6 +17,7 @@ from PySide6.QtWidgets import (
 
 import flash_tool as ft
 from link import Link, radio_ports
+from rigserver import PORT as RIG_PORT, RigServer
 from settings import NoWheel, SettingsPage
 from stream import RATE, Balance, Capture, spectrum
 
@@ -46,6 +47,8 @@ QGroupBox::title { subcontrol-origin: margin; left: 8px; color: #a8adb5; }
 QPushButton { background: #2a2e34; border: 1px solid #3c4149; border-radius: 3px; padding: 4px 8px; }
 QPushButton:hover { background: #363b43; }
 QPushButton:checked { background: #c77700; border-color: #e89a20; color: #ffffff; }
+QPushButton#ptt { font-weight: bold; padding: 9px; }
+QPushButton#ptt[on="true"] { background: #c0392b; border-color: #ff5a4a; color: #ffffff; }
 QPushButton:disabled, QLabel:disabled, QComboBox:disabled { color: #6b7078; }
 QLineEdit, QPlainTextEdit { background: #22252a; border: 1px solid #3c4149; border-radius: 3px; padding: 2px 4px; }
 QTabBar::tab { background: #22252a; padding: 6px 16px; } QTabBar::tab:selected { background: #363b43; }
@@ -294,6 +297,10 @@ class Window(QMainWindow):
         self.link.menu_item.connect(self.page_set.limits)
         self.link.menu_values.connect(self.page_set.show_values)
         self.link.menu_reply.connect(self._on_menu_reply)
+        self.link.ptt.connect(self._on_ptt)
+        self.rig = RigServer(self.link)
+        self.rig.changed.connect(self._rig_state)
+        self.rig_on.setChecked(self.cfg.value("rig_server", "0") == "1")
         self._ports()
         self._on_status("off", "Not connected")
         self.timer = QTimer(self, interval=45)
@@ -476,10 +483,39 @@ class Window(QMainWindow):
         self.lbl_tx = QLabel("-")
         self.lbl_tx.setStyleSheet("color:#a8adb5")
         f.addRow(self.lbl_tx)
+        self.tx_limit = QComboBox()
+        for m in (1, 3, 5, 10, 30):
+            self.tx_limit.addItem(f"{m} min", m * 60)
+        self.tx_limit.setToolTip("An over keyed through this program ends after this time")
+        self.tx_limit.installEventFilter(self._no_wheel)
+        self.tx_limit.currentIndexChanged.connect(
+            lambda _: setattr(self.link, "tx_limit", self.tx_limit.currentData()))
+        self.tx_limit.setCurrentIndex(int(self.cfg.value("tx_limit", 1)))
+        f.addRow("TX limit", self.tx_limit)
+        self.btn_ptt = QPushButton(self.PTT_TEXT, objectName="ptt", enabled=False)
+        self.btn_ptt.setToolTip("Transmits while held.  The sound is the radio's Mic In setting: "
+                                "its microphone, or what the PC plays into the radio")
+        self.btn_ptt.pressed.connect(self._ptt_down)
+        self.btn_ptt.released.connect(lambda: self.link.gui_ptt(False))
+        f.addRow(self.btn_ptt)
+        self.keyed = None               # None, "window" or "program"
+        right.addWidget(box)
+        self.panels = [right.itemAt(i).widget() for i in range(3)]
+
+        box = QGroupBox("Other programs")
+        v = QVBoxLayout(box)
+        self.rig_on = QCheckBox(f"Hamlib server, port {RIG_PORT}")
+        self.rig_on.setToolTip("WSJT-X: rig \"Hamlib NET rigctl\", network server "
+                               f"127.0.0.1:{RIG_PORT}, PTT method CAT")
+        self.rig_on.toggled.connect(self._rig_toggle)
+        self.lbl_rig = QLabel(" ")
+        self.lbl_rig.setStyleSheet("color:#a8adb5")
+        self.lbl_rig.setWordWrap(True)
+        v.addWidget(self.rig_on)
+        v.addWidget(self.lbl_rig)
         right.addWidget(box)
         right.addStretch(1)
-        self.panels = [right.itemAt(i).widget() for i in range(3)]
-        for p in self.panels:
+        for p in (*self.panels, box):
             p.setFixedWidth(250)
         return page
 
@@ -507,6 +543,50 @@ class Window(QMainWindow):
         sig.connect(lambda v: self._set(key, cmd(v), check))
         w.setProperty("key", key)
         return w
+
+    # ── transmit, other programs ───────────────────────────────────────────
+    PTT_TEXT = "PTT (hold)"
+
+    def _ptt_down(self):
+        if self.keyed == "program":
+            self.link.stop_tx()
+        else:
+            self.link.gui_ptt(True)
+
+    def _on_ptt(self, on, mine, why):
+        self.keyed = ("window" if mine else "program") if on else None
+        self.btn_ptt.setText("TRANSMITTING" if self.keyed == "window"
+                             else "STOP (another program transmits)" if on else self.PTT_TEXT)
+        self.btn_ptt.setProperty("on", on)
+        self.btn_ptt.style().polish(self.btn_ptt)
+        if why:
+            self.statusBar().showMessage(f"TX: {why}", 8000)
+
+    def _rig_toggle(self, on):
+        self.cfg.setValue("rig_server", "1" if on else "0")
+        if not on:
+            self.rig.stop()
+        else:
+            try:
+                self.rig.start()
+            except OSError:
+                self.rig_on.setChecked(False)
+                self.lbl_rig.setText(f"Port {RIG_PORT} is in use (is rigctld running?)")
+                return
+        self._rig_state()
+
+    def _rig_state(self, *_):
+        n = len(self.rig.clients)
+        if not self.rig.sock:
+            t = " "
+        elif not n:
+            t = "No program connected"
+        else:
+            t = f"{n} program{'s' if n > 1 else ''} connected"
+            if self.r.get("xs") == IQ:
+                t += "\nThey get I/Q now, not sound: choose Demod"
+        if t != self.lbl_rig.text():
+            self.lbl_rig.setText(t)
 
     # ── user → radio ───────────────────────────────────────────────────────
     def _set(self, key, cmd, check):
@@ -584,6 +664,7 @@ class Window(QMainWindow):
         self.scope.axis.picture = None
         self._view()
         self._marks()
+        self._rig_state()
 
     def _copy_vfo(self):
         if "freq" in self.r:
@@ -671,6 +752,10 @@ class Window(QMainWindow):
                                  + ("   SPLIT" if r.get("split") else ""))
         if r.get("xs") != old_xs:
             self._stream_changed()
+        if "can_ptt" in new:
+            self.btn_ptt.setEnabled(new["can_ptt"])
+            if not new["can_ptt"]:
+                self.btn_ptt.setToolTip("Needs firmware v1.20 or later")
         self._marks()
 
     def _on_status(self, st, text):
@@ -745,6 +830,7 @@ class Window(QMainWindow):
         self.scope.ps.setXRange(mid - s / 2, mid + s / 2, padding=0)
 
     def _tick(self):
+        self.link.beat()
         note = ""
         now = time.monotonic()
         if self.online and "xs" in self.r and not self.cap.active and now > self.cap_retry:
@@ -961,7 +1047,9 @@ class Window(QMainWindow):
             e.ignore()
             return
         self.timer.stop()
-        for k, v in (("step", self.step.currentIndex()), ("fft", self.fft.currentIndex()),
+        self.link.gui_ptt(False)
+        self.rig.stop()
+        for k, v in (("tx_limit", self.tx_limit.currentIndex()), ("step", self.step.currentIndex()), ("fft", self.fft.currentIndex()),
                      ("smooth", self.smooth.value()), ("range", self.range.value())):
             self.cfg.setValue(k, v)
         self.cap.stop()

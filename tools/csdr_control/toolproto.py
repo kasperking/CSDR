@@ -2,7 +2,8 @@
 import struct
 from collections import namedtuple
 
-HELLO, STATE, MENU_INFO, MENU_VALUES, MENU_SET = 0x10, 0x11, 0x12, 0x13, 0x14
+HELLO, STATE, MENU_INFO, MENU_VALUES, MENU_SET, PTT = 0x10, 0x11, 0x12, 0x13, 0x14, 0x15
+PTT_OFF, PTT_ON, PTT_KEEP = 0, 1, 2     # the radio drops PTT 1 s after the last ON or KEEP
 OK, ERR_CMD = 0, 4
 ERRORS = {2: "no such setting", 5: "not now: the radio transmits or its menu is open",
           6: "value not accepted"}
@@ -41,12 +42,12 @@ def request(ser, cmd, addr=0, payload=b"", dlen=None, timeout=0.3):
 
 
 def hello(ser):
-    """dict(version, date, slots), or None for firmware without these commands."""
+    """dict(version, date, slots, proto), or None for firmware without these commands."""
     st, d = request(ser, HELLO)
     if st != OK or d[0] < 1 or d[2] < _STATE.size:
         return None
     ver, date = d[3:].split(b"\0")[:2]
-    return dict(version=ver.decode(), date=date.decode(), slots=d[1])
+    return dict(version=ver.decode(), date=date.decode(), slots=d[1], proto=d[0])
 
 
 def state(ser):
@@ -65,6 +66,14 @@ def state(ser):
     bw = s.pop("bw")
     s["fw"] = bw if s["mode"] in (3, 4, 5) else max(0, bw - s["sl_hz"])
     return s
+
+
+def ptt(ser, op):
+    """(transmitting, this over is held by the PC)."""
+    st, d = request(ser, PTT, op)
+    if st != OK or not d:
+        raise NoReply
+    return bool(d[0] & 1), bool(d[0] & 2)
 
 
 def menu_item(ser, slot):

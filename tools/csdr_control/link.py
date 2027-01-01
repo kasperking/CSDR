@@ -2,7 +2,11 @@
 
 CAT (Kenwood TS-2000) text and the 0xFF flash frames share the port, so every
 access goes through this thread: user SETs first, then polling, and a flash job
-runs alone.  This module never keys the transmitter.
+runs alone.
+
+PTT: the transmitter is keyed only by key(), for one owner at a time, and the
+radio drops it 1 s after this thread stops renewing it.  The thread renews only
+while the owner is alive, and never longer than `tx_limit` seconds.
 """
 import queue
 import threading
@@ -27,6 +31,7 @@ SLOW = ("XS;", "FW;", "FA;", "FB;", "AG0;", "SL;", "SQ0;", "NR;", "RL;", "NB;",
 # Firmware v1.19+: one STATE request covers IF, SM and these
 IN_STATE = ("IF;", "SM0;", "XS;", "FW;", "FA;", "FB;", "MD;", "PC;", "IS;")
 MENU_S = 1.0                # settings page: read all values this often
+GUI_ALIVE_S = 1.0           # the window must have called beat() within this time
 LIVE_ITEMS = ("BW", "RF Power", "MCU Temp")     # limits or text that change
 
 NO_REPLY = ("No reply: the radio shows a full-screen page (FT8, Calibration, SWR Scan) "
@@ -70,6 +75,23 @@ def parse(reply):
     return {}
 
 
+class LinkError(Exception):
+    pass
+
+
+class Call:
+    """A function another thread wants run on the port."""
+
+    def __init__(self, fn):
+        self.fn, self.done, self.dropped = fn, threading.Event(), False
+        self.result, self.err = None, None
+
+
+class Ptt:
+    def __init__(self, owner, t0):
+        self.owner, self.t0 = owner, t0
+
+
 class JobFlash(FlashTool):
     """FlashTool on the port that is already open, with a progress callback."""
 
@@ -94,6 +116,7 @@ class Link(QObject):
     menu_item = Signal(object)      # one item whose limits or text may have changed
     menu_values = Signal(object)    # dict slot -> value (Signal(dict) takes str keys only)
     menu_reply = Signal(int, str)   # slot, error
+    ptt = Signal(bool, bool, str)   # keyed, by the window (else by another program), why it ended
 
     def __init__(self, opener=serial.Serial):
         super().__init__()
@@ -106,6 +129,10 @@ class Link(QObject):
         self._tool, self._items = None, []      # HELLO answer: dict, False = old firmware
         self.watch_menu = False                 # set by the GUI while the page is visible
         self._menu_t = 0.0
+        self._calls = queue.Queue()
+        self.last, self.ready = {}, False       # state as last read, for other threads
+        self._ptt, self.tx_limit = None, 180
+        self._gui_ptt, self._beat = False, 0.0
         self._thread = threading.Thread(target=self._run, daemon=True)
         self._thread.start()
 
@@ -130,6 +157,63 @@ class Link(QObject):
         """Run fn(JobFlash) with the port to itself."""
         self._jobs.put((name, fn))
 
+    @property
+    def proto(self):
+        return self._tool["proto"] if self._tool else 0
+
+    @property
+    def version(self):
+        return self._tool["version"] if self._tool else "(before v1.19)"
+
+    def cat(self, cmd, check):
+        """Send CAT SETs and wait until the new state is known (not from the GUI)."""
+        def run(ser):
+            if cmd[:2] in ("FA", "FB"):
+                self._freq_gap()
+            self._send_cat(ser, cmd, check)
+        self._wait(Call(run))
+
+    def key(self, owner):
+        """Transmit for `owner` (it has .open); returns "" or why not."""
+        try:
+            return self._wait(Call(lambda ser: self._key(ser, owner)))
+        except LinkError:
+            self.release(owner)             # it may have keyed just as the wait ended
+            raise
+
+    def release(self, owner, wait=False, why=""):
+        c = Call(lambda ser: self._unkey(ser, why) if self._ptt and self._ptt.owner is owner else None)
+        self._wait(c) if wait else self._calls.put(c)
+
+    def beat(self):
+        self._beat = time.monotonic()
+
+    def gui_ptt(self, on):
+        """The PTT button of the window."""
+        self._gui_ptt = on
+        self.beat()
+        if on:
+            self._calls.put(Call(self._key_gui))
+        else:
+            self.release(self)
+
+    def stop_tx(self):
+        """End an over keyed through this tool, whoever keyed it."""
+        self._calls.put(Call(lambda ser: self._unkey(ser, "stopped by the operator") if self._ptt else None))
+
+    @property
+    def open(self):                         # as a PTT owner: the window
+        return self._gui_ptt and time.monotonic() - self._beat < GUI_ALIVE_S
+
+    def _wait(self, c, timeout=2.0):
+        self._calls.put(c)
+        if not c.done.wait(timeout):
+            c.dropped = True                # must not run late, above all not a key-down
+            raise LinkError("the radio is busy")
+        if c.err:
+            raise LinkError(str(c.err))
+        return c.result
+
     def close(self):
         self._stop.set()
         self._thread.join(3)
@@ -152,6 +236,77 @@ class Link(QObject):
             if not r or r == "?;":
                 break
         return ""
+
+    def _emit(self, new):
+        self.last = {**self.last, **new}
+        self.state.emit(new)
+
+    def _do_calls(self, ser):
+        while not self._calls.empty():
+            c = self._calls.get()
+            if c.dropped:
+                continue
+            try:
+                c.result = c.fn(ser)
+            except tp.NoReply:
+                c.err = "the radio did not answer"
+            except (serial.SerialException, OSError) as e:
+                c.err = e
+                raise
+            finally:
+                c.done.set()
+
+    def _drop_calls(self):
+        while not self._calls.empty():
+            c = self._calls.get()
+            c.err = "not connected"
+            c.done.set()
+
+    # ── PTT ────────────────────────────────────────────────────────────────
+    def _key_gui(self, ser):
+        if not self._gui_ptt:               # let go before its turn came
+            return
+        err = self._key(ser, self)
+        if err:
+            self.ptt.emit(False, True, err)
+
+    def _key(self, ser, owner):
+        if self.proto < 2:
+            return "needs firmware v1.20 or later"
+        if self._ptt:
+            return "" if self._ptt.owner is owner else "another program transmits"
+        tx, held = tp.ptt(ser, tp.PTT_ON)
+        if tx and not held:
+            return "the radio already transmits"
+        time.sleep(0.03)                    # the radio checks band and protection meanwhile
+        tx, held = tp.ptt(ser, tp.PTT_KEEP)
+        if not held:
+            return "the radio refused to transmit, see its screen"
+        self._ptt = Ptt(owner, time.monotonic())
+        self._emit({"tx": True})
+        self.ptt.emit(True, owner is self, "")
+        return ""
+
+    def _unkey(self, ser, why=""):
+        gui, self._ptt = self._ptt.owner is self, None
+        try:
+            tx, _ = tp.ptt(ser, tp.PTT_OFF)
+            self._emit({"tx": tx})
+        except tp.NoReply:
+            pass                            # no longer renewed: the radio ends it by itself
+        self.ptt.emit(False, gui, why)
+
+    def _keep_ptt(self, ser):
+        p = self._ptt
+        if not p:
+            return
+        if not p.owner.open:
+            self._unkey(ser, "the program that transmitted is gone")
+        elif self.tx_limit and time.monotonic() - p.t0 > self.tx_limit:
+            self._unkey(ser, "time limit reached")
+        elif not tp.ptt(ser, tp.PTT_KEEP)[1]:
+            self._ptt = None
+            self.ptt.emit(False, p.owner is self, "ended by the radio, see its screen")
 
     def _ask(self, ser, q, new):
         """One poll step into `new`; False = the radio did not answer."""
@@ -176,6 +331,7 @@ class Link(QObject):
             self._tool = None
             return False
         self.menu.emit(self._items)
+        self._emit({"can_ptt": self.proto >= 2})
         return True
 
     def _menu_poll(self, ser):
@@ -194,6 +350,7 @@ class Link(QObject):
             if port is None:
                 self._say("off", "Not connected")
                 self._fail_jobs("not connected")
+                self._drop_calls()
                 self._stop.wait(0.1)
                 continue
             try:
@@ -203,6 +360,7 @@ class Link(QObject):
                 self._say("off", f"{port} is in use by another program" if busy
                           else f"{port}: waiting for the radio")
                 self._fail_jobs("not connected")
+                self._drop_calls()
                 self._stop.wait(1.0)
                 continue
             try:
@@ -211,6 +369,11 @@ class Link(QObject):
                 self._say("off", f"{port}: connection lost")
                 self._stop.wait(0.5)
             finally:
+                self.ready = False
+                if self._ptt:               # the radio ends the over by itself
+                    gui, self._ptt = self._ptt.owner is self, None
+                    self.ptt.emit(False, gui, "connection lost")
+                self._drop_calls()
                 try:
                     ser.close()
                 except (serial.SerialException, OSError):
@@ -223,6 +386,7 @@ class Link(QObject):
     def _session(self, ser, port):
         self._first_xs, missed, slow = None, 0, 0
         self._tool, self._items, self._menu_t = None, [], 0.0
+        self.last = {}
         with self._lock:
             self._sets.clear()
         fast, slow_q = FAST, SLOW
@@ -230,7 +394,10 @@ class Link(QObject):
         while not self._stop.is_set() and self._want == port:
             t0 = time.monotonic()
             if not self._jobs.empty():
-                self._job(ser)
+                if self._ptt:
+                    self._fail_jobs("not while transmitting")
+                else:
+                    self._job(ser)
                 continue
             if self._tool is None:
                 if self._hello(ser):
@@ -242,6 +409,11 @@ class Link(QObject):
                     self._say("busy", NO_REPLY)
                     self._nap(CYCLE_S)
                     continue
+            self._do_calls(ser)
+            try:
+                self._keep_ptt(ser)
+            except tp.NoReply:
+                pass                        # asked again in the next round
             self._do_sets(ser)
             if not todo:
                 todo = list(fast) + [slow_q[slow % len(slow_q)]]
@@ -262,17 +434,20 @@ class Link(QObject):
                         todo = list(fast + slow_q)  # re-read all when it is back
                         self._say("busy", NO_REPLY)
                         break
-                if self._sets:
+                if self._sets or not self._calls.empty():
                     break                           # the operator comes first
             if "xs" in new and self._first_xs is None:
                 self._first_xs = new["xs"]
             if new:
-                self.state.emit(new)
+                self._emit(new)
+            self.ready = missed < 3 and not new.get("usb_off")
             if self._tool and self.watch_menu and not missed \
                     and time.monotonic() - self._menu_t >= MENU_S:
                 self._menu_poll(ser)
             if not todo or missed >= 3 or new.get("usb_off"):
                 self._nap(CYCLE_S - (time.monotonic() - t0))
+        if self._ptt:
+            self._unkey(ser, "disconnected")
         # other programs expect the stream as it was before this tool
         if self._first_xs is not None:
             ser.write(f"XS{self._first_xs};".encode())
@@ -282,7 +457,7 @@ class Link(QObject):
     def _nap(self, s):
         end = time.monotonic() + s
         while time.monotonic() < end and not self._sets and self._jobs.empty() \
-                and not self._stop.is_set():
+                and self._calls.empty() and not self._stop.is_set():
             time.sleep(0.005)
 
     def _do_sets(self, ser):
@@ -293,15 +468,21 @@ class Link(QObject):
                 self._set_menu(ser, cmd, check)
                 continue
             if key == "freq":
-                time.sleep(max(0.0, self._last_fset + FREQ_SET_GAP_S - time.monotonic()))
-                self._last_fset = time.monotonic()
-            ser.write(cmd.encode())
-            if self._tool:          # STATE overtakes CAT in the radio: wait for CAT to get there
-                self._query(ser, "TQ;")
-            new = {}
-            self._ask(ser, check, new)
-            if new:
-                self.state.emit(new)
+                self._freq_gap()
+            self._send_cat(ser, cmd, check)
+
+    def _freq_gap(self):
+        time.sleep(max(0.0, self._last_fset + FREQ_SET_GAP_S - time.monotonic()))
+        self._last_fset = time.monotonic()
+
+    def _send_cat(self, ser, cmd, check):
+        ser.write(cmd.encode())
+        if self._tool:              # STATE overtakes CAT in the radio: wait for CAT to get there
+            self._query(ser, "TQ;")
+        new = {}
+        self._ask(ser, check, new)
+        if new:
+            self._emit(new)
 
     def _set_menu(self, ser, slot, value):
         err = "not available"
