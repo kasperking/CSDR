@@ -90,6 +90,9 @@ typedef struct {
   float    drate;       /*!< IIR |d(level)|/level, τ≈70ms       */
 } AGC_t;
 
+/* Stored gain ceiling (1..200, 0 = not calibrated) -> agc.max_gain */
+#define AGC_MAX_GAIN(v)  (((v) >= 1 && (v) <= 200) ? (float)(v) : 64.0f)
+
 /* ── Calibration measurement accumulator ──────────────────────────────────── */
 typedef enum {
   DSP_CAL_IDLE = 0,

@@ -15,6 +15,7 @@
 /* USER CODE BEGIN PV */
 extern TIM_HandleTypeDef htim17;   /* Fan — TIM17_CH1 = PB9 */
 FSDR_Analog_t g_analog = {0};
+volatile uint32_t dbg_adc_cal_fail = 0U;   /* bit 0 = ADC1, bit 1 = ADC2 */
 
 static uint8_t  s_fan_pct   = 0U;
 static bool     s_fan_enabled = true;   /* false = máy fanless (menu Cooling Fan) */
@@ -254,6 +255,13 @@ void Analog_Init(void)
 {
   /* USER CODE BEGIN Analog_Init_0 */
   memset(&g_analog, 0, sizeof(g_analog));
+  /* Offset calibration, ADC still disabled.  Without it both converters read
+   * 50-75 mV high (measured 2027-01-01): a 90 °C heatsink showed 83 °C and a
+   * matched antenna SWR 1.3 at 5 W. */
+  if (HAL_ADCEx_Calibration_Start(&hadc1, ADC_CALIB_OFFSET, ADC_SINGLE_ENDED) != HAL_OK)
+    dbg_adc_cal_fail |= 1U;
+  if (HAL_ADCEx_Calibration_Start(&hadc2, ADC_CALIB_OFFSET, ADC_SINGLE_ENDED) != HAL_OK)
+    dbg_adc_cal_fail |= 2U;
   /* USER CODE END Analog_Init_0 */
 }
 
@@ -377,11 +385,12 @@ uint16_t Analog_Calc_SWR_x100(uint16_t vfor, uint16_t vref)
 }
 
 /* Per-band SWR scale (Cal menu, 50-200 %), for the meter and PA protection on
- * every screen that runs Analog_Update. */
-static uint16_t swr_band_scale(uint16_t swr_x100)
+ * every screen that runs Analog_Update.  Protection only follows a scale that
+ * makes it stricter: at 50 % it would let a real SWR of 8 through. */
+static uint16_t swr_band_scale(uint16_t swr_x100, bool prot)
 {
   int32_t sc = g_band_cal[CSDR_SwrBandIdx()].swr_scale;   /* TX band in split */
-  if (sc <  50) sc =  50;
+  if (sc < (prot ? 100 : 50)) sc = prot ? 100 : 50;
   if (sc > 200) sc = 200;
   uint32_t v = ((uint32_t)swr_x100 * (uint32_t)sc + 50U) / 100U;
   if (v < 100U) v = 100U;
@@ -496,7 +505,6 @@ void Analog_Update(void)
   /* NTC temperature */
   g_analog.adc_ntc   = Analog_ReadNTC_Raw();
   g_analog.temp_c    = Analog_NTC_to_Temp_C10(g_analog.adc_ntc);
-  g_analog.temp_alarm = (g_analog.temp_c >= 700);  /* 70.0°C */
   { /* NTC hở/chập: hở đọc ~−40 °C, chập đọc 0 → fallback 25 °C — cả hai
      * làm bảo vệ nhiệt mù.  Debounce để một mẫu nhiễu không chặn TX. */
     static uint8_t s_ntc_bad = 0U;
@@ -508,10 +516,9 @@ void Analog_Update(void)
 
   Analog_McuTempTick();   /* self rate-limited to 1 s */
 
-  /* Supply voltage (qua voltage divider 1:4) */
+  /* Supply voltage (divider 1:6); the header shows it in red below 11.5 V */
   g_analog.adc_voltage  = Analog_ReadVoltage_Raw();
   g_analog.voltage_mv   = Analog_ADC_to_mV(g_analog.adc_voltage, VOLT_DIV_RATIO);
-  g_analog.voltage_low  = (g_analog.voltage_mv < 11500U); /* < 11.5V */
 
   /* ALC */
   g_analog.adc_alc      = Analog_ReadALC_Raw();
@@ -533,8 +540,8 @@ void Analog_Update(void)
   g_analog.swr_prot_x100 = swr_calc(g_analog.adc_swr_for,
                                      g_analog.adc_swr_ref, false);
   if (Analog_SwrGammaRaw(g_analog.adc_swr_for, g_analog.adc_swr_ref) >= 0.0f) {
-    g_analog.swr_x100      = swr_band_scale(g_analog.swr_x100);
-    g_analog.swr_prot_x100 = swr_band_scale(g_analog.swr_prot_x100);
+    g_analog.swr_x100      = swr_band_scale(g_analog.swr_x100, false);
+    g_analog.swr_prot_x100 = swr_band_scale(g_analog.swr_prot_x100, true);
   }
 
   /* Forward/reflected power (Z0=50Ω → P_mW = V_peak² × N²/(2·Z0) × 1000) */
@@ -548,10 +555,8 @@ void Analog_Update(void)
                   ? (float)g_sdr.pwr_scale * 0.01f : 1.0f;
   float fwd_mw  = vf_comp * vf_comp * SWR_PWR_COEFF * pscale;
   float ref_mw  = vr_comp * vr_comp * SWR_PWR_COEFF * pscale;
-  g_analog.fwd_power_mw = (fwd_mw < 65535.0f) ? (uint16_t)fwd_mw : 65535U;
-  g_analog.ref_power_mw = (ref_mw < 65535.0f) ? (uint16_t)ref_mw : 65535U;
-  g_analog.swr_alarm    = (g_analog.swr_x100 > SWR_WARN_THRESH) &&
-                           (g_analog.fwd_power_mw > 100U);
+  g_analog.fwd_power_mw = (uint32_t)fwd_mw;
+  g_analog.ref_power_mw = (uint32_t)ref_mw;
 
   /* USER CODE END Analog_Update_0 */
 }
@@ -584,11 +589,6 @@ void Fan_SetPercent(uint8_t pct)
   /* USER CODE END Fan_SetPercent_0 */
 }
 
-void Fan_Stop(void)
-{
-  Fan_SetPercent(0U);
-}
-
 void Fan_SetEnabled(bool on)
 {
   s_fan_enabled = on;
@@ -607,7 +607,7 @@ uint8_t Fan_GetPercent(void)
 
 /**
   * @brief  Điều chỉnh quạt tuyến tính theo nhiệt độ.
-  *         temp_c10 < 400  → off
+  *         temp_c10 < 400  → off (đang quay thì giữ mức nhỏ nhất tới 370)
   *         temp_c10 = 400  → minimum speed
   *         temp_c10 >= 650 → full speed
   *         Quạt bị tắt trong menu (fanless) → luôn off
@@ -623,14 +623,16 @@ void Fan_Update(int16_t temp_c10)
   } else if (g_analog.ntc_fault) {
     Fan_SetPercent(100U);   /* không biết nhiệt độ → làm mát tối đa */
   } else if (temp_c10 < t_start) {
-    Fan_SetPercent(0U);
+    /* Trễ FAN_TEMP_HYST_C: không thì quạt đóng ngắt liên tục quanh 40 °C. */
+    bool hold = (s_fan_pct > 0U) && (temp_c10 >= t_start - (int16_t)(FAN_TEMP_HYST_C * 10));
+    Fan_SetPercent(hold ? 1U : 0U);
   } else if (temp_c10 >= t_full) {
     Fan_SetPercent(100U);
   } else {
     /* Tuyến tính: pct = (T - T_start) / (T_full - T_start) × 100 */
     uint8_t pct = (uint8_t)(((int32_t)(temp_c10 - t_start) * 100)
                              / (int32_t)(t_full - t_start));
-    Fan_SetPercent(pct);
+    Fan_SetPercent((pct > 0U) ? pct : 1U);
   }
   /* USER CODE END Fan_Update_0 */
 }

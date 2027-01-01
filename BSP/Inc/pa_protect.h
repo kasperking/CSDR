@@ -93,8 +93,8 @@ typedef struct {
     int16_t  temp_warn_c10;      /*!< Warn temp °C×10          (default 750)   */
     int16_t  temp_trip_c10;      /*!< Trip temp °C×10          (default 900)   */
     int16_t  temp_recover_c10;   /*!< Cooldown recovery °C×10  (default 700)   */
-    float    current_warn_a;     /*!< Soft warn current A      (default 3.0)   */
-    float    current_trip_a;     /*!< Hard trip current A      (default 4.0)   */
+    float    current_warn_a;     /*!< Soft warn current A      (default 4.5)   */
+    float    current_trip_a;     /*!< Hard trip current A      (default 5.4)   */
     uint32_t cooldown_ms;        /*!< Max cooldown timeout ms  (default 30000) */
 } PA_Protect_Config_t;
 
@@ -206,12 +206,6 @@ PA_State_t PA_Protect_GetState(void);
 
 /** @brief Active fault reason (PA_FAULT_NONE when healthy). */
 PA_Fault_t PA_Protect_GetFault(void);
-
-/**
-  * @brief Force exit from COOLDOWN (e.g. long-press to acknowledge).
-  *        Only acts when TX is off and state is COOLDOWN.
-  */
-void PA_Protect_ManualReset(void);
 
 #ifdef __cplusplus
 }

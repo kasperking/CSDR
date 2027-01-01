@@ -14,6 +14,7 @@
 #include "pa_idq_view.h"
 #include "pa_bias.h"          /* PA_Bias_SetEnable/SetFinalsMute, g_pa_bias  */
 #include "pa_overcurrent.h"   /* PA_OC_ReadCurrent, g_pa_oc                  */
+#include "pa_protect.h"       /* PA_Protect_IsTxAllowed                      */
 #include "fsdr_analog.h"      /* g_analog.temp_c / voltage_mv                */
 #include "csdr_app.h"         /* g_sdr, CSDR_RequestTX                       */
 #include "sdr_ui.h"           /* SDR_UI_SetOverlayActive, DIRTY_ALL, colors  */
@@ -463,6 +464,7 @@ static void v_start_tx(void)
   if (!g_pa_oc.ina_ok)              { v_stop("INA226 OFFLINE");       return; }
   if (g_pa_oc.fault_pending || g_pa_oc.fault_latched)
                                     { v_stop("OC FAULT PENDING");     return; }
+  if (!PA_Protect_IsTxAllowed())    { v_stop("PA PROTECTION: WAIT");  return; }
   if (PA_BiasCal_Active())          { v_stop("BIAS CAL RUNNING");     return; }
   if (g_sdr.tx_mode)                { v_stop("ALREADY TRANSMITTING"); return; }
 
@@ -580,6 +582,8 @@ void PA_IdqView_Tick(void)
       v_stop("OVERCURRENT TRIP");
     else if (!g_pa_oc.ina_ok)
       v_stop("INA226 LOST");
+    else if (!PA_Protect_IsTxAllowed())
+      v_stop("PA PROTECTION TRIP");
     else if ((now - s_v.t_tx) >= PA_IDQV_TX_MAX_MS)
       v_stop("TIME LIMIT");
   }

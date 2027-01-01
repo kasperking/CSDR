@@ -92,14 +92,11 @@ typedef struct {
                                 the amp's range).  Meter = csdr_alc_meter_update */
   uint16_t swr_x100;         /* SWR × 100 (e.g. 150=1.50), full coupler cal */
   uint16_t swr_prot_x100;    /* SWR × 100, REF gain cal only (no leak subtraction) — PA protection */
-  uint16_t fwd_power_mw;     /* Forward power (mW)    */
-  uint16_t ref_power_mw;     /* Reflected power (mW)  */
+  uint32_t fwd_power_mw;     /* Forward power (mW)    */
+  uint32_t ref_power_mw;     /* Reflected power (mW)  */
 
   /* Flags */
-  bool swr_alarm;            /* SWR > threshold       */
-  bool temp_alarm;           /* Temp > 70°C           */
   bool ntc_fault;            /* NTC hở/chập (ADC ngoài dải hợp lệ, đã debounce) */
-  bool voltage_low;          /* Voltage < 11.5V       */
 
   /* MCU die temperature (ADC3 internal sensor, ~1 s) — display only */
   int16_t  mcu_temp_c;       /* °C (integer)          */
@@ -155,7 +152,8 @@ float    Analog_SwrGammaRaw(uint16_t vfor, uint16_t vref);
  *  PB9 → TIM17_CH1 PWM quạt làm mát
  *
  *  Logic:
- *   Temp < FAN_TEMP_START_C  → duty = 0 (tắt)
+ *   Temp < FAN_TEMP_START_C  → duty = 0 (đang quay: chỉ tắt khi thấp hơn
+ *                              FAN_TEMP_HYST_C độ nữa)
  *   Temp >= FAN_TEMP_START_C → duty tuyến tính từ MIN→MAX
  *   Temp >= FAN_TEMP_FULL_C  → duty = MAX (full speed)
  *   Temp >= 75°C             → cảnh báo, giảm công suất TX
@@ -184,11 +182,6 @@ void Fan_Update(int16_t temp_c10);
   * @brief  Đặt tốc độ quạt thủ công (0-100%).
   */
 void Fan_SetPercent(uint8_t pct);
-
-/**
-  * @brief  Dừng quạt hoàn toàn.
-  */
-void Fan_Stop(void);
 
 /**
   * @brief  Lấy tốc độ quạt hiện tại (0-100%).

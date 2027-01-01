@@ -18,7 +18,6 @@
 #include <string.h>
 #include <stdio.h>
 
-extern TIM_HandleTypeDef htim4;   /* encoder timer (TIM4_CH1/CH2 = PD12/PD13) */
 
 #define LN  LCD_GetLineBuf()
 /* Full screen, anti-aliased Sans Bold 15 px text (AA_Med, 16-row cell).
@@ -113,16 +112,11 @@ static void push_ln(uint16_t y)
 { LCD_PushWindow(0U, y, (uint16_t)(LCD_W - 1U), y, LN, LCD_W); }
 
 /* ── Encoder detent reader (same idiom as tx_unlock.c / cal.c) ─────────────── */
-static uint32_t s_enc_last = 0U;
-static int32_t enc_read_delta(void)
-{
-  uint32_t cnt = __HAL_TIM_GET_COUNTER(&htim4);
-  int32_t  d   = (int32_t)(cnt - s_enc_last);
-  if (d >  2) { s_enc_last = cnt; return  1; }
-  if (d < -2) { s_enc_last = cnt; return -1; }
-  return 0;
-}
-static void enc_flush(void) { s_enc_last = __HAL_TIM_GET_COUNTER(&htim4); }
+/* Whole detents from the shared 1 ms reader (encoder.c): 16-bit counter wrap,
+ * encoder profile and contact bounce are handled there, and every detent of a
+ * fast turn counts. */
+static int32_t enc_read_delta(void) { return Encoder_GetSteps(&g_encoder); }
+static void enc_flush(void) { (void)Encoder_GetSteps(&g_encoder); }
 
 static void row_header(uint16_t *y)
 {
@@ -214,8 +208,8 @@ void Terms_ShowDisclaimer(void)
 
     bool changed = false;
     int32_t d = enc_read_delta();
-    if (d > 0 && scroll < scroll_max) { scroll++; changed = true; }
-    if (d < 0 && scroll > 0U)         { scroll--; changed = true; }
+    for (; d > 0 && scroll < scroll_max; d--) { scroll++; changed = true; }
+    for (; d < 0 && scroll > 0U;         d++) { scroll--; changed = true; }
     if (Key_PressOrRepeat(&k_f2) && scroll < scroll_max) { scroll++; changed = true; }
     if (Key_PressOrRepeat(&k_f1) && scroll > 0U)         { scroll--; changed = true; }
     if (changed) render_screen(scroll, visible);

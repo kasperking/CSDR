@@ -15,6 +15,7 @@
 
 #include "pa_bias.h"
 #include "pa_overcurrent.h"   /* g_pa_oc.ina_ok/fault, PA_OC_ReadCurrent    */
+#include "pa_protect.h"       /* PA_Protect_IsTxAllowed — trip dừng auto-cal  */
 #include "fsdr_analog.h"      /* g_analog.temp_c (°C×10) — NTC bù nhiệt     */
 #include "csdr_app.h"         /* g_sdr.tx_mode/pa_watts, CSDR_RequestTX     */
 #include "ctl_bus.h"          /* CtlBus_Shift — SDI/SCK dùng chung          */
@@ -68,14 +69,23 @@ static void bias_force_zero(void)
 }
 
 /* Bù nhiệt NTC quanh 25 °C, lượng tử 4 code (5 mV gate) chống ghi lắt nhắt
- * khi nhiệt lững lờ quanh biên, clamp ±0.5 V gate. */
+ * khi nhiệt lững lờ quanh biên, clamp ±0.5 V gate.
+ * NTC hở đọc ~−40 °C → bù sẽ NÂNG gate tới +0.5 V: mẫu ngoài dải hợp lệ (xét
+ * từng mẫu, không chờ debounce của ntc_fault) thì giữ trị cũ và không nâng. */
 static int16_t bias_temp_comp_codes(void)
 {
+  static int16_t s_last = 0;
+  if (g_analog.ntc_fault || g_analog.adc_ntc < NTC_ADC_FAULT_LO ||
+      g_analog.adc_ntc > NTC_ADC_FAULT_HI) {
+    if (s_last > 0) s_last = 0;
+    return s_last;
+  }
   int32_t c = -((int32_t)g_analog.temp_c - PA_BIAS_TC_REF_C10)
               * PA_BIAS_TC_CODE_X100_PER_C10 / 100;
   if (c >  PA_BIAS_TC_CLAMP_CODE) c =  PA_BIAS_TC_CLAMP_CODE;
   if (c < -PA_BIAS_TC_CLAMP_CODE) c = -PA_BIAS_TC_CLAMP_CODE;
-  return (int16_t)((c / 4) * 4);
+  s_last = (int16_t)((c / 4) * 4);
+  return s_last;
 }
 
 void PA_Bias_Init(void)
@@ -298,6 +308,7 @@ bool PA_BiasCal_Start(uint16_t idq_target_ma)
   if (g_pa_bias.src != PA_BIAS_SRC_DAC)     return false;
   if (g_sdr.pa_watts == 0U)                 return false;
   if (!g_pa_oc.ina_ok || g_pa_oc.fault_pending) return false;
+  if (!PA_Protect_IsTxAllowed())            return false;   /* đang chờ nguội */
   if (g_sdr.tx_mode)                        return false;
 
   s_cal.idq_ma      = (idq_target_ma >= 50U) ? idq_target_ma : 500U;
@@ -323,7 +334,7 @@ void PA_BiasCal_Tick(void)
   /* Điều kiện sống còn — kiểm tra mọi state (src đổi FIXED giữa chừng từ
    * menu cũng phải dừng: cal ghi DAC trực tiếp, không qua Tick) */
   if (!g_sdr.tx_mode || !g_pa_oc.ina_ok || g_pa_oc.fault_pending ||
-      g_pa_bias.src != PA_BIAS_SRC_DAC ||
+      g_pa_bias.src != PA_BIAS_SRC_DAC || !PA_Protect_IsTxAllowed() ||
       (now - s_cal.t_start) > BCAL_TIMEOUT_MS) {
     bcal_abort();
     return;

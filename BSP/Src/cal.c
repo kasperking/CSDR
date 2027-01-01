@@ -41,8 +41,6 @@
 /* ── Key sampling ────────────────────────────────────────────────────────
  * ENC_SW: direct MCU input (PC6) — use main.h macros.
  * F1/F2/F4: PCA9555 expander — use Key_InitPCA with g_pca9555_raw cache. */
-extern TIM_HandleTypeDef htim4;   /* encoder timer (TIM4_CH1/CH2 = PD12/PD13) */
-
 /* DSP pointer set by Cal_Run — used by all auto-cal routines */
 static DSP_State_t *s_dsp;
 
@@ -170,7 +168,8 @@ static int32_t v_mic_gain;
 static int32_t v_smeter_off;
 static int32_t v_lo_offset;
 static int32_t v_pa_idx;
-static int32_t v_oc_idx;    /* 0=2.0A  1=2.5A  2=3.0A  3=3.5A  4=4.0A */
+static int32_t v_agc_max;   /* AGC gain ceiling 1..200, 0 = default   */
+static int32_t v_oc_idx;    /* OC limit ×10 A: 10..200 = 1.0..20.0 A   */
 static int32_t v_pwr_scale; /* tandem-match FWD power cal 50..200 %   */
 static int32_t v_bias_src;  /* PA_BIAS_SRC_FIXED / PA_BIAS_SRC_DAC      */
 static int32_t v_bias1;     /* DAC level 0..200 (Q302)                  */
@@ -768,12 +767,14 @@ static void auto_smeter_zero(void)
   float floor_db = s_dsp->signal_power_db;
 
   /* Want noise to read S0 (bars=0).  Display formula (antenna-referenced):
-   *   bars = (signal_db + att + smeter_offset_db + 73) / 3
-   * For bars=0 at floor_db: offset = -(floor_db + att + 73).
+   *   bars = (signal_db + att + smeter_offset_db + band trims + 73) / 3
+   * For bars=0 at floor_db: offset = -(floor_db + att + band trims + 73).
    * The att term must match the display path or the offset absorbs
    * whatever attenuation happens to be engaged during calibration. */
   float att_db = (float)g_att.current_atten_x2 * 0.5f;
-  int16_t offset = (int16_t)(-(floor_db + att_db + 73.0f));
+  float trim_db = (float)(g_band_cal[g_sdr.band_idx].rx_gain_trim
+                          + g_band_cal[g_sdr.band_idx].noise_floor_off);
+  int16_t offset = (int16_t)(-(floor_db + att_db + trim_db + 73.0f));
   if (offset < -60) offset = -60;
   if (offset >  60) offset =  60;
 
@@ -807,7 +808,8 @@ static void auto_agc_ref(void)
   float new_max = s_dsp->agc.target * 0.25f / (noise_rms + 1e-10f);
   if (new_max <  1.0f)   new_max =  1.0f;
   if (new_max > 200.0f)  new_max = 200.0f;
-  s_dsp->agc.max_gain = new_max;
+  v_agc_max = (int32_t)(new_max + 0.5f);       /* kept by Save Settings */
+  s_dsp->agc.max_gain = (float)v_agc_max;
 
   char buf[40];
   snprintf(buf, sizeof(buf), "MaxGain=%d  Flr=%d dBFS",
@@ -860,23 +862,13 @@ static void save_band_cal(void)
 }
 
 /* ── Encoder delta helper ────────────────────────────────────────────────── */
-static uint32_t s_enc_last = 0U;
+/* Whole detents from the shared 1 ms reader (encoder.c): 16-bit counter wrap,
+ * encoder profile and contact bounce are handled there, and every detent of a
+ * fast turn counts. */
+static int32_t enc_read_delta(void) { return Encoder_GetSteps(&g_encoder); }
 
-static int32_t enc_read_delta(void)
-{
-  uint32_t cnt = __HAL_TIM_GET_COUNTER(&htim4);
-  int32_t  d   = (int32_t)(cnt - s_enc_last);
-  if (d >  2) { s_enc_last = cnt; return  1; }
-  if (d < -2) { s_enc_last = cnt; return -1; }
-  return 0;
-}
-
-/* Discard accumulated counts: TIM4 keeps counting outside these loops (main
- * tuning), and pressing the ENC shaft button jiggles it by 1-2 counts. */
-static void enc_flush(void)
-{
-  s_enc_last = __HAL_TIM_GET_COUNTER(&htim4);
-}
+/* Discard detents turned outside these loops or while the knob is pressed. */
+static void enc_flush(void) { (void)Encoder_GetSteps(&g_encoder); }
 
 /* ── TX IQ (QSE) cal ────────────────────────────────────────────────────────
  * No RX loopback exists (QSD is gated off during TX), so the image is nulled
@@ -1244,6 +1236,15 @@ static void render_sublevel(uint8_t sect_idx, uint8_t cursor,
               editing ? "ENC/F1/F2=CHANGE F4=DONE" : "ENC=MOVE BTN=SEL F4=BACK");
 }
 
+/* RX IQ / DC edits are heard at once; Exit without Save puts the stored values
+ * back (csdr_run_calibration). */
+static void live_apply(uint8_t sect_idx)
+{
+  if (!s_dsp) return;
+  if (sect_idx == SEC_IQ) DSP_SetIQCorr(s_dsp, (int16_t)v_iq_gain, (int16_t)v_iq_phase);
+  if (sect_idx == SEC_DC) DSP_SetDCOffset(s_dsp, v_dc_i, v_dc_q);
+}
+
 static void run_section(uint8_t sect_idx)
 {
   const CalSection_t *sec = &s_sections[sect_idx];
@@ -1283,6 +1284,7 @@ static void run_section(uint8_t sect_idx)
         *v += d * it->step;
         if (*v < it->min) *v = it->min;
         if (*v > it->max) *v = it->max;
+        live_apply(sect_idx);
       } else if (editing && sec->items[cursor].type == CAL_T_ENUM) {
         int32_t *v = sec->items[cursor].val;
         const CalItem_t *it = &sec->items[cursor];
@@ -1290,8 +1292,8 @@ static void run_section(uint8_t sect_idx)
         if (*v < it->min) *v = it->max;   /* wrap around */
         if (*v > it->max) *v = it->min;
       } else {
-        if (d > 0 && cursor < sec->count - 1U) { cursor++; }
-        if (d < 0 && cursor > 0U)              { cursor--; }
+        for (; d > 0 && cursor < sec->count - 1U; d--) { cursor++; }
+        for (; d < 0 && cursor > 0U;              d++) { cursor--; }
         if (cursor < scroll)                   { scroll = cursor; }
         if (cursor >= scroll + CAL_VISIBLE)    { scroll = (uint8_t)(cursor - CAL_VISIBLE + 1U); }
       }
@@ -1346,6 +1348,7 @@ static void run_section(uint8_t sect_idx)
         int32_t *v = sec->items[cursor].val;
         const CalItem_t *it = &sec->items[cursor];
         *v += it->step; if (*v > it->max) *v = it->max;
+        live_apply(sect_idx);
         render_sublevel(sect_idx, cursor, editing, scroll);
       } else if (editing && sec->items[cursor].type == CAL_T_ENUM) {
         int32_t *v = sec->items[cursor].val;
@@ -1362,6 +1365,7 @@ static void run_section(uint8_t sect_idx)
         int32_t *v = sec->items[cursor].val;
         const CalItem_t *it = &sec->items[cursor];
         *v -= it->step; if (*v < it->min) *v = it->min;
+        live_apply(sect_idx);
         render_sublevel(sect_idx, cursor, editing, scroll);
       } else if (editing && sec->items[cursor].type == CAL_T_ENUM) {
         int32_t *v = sec->items[cursor].val;
@@ -1400,6 +1404,7 @@ static void load_working(const Cal_Params_t *p)
   v_mic_gain   = (int32_t)p->mic_gain;
   v_smeter_off = (int32_t)p->smeter_offset_db;
   v_lo_offset  = (int32_t)p->lo_offset_hz;
+  v_agc_max    = (p->agc_max_gain <= 200U) ? (int32_t)p->agc_max_gain : 0;
   v_pa_idx     = pa_watts_to_idx(p->pa_watts);
   v_oc_idx     = (p->pa_oc_limit_idx >= 10U && p->pa_oc_limit_idx <= 200U)
                  ? (int32_t)p->pa_oc_limit_idx : (int32_t)PA_OC_LIMIT_DEFAULT_IDX;
@@ -1426,6 +1431,7 @@ static void commit_working(Cal_Params_t *p)
   p->mic_gain        = (int16_t)v_mic_gain;
   p->smeter_offset_db= (int16_t)v_smeter_off;
   p->lo_offset_hz    = (uint32_t)v_lo_offset;
+  p->agc_max_gain    = (uint8_t)v_agc_max;
   p->pa_watts        = pa_idx_to_watts(v_pa_idx);
   p->pa_oc_limit_idx = (uint8_t)v_oc_idx;
   p->pwr_scale       = (uint8_t)v_pwr_scale;
@@ -1433,6 +1439,24 @@ static void commit_working(Cal_Params_t *p)
   p->pa_bias1        = (uint8_t)v_bias1;
   p->pa_bias2        = (uint8_t)v_bias2;
   p->pa_idq_ma       = (uint16_t)v_idq_ma;
+}
+
+/* Reset wipes the calibration of every band at once and for good: ask.  F1
+ * confirms, so a double click on the knob cannot. */
+static bool reset_confirm(void)
+{
+  Key_t k_enc = {0}, k_f1 = {0}, k_f4 = {0};
+  Key_Init   (&k_enc, ENC_SW_GPIO_Port, ENC_SW_Pin);
+  Key_InitPCA(&k_f1,  &g_pca9555_raw,  PCA_BIT_F1);
+  Key_InitPCA(&k_f4,  &g_pca9555_raw,  PCA_BIT_F4);
+  Key_Sync(&k_enc); Key_Sync(&k_f1); Key_Sync(&k_f4);
+  render_gps_status("ERASE CALIBRATION OF ALL BANDS?", "F1=ERASE   F4=CANCEL");
+  for (;;) {
+    CSDR_ProcessAudioPending();
+    Key_Poll(&k_enc); Key_Poll(&k_f1); Key_Poll(&k_f4);
+    if (Key_Press(&k_f1))                       return true;
+    if (Key_Press(&k_f4) || Key_Press(&k_enc))  return false;
+  }
 }
 
 static bool cal_run_inner(Cal_Params_t *params, DSP_State_t *dsp)
@@ -1463,8 +1487,8 @@ static bool cal_run_inner(Cal_Params_t *params, DSP_State_t *dsp)
 
     int32_t d = enc_read_delta();
     if (d != 0) {
-      if (d > 0 && cursor < TOP_COUNT - 1U) cursor++;
-      if (d < 0 && cursor > 0U)             cursor--;
+      for (; d > 0 && cursor < TOP_COUNT - 1U; d--) cursor++;
+      for (; d < 0 && cursor > 0U;             d++) cursor--;
       if (cursor < scroll)                  scroll = cursor;
       if (cursor >= scroll + CAL_VISIBLE)   scroll = (uint8_t)(cursor - CAL_VISIBLE + 1U);
       render_toplevel(cursor, scroll);
@@ -1529,6 +1553,14 @@ static bool cal_run_inner(Cal_Params_t *params, DSP_State_t *dsp)
       } else if (it->kind == TOP_LOAD) {
         /* Restore caller-supplied values (reload from flash is caller's job) */
         load_working(params);
+        live_apply(SEC_IQ);
+        live_apply(SEC_DC);
+        s_dsp->agc.max_gain = AGC_MAX_GAIN(v_agc_max);
+        render_toplevel(cursor, scroll);
+
+      } else if (it->kind == TOP_RESET && !reset_confirm()) {
+        Key_Sync(&k_enc); Key_Sync(&k_f4);
+        enc_flush();
         render_toplevel(cursor, scroll);
 
       } else if (it->kind == TOP_RESET) {

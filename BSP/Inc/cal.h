@@ -7,6 +7,7 @@ extern "C" {
 #include <stdint.h>
 #include <stdbool.h>
 #include "sdr_dsp.h"
+#include "pa_overcurrent.h"   /* PA_OC_LIMIT_DEFAULT_IDX */
 
 /**
  * @file  cal.h
@@ -41,6 +42,7 @@ typedef struct {
 
   /* RF / Display */
   int16_t  smeter_offset_db;   /* S-meter offset     -20 .. +20 dB      */
+  uint8_t  agc_max_gain;       /* AGC gain ceiling 1..200, 0 = default  */
   uint32_t lo_offset_hz;       /* LO offset       10000 .. 25000 Hz     */
 
   /* PA hardware */
@@ -66,7 +68,7 @@ typedef struct {
 #define CAL_POST_BIAS_CAL     2U   /* PA_BiasCal_Start(idq_ma)  */
 
 #define CAL_PARAMS_DEFAULT { \
-  .mic_gain = 50, .pa_oc_limit_idx = 100U, .pwr_scale = 100U, \
+  .mic_gain = 50, .pa_oc_limit_idx = PA_OC_LIMIT_DEFAULT_IDX, .pwr_scale = 100U, \
   .pa_bias_src = 1U /* PA_BIAS_SRC_DEFAULT (DAC) */, .pa_idq_ma = 500U }
 
 /* Run the calibration overlay.  Blocks until the user exits.

@@ -135,6 +135,7 @@ typedef struct {
   uint8_t     pa_oc_limit_idx;  /*!< OC limit ×10 A — 10..200 = 1.0..20.0 A, step 0.1 A */
   uint8_t     pwr_scale;        /*!< Tandem-match FWD power cal 50..200 % (default 100) */
   int16_t     smeter_offset_db;
+  uint8_t     agc_max_gain;     /*!< RX AGC gain ceiling 1..200 (Auto AGC Ref); 0 = default 64 */
   uint32_t    lo_offset_hz;
   /* Dual VFO */
   VFO_State_t vfo_b;
@@ -225,9 +226,9 @@ extern SwrCal_t     g_swr_cal[BAND_COUNT];    /* per-band SWR coupler cal (fsdr_
 #define NTC_BETA          3950U
 #define FAN_TEMP_START_C  40U
 #define FAN_TEMP_FULL_C   65U
+#define FAN_TEMP_HYST_C   3U
 #define FAN_PWM_MIN       200U
 #define FAN_PWM_MAX       999U
-#define SWR_WARN_THRESH   200U
 #define POWER_OFF_HOLD_MS 3000U
 
 /* ── API ─────────────────────────────────────────────────── */

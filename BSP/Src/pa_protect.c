@@ -15,7 +15,8 @@
   *    step 1 →  75%  (FOLDBACK entry)
   *    step 2 →  50%  (FOLDBACK sustained)
   *    step 3 →  25%  (LIMIT)
-  *    TRIP/COOLDOWN → 0% drive, TX disabled
+  *    TRIP/COOLDOWN → 0% drive, gate bias off (csdr_apply_tx); with PTT still
+  *    held it resumes at step 3 and climbs
   *
   *  Timing:
   *    Called every 20 ms from CSDR_Loop.
@@ -273,22 +274,11 @@ void PA_Protect_OnTxStop(void)
         s_foldback_step = 0U;
         s_drive_pct     = 100U;
         s_state         = PA_STATE_NORMAL;
+        s_fault         = PA_FAULT_NONE;
     }
     /* TRIP / COOLDOWN: no state change here — cooldown timer and sensor
      * values govern recovery.  (Called only on a real TX→RX transition;
      * mid-TX gain reapplies no longer reach OnTxStart/Stop.) */
-}
-
-void PA_Protect_ManualReset(void)
-{
-    if (s_state == PA_STATE_COOLDOWN && !pa_sensor_lost()) {
-        s_state         = PA_STATE_NORMAL;
-        s_fault         = PA_FAULT_NONE;
-        s_drive_pct     = 100U;
-        s_foldback_step = 0U;
-        request_gain_reapply();   /* restore drive if PTT still held */
-        g_sdr.display_dirty = 0xFFU;
-    }
 }
 
 /* ═══════════════════════════════════════════════════════════════════════════
@@ -332,11 +322,23 @@ void PA_Protect_Update(void)
         if (pa_sensor_lost()) recover = false;
 
         if (recover) {
-            s_state         = PA_STATE_NORMAL;
-            s_fault         = PA_FAULT_NONE;
-            s_drive_pct     = 100U;
-            s_foldback_step = 0U;
-            request_gain_reapply();   /* resume TX drive if PTT still held */
+            if (g_sdr.tx_mode) {
+                /* PTT still held: the cause may still be there (SWR and current
+                 * read "good" only because nothing was transmitted).  Start at
+                 * the lowest step and climb through the normal recovery. */
+                s_state         = PA_STATE_LIMIT;
+                s_foldback_step = 3U;
+                s_drive_pct     = k_drive_pct[3];
+                s_step_ms       = now;
+                s_pwr_env       = 0.0f;
+                if (s_pwr_corr_pct > 100.0f) s_pwr_corr_pct = 100.0f;
+                request_gain_reapply();
+            } else {
+                s_state         = PA_STATE_NORMAL;
+                s_fault         = PA_FAULT_NONE;
+                s_drive_pct     = 100U;
+                s_foldback_step = 0U;
+            }
             g_sdr.display_dirty = 0xFFU;
         }
         return;
@@ -405,7 +407,10 @@ void PA_Protect_Update(void)
                      * 30 %×150 % = 45 %).  Upward steps are blocked, the
                      * corrector holds; downward steps stay allowed since both
                      * loops then agree on reducing drive. */
-                    if (s_alc_drive_pct < 100U && step > 0.0f) step = 0.0f;
+                    /* Same while the protection itself has reduced drive: the
+                     * corrector must not win back what foldback took. */
+                    if ((s_alc_drive_pct < 100U || s_drive_pct < 100U) && step > 0.0f)
+                        step = 0.0f;
                     if (step >  PWR_ALC_STEP_MAX_PCT) step =  PWR_ALC_STEP_MAX_PCT;
                     if (step < -PWR_ALC_STEP_MAX_PCT) step = -PWR_ALC_STEP_MAX_PCT;
                     float new_corr = s_pwr_corr_pct + step;
@@ -446,6 +451,9 @@ void PA_Protect_Update(void)
 
     bool any_trip = ina_trip || oc_trip || tmp_trip || swr_trip;
     bool any_warn = oc_warn || tmp_warn || swr_warn;
+    PA_Fault_t warn_why = oc_warn  ? PA_FAULT_OVERCURRENT
+                        : tmp_warn ? PA_FAULT_OVERTEMP
+                        :            PA_FAULT_HIGH_SWR;
 
     /* ── State machine ───────────────────────────────────────────────────── */
 
@@ -461,6 +469,7 @@ void PA_Protect_Update(void)
                 do_trip(f);
             } else if (any_warn) {
                 s_state         = PA_STATE_FOLDBACK;
+                s_fault         = warn_why;            /* shown with the warning */
                 s_foldback_step = 1U;                  /* immediately 75%   */
                 s_drive_pct     = k_drive_pct[1];
                 s_step_ms       = now;
@@ -480,6 +489,7 @@ void PA_Protect_Update(void)
             } else if (any_warn) {
                 /* Ramp drive down: one step every 1000 ms while warn persists.
                  * Prevents rapid oscillation; gives PA time to respond. */
+                s_fault = warn_why;
                 if ((now - s_step_ms) >= 1000U) {
                     s_step_ms = now;
                     if (s_foldback_step < 3U) {
@@ -503,6 +513,7 @@ void PA_Protect_Update(void)
                         request_gain_reapply();
                     } else {
                         s_state     = PA_STATE_NORMAL;
+                        s_fault     = PA_FAULT_NONE;
                         s_drive_pct = 100U;
                         request_gain_reapply();
                     }

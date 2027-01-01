@@ -209,7 +209,10 @@ typedef struct {
   /* ── SI5351 per-band calibration (future) — tail carved for Ext PA
    *    (array was [32], never written → old blobs read 0 in the new
    *    fields; offsets of everything after are unchanged) ─────────── */
-  uint8_t    si5351_cal[15];
+  uint8_t    si5351_cal[14];
+  uint8_t    agc_max_gain;       /* RX AGC gain ceiling 1..200 (Auto AGC Ref);
+                                    0 = pre-field blob → default.  Carved from
+                                    the si5351_cal tail — no reset           */
   uint8_t    backlight;          /* LCD backlight 10..100 %; 0 = pre-field blob
                                     → default 80.  Carved from the si5351_cal
                                     tail — no reset                         */

@@ -10,6 +10,7 @@
 
 #include "csdr_app.h"
 #include "wm8731.h"
+#include "i2c_guard.h"
 #include "sdr_ui.h"
 #include "sdr_dsp.h"
 #include "nr_spec.h"
@@ -463,6 +464,14 @@ static uint8_t s_menu_att_ref = 0U;
  * callbacks write g_sdr.mode at once, so CSDR_Loop cannot read it back. */
 static SDR_Mode_t s_cat_old_mode = MODE_USB;
 static void csdr_vox_poll(void);
+/* Codec state the codec has accepted / still owes us (see csdr_codec_poll) */
+static uint8_t  s_hp_level     = 0xFFU;   /* headphone level; 0xFF = unknown */
+static bool     s_codec_mic    = false;   /* wanted input: true = MIC IN     */
+static bool     s_codec_in_bad = false;   /* input write refused             */
+static uint32_t s_codec_tick   = 0U;
+static uint8_t  s_codec_fails  = 0U;
+static void csdr_codec_input(bool mic);
+static bool s_bias_cut = false;   /* gate bias held off by a protection trip */
 static void csdr_hp_det_poll(uint32_t now);
 static void csdr_spk_set_tx_mute(bool mute);
 static uint32_t default_bw_for_mode(SDR_Mode_t m);
@@ -598,6 +607,7 @@ static void csdr_save_settings(void)
   fs.dc_q_offset     = g_sdr.dc_q_offset;
   fs.lo_offset_hz    = g_sdr.lo_offset_hz;
   fs.smeter_offset_db = g_sdr.smeter_offset_db;
+  fs.agc_max_gain    = g_sdr.agc_max_gain;
   fs.iq_gain         = g_sdr.iq_gain;
   fs.iq_phase        = g_sdr.iq_phase;
 
@@ -783,6 +793,7 @@ void CSDR_Init(void)
       g_sdr.dc_q_offset      = fs.dc_q_offset;
       g_sdr.lo_offset_hz     = fs.lo_offset_hz;
       g_sdr.smeter_offset_db = fs.smeter_offset_db;
+      g_sdr.agc_max_gain     = (fs.agc_max_gain <= 200U) ? fs.agc_max_gain : 0U;
       g_sdr.iq_gain          = fs.iq_gain;
       g_sdr.iq_phase         = fs.iq_phase;
       /* VFO B */
@@ -897,6 +908,7 @@ void CSDR_Init(void)
   DSP_SetMode(&g_dsp, g_sdr.mode, CSDR_AUDIO_SAMPLE_RATE);
   DSP_SetBW(&g_dsp, (float)g_sdr.bw_hz);
   DSP_SetIQCorr(&g_dsp, g_sdr.iq_gain, g_sdr.iq_phase);
+  g_dsp.agc.max_gain = AGC_MAX_GAIN(g_sdr.agc_max_gain);
   DSP_SetDCOffset(&g_dsp, g_sdr.dc_i_offset, g_sdr.dc_q_offset);
   AGC_SetMode(&g_dsp.agc, g_sdr.mode, g_sdr.agc_speed, CSDR_AUDIO_SAMPLE_RATE);
   DSP_NB_Set(&g_dsp, g_sdr.nb_on, g_sdr.nb_level);
@@ -1074,6 +1086,7 @@ void CSDR_Init(void)
       .line_in      = true
     };
     dbg_wm8731_postinit_ok = (uint32_t)WM8731_Init(&wm_fix);  /* 0=HAL_OK */
+    if (dbg_wm8731_postinit_ok == (uint32_t)HAL_OK) s_hp_level = wm_out_vol;
 
     (void)csdr_sai_start();
   }
@@ -1816,6 +1829,7 @@ static void csdr_run_calibration(void)
     .audio_gain_db   = g_sdr.audio_gain_db,
     .mic_gain        = g_sdr.mic_gain,
     .smeter_offset_db= g_sdr.smeter_offset_db,
+    .agc_max_gain    = g_sdr.agc_max_gain,
     .lo_offset_hz    = g_sdr.lo_offset_hz,
     .pa_watts        = g_sdr.pa_watts,
     .pa_oc_limit_idx = g_sdr.pa_oc_limit_idx,
@@ -1835,6 +1849,8 @@ static void csdr_run_calibration(void)
     g_sdr.audio_gain_db   = cp.audio_gain_db;
     g_sdr.mic_gain        = cp.mic_gain;
     g_sdr.smeter_offset_db= cp.smeter_offset_db;
+    g_sdr.agc_max_gain    = cp.agc_max_gain;
+    g_dsp.agc.max_gain    = AGC_MAX_GAIN(g_sdr.agc_max_gain);
     g_sdr.lo_offset_hz    = cp.lo_offset_hz;
     g_sdr.pa_watts        = cp.pa_watts;
     g_sdr.pa_oc_limit_idx = cp.pa_oc_limit_idx;
@@ -1876,6 +1892,7 @@ static void csdr_run_calibration(void)
      * GPS Cal/Apply có thể đã nạp correction thử → trả về giá trị lưu. */
     DSP_SetIQCorr(&g_dsp, g_sdr.iq_gain, g_sdr.iq_phase);
     DSP_SetDCOffset(&g_dsp, g_sdr.dc_i_offset, g_sdr.dc_q_offset);
+    g_dsp.agc.max_gain = AGC_MAX_GAIN(g_sdr.agc_max_gain);
     if (g_sdr.si5351_ok) {
       csdr_process_audio_pending();   /* I2C + 1 ms PLL wait, then a full redraw */
       SI5351_SetCorrection(&g_si5351, g_sdr.xtal_ppb);
@@ -2620,7 +2637,7 @@ static void csdr_factory_reset(void)
   int32_t  sv_dc_i_offset     = g_sdr.dc_i_offset;
   int32_t  sv_dc_q_offset     = g_sdr.dc_q_offset;
   uint32_t sv_lo_offset_hz    = g_sdr.lo_offset_hz;
-  int16_t  sv_smeter_offset   = g_sdr.smeter_offset_db;
+  int16_t  sv_smeter_offset   = g_sdr.smeter_offset_db;   /* agc_max_gain: not touched below */
   int16_t  sv_iq_gain         = g_sdr.iq_gain;
   int16_t  sv_iq_phase        = g_sdr.iq_phase;
   int16_t  sv_audio_gain_db   = g_sdr.audio_gain_db;
@@ -3882,7 +3899,7 @@ static void menu_apply_cb(void)
     /* Nếu đang RX: cập nhật WM8731 input source ngay.
      * Nếu đang TX: csdr_apply_tx sẽ apply khi TX kết thúc hoặc bắt đầu lại. */
     if (!g_sdr.tx_mode)
-      WM8731_SetInputSource(&hi2c1, WM8731_I2C_ADDR, false); /* về LINE IN khi RX */
+      csdr_codec_input(false); /* về LINE IN khi RX */
   }
   if (zoom != SDR_UI_GetSpecZoom())
     csdr_apply_zoom(zoom);
@@ -4421,8 +4438,9 @@ static void     cat_set_att(uint8_t lv)
 /* Fallback for csdr_apply_volume: stop the SAI, re-init the codec, restart.
  * Costs ~39 ms without audio (measured), so only used when the codec does not
  * acknowledge a plain register write. */
-static void csdr_codec_reinit(uint8_t wm_vol)
+static bool csdr_codec_reinit(uint8_t wm_vol)
 {
+  bool ok;
   g_dsp.rx_volume_scale = 0.0f;
   csdr_sai_stop();
   HAL_Delay(5U);
@@ -4432,10 +4450,12 @@ static void csdr_codec_reinit(uint8_t wm_vol)
       .sample_rate = CSDR_AUDIO_SAMPLE_RATE,
       .input_volume = 23U, .output_volume = wm_vol, .line_in = true
     };
-    WM8731_Init(&wm_v);
+    ok = (WM8731_Init(&wm_v) == HAL_OK);
   }
 
   if (csdr_sai_start() != HAL_OK) s_sai_restart_req = true;
+  if (ok) { s_hp_level = wm_vol; s_codec_in_bad = false; }
+  return ok;
 }
 
 /* PE2 MCLK, PE5 BCLK, PE6 SD_A: parked low as GPIOs for one codec write.  The
@@ -4466,8 +4486,6 @@ static uint8_t csdr_hp_level(uint8_t vol)
   return (vol == 0U) ? 0x2FU : (uint8_t)(90U + ((uint16_t)vol * 31U / 100U));
 }
 
-static uint8_t s_hp_level = 0xFFU;   /* last level the codec accepted; 0xFF = unknown */
-
 /* 0..100 % maps to 31 codec steps: skip writes that would change nothing. */
 static bool csdr_hp_write(uint8_t level)
 {
@@ -4478,6 +4496,47 @@ static bool csdr_hp_write(uint8_t level)
   }
   s_hp_level = level;
   return true;
+}
+
+/* Codec input: QSD on LINE IN, or the hand mic while a MIC over is on the air.
+ * A write the codec refused is repeated by csdr_codec_poll: a lost "back to
+ * LINE IN" after an over left the receiver deaf until the next one. */
+static void csdr_codec_input(bool mic)
+{
+  s_codec_mic    = mic;
+  s_codec_in_bad = (WM8731_SetInputSource(&hi2c1, WM8731_I2C_ADDR, mic) != HAL_OK);
+  s_codec_tick   = HAL_GetTick();
+  s_codec_fails  = 0U;
+}
+
+#define CODEC_RETRY_MS       100U
+#define CODEC_RETRY_SLOW_MS  1000U
+#define CODEC_REINIT_AT      5U     /* failed retries before one full re-init */
+
+static void csdr_codec_poll(uint32_t now)
+{
+  bool rx      = !g_sdr.tx_mode && !s_rx_drain_pending;
+  bool vol_bad = (s_hp_level == 0xFFU) && rx && !g_sdr.cat_vol_dirty;
+  if (!s_codec_in_bad && !vol_bad) return;
+  if ((now - s_codec_tick) < ((s_codec_fails < CODEC_REINIT_AT) ? CODEC_RETRY_MS
+                                                                : CODEC_RETRY_SLOW_MS)) return;
+  s_codec_tick = now;
+
+  bool ok = true;
+  if (s_codec_in_bad) {
+    ok = (WM8731_SetInputSource(&hi2c1, WM8731_I2C_ADDR, s_codec_mic) == HAL_OK);
+    s_codec_in_bad = !ok;
+  }
+  if (ok && vol_bad) ok = csdr_hp_write(csdr_hp_level(g_sdr.volume));
+  if (ok) { s_codec_fails = 0U; return; }
+
+  if (s_codec_fails < CODEC_REINIT_AT + 1U) s_codec_fails++;
+  /* The bus is free but the codec still refuses: reset it, once. */
+  if (s_codec_fails == CODEC_REINIT_AT && rx && I2C_BusFree(&hi2c1)) {
+    dbg_vol_reinit_cnt++;
+    (void)csdr_codec_reinit(csdr_hp_level(g_sdr.volume));
+    g_dsp.rx_volume_scale = (g_sdr.volume == 0U) ? 0.0f : 1.0f;
+  }
 }
 
 /* CW key-down: headphone level for the sidetone.  The keyed carrier is its own
@@ -4515,10 +4574,11 @@ static void csdr_apply_volume(uint8_t vol)
   g_sdr.cat_vol_dirty = false;
 
   uint8_t wm_vol = csdr_hp_level(vol);
-  if (!csdr_hp_write(wm_vol)) {
+  /* Bus held by a fault: a re-init cannot get through either and would only cut
+   * the audio; csdr_codec_poll repeats the write. */
+  if (!csdr_hp_write(wm_vol) && I2C_BusFree(&hi2c1)) {
     dbg_vol_reinit_cnt++;
-    csdr_codec_reinit(wm_vol);
-    s_hp_level = wm_vol;
+    (void)csdr_codec_reinit(wm_vol);
   }
 
   /* Restore DSP scale: 1.0 for vol>0 (LHPVOL handles attenuation), 0 for mute */
@@ -4557,9 +4617,8 @@ static void csdr_finish_rx_hw(void)
   s_tx_latched = false;
   g_dsp.mic_buf = NULL;  /* TX → RX: DSP_ProcessTX sẽ không được gọi, clear cho an toàn */
   csdr_spk_set_tx_mute(false); /* amp enable (trừ khi đang cắm tai nghe) */
-  WM8731_SetInputSource(&hi2c1, WM8731_I2C_ADDR, false); /* TX → RX: quay về LINE IN (QSD) */
-  if (!csdr_hp_write(csdr_hp_level(g_sdr.volume)))   /* after a CW sidetone */
-    g_sdr.cat_vol_dirty = true;                      /* CSDR_Loop retries, with re-init */
+  csdr_codec_input(false);                           /* TX → RX: quay về LINE IN (QSD) */
+  (void)csdr_hp_write(csdr_hp_level(g_sdr.volume));  /* after a CW sidetone; retried by csdr_codec_poll */
   /* Lift the drain mute (mirrors csdr_apply_volume's mute convention) */
   g_dsp.rx_volume_scale = (g_sdr.volume == 0U) ? 0.0f : 1.0f;
   csdr_process_audio_pending();   /* the I2C above + the redraw that follows add up */
@@ -4571,6 +4630,7 @@ static void csdr_finish_rx_hw(void)
  * carrier, split or mode, see csdr_apply_tx) gets its key-down right after. */
 static void csdr_tx_seq_poll(uint32_t now)
 {
+  csdr_codec_poll(now);
   if (s_rf_gate_pending) {
     if (!g_sdr.tx_mode) {
       s_rf_gate_pending = false;   /* TX aborted before the gate expired */
@@ -4656,6 +4716,24 @@ static void csdr_clear_tune_flags(void)
   g_sdr.tune_mode      = false;
   g_dsp.tx.tune_active = false;
   g_dsp.cw_key_out     = false;
+}
+
+/* A protection trip with PTT still held: drive is zero, but the finals would
+ * keep drawing Idq and heating.  Gate bias off until the protection lets drive
+ * back in; RF then waits for the bias ramp (~32 ms). */
+#define BIAS_RESUME_GATE_MS  40U
+static void csdr_bias_follow_trip(void)
+{
+  bool trip = (PA_Protect_GetDriveLimit() == 0U);
+  if (trip == s_bias_cut) return;
+  s_bias_cut = trip;
+  if (trip) { PA_Bias_OnFault(); return; }
+  PA_Bias_OnTxStart();
+  if (!s_rf_gate_pending) {
+    s_rf_gate_ms      = BIAS_RESUME_GATE_MS;
+    s_rf_gate_tick    = HAL_GetTick();
+    s_rf_gate_pending = true;
+  }
 }
 
 static void csdr_apply_tx(void)
@@ -4809,8 +4887,10 @@ static void csdr_apply_tx(void)
       if (lim < 1.0f) lim = 1.0f;
       PA_OC_SetCurrentLimit(lim); }
     /* DAC bias ramp 0→target (~32 ms) — sau khi ngưỡng INA226 đã nạp, nằm
-     * trong blanking 100 ms của pa_protect.  No-op khi pa_bias_src=FIXED. */
-    PA_Bias_OnTxStart();
+     * trong blanking 100 ms của pa_protect.  No-op khi pa_bias_src=FIXED.
+     * Đang chờ nguội sau một lần ngắt: bias giữ tắt (csdr_bias_follow_trip). */
+    s_bias_cut = (PA_Protect_GetDriveLimit() == 0U);
+    if (!s_bias_cut) PA_Bias_OnTxStart();
     /* RX → TX: switch WM8731 input nếu tx_src==MIC, shutdown headphone amp (non-CW).
      * DACMU is NOT used here: the same WM8731 DAC output (SAI1 Block A1 / s_tx_buf)
      * that feeds the headphone jack also feeds the QSE mixer during TX (see
@@ -4819,7 +4899,7 @@ static void csdr_apply_tx(void)
      * the DAC feed, so the QSE keeps receiving IQ. CW skips this shutdown by
      * design — the keyed carrier doubles as the operator's sidetone monitor. */
     bool use_mic_tx = (g_sdr.tx_src == 1U) && (g_sdr.mode != MODE_CW);
-    WM8731_SetInputSource(&hi2c1, WM8731_I2C_ADDR, use_mic_tx);
+    csdr_codec_input(use_mic_tx);
     g_dsp.mic_buf = use_mic_tx ? s_rx_buf : NULL;
     if (g_sdr.mode != MODE_CW) {
       csdr_spk_set_tx_mute(true); /* amp shutdown */
@@ -4871,6 +4951,7 @@ static void csdr_apply_tx(void)
     s_rx_drain_pending    = true;
     s_rx_drain_tick       = HAL_GetTick();
   }
+  if (g_sdr.tx_mode && pa_fitted) csdr_bias_follow_trip();
   /* Select gain source: digi_gain for digital modes, mic_gain for voice.
    * CW/TUNE use a fixed 100% base instead — carrier amplitude is governed by
    * drive alone (constant CW_TX_AMP), not mic_gain, so mic_gain must not
@@ -4904,7 +4985,6 @@ static void csdr_apply_tx(void)
      * tx_power act on real RF power while mic gain only sets deviation. */
     float drive = pa_fitted
               ? (((float)pwr_pct                        * (1.0f / 100.0f))
-                 * ((float)PA_Protect_GetDriveLimit()    * (1.0f / 100.0f))
                  /* External ALC NOT here: the 1 ms fast tick writes it
                   * straight to g_dsp.tx.ext_alc_gain (csdr_fast_alc_tick). */
                  * ((float)PA_Protect_GetPowerALCDrive() * (1.0f / 100.0f))
@@ -4920,6 +5000,9 @@ static void csdr_apply_tx(void)
       float drive_cap = (float)(100 + tx_trim) * (1.0f / 100.0f);
       if (drive > drive_cap) drive = drive_cap;
     }
+    /* Protection foldback last, after the clamps: 75 % must mean 75 % of the
+     * drive really used, also when Power ALC asked for more than full scale. */
+    drive *= (float)PA_Protect_GetDriveLimit() * (1.0f / 100.0f);
     /* audio_gain = source gain only (pre-compressor); drive is applied by the
      * DSP after the modulator with a ~2 ms ramp (see DSP_ProcessTX step 5b). */
     float g = (float)gain_src_pct * (1.0f / 100.0f);

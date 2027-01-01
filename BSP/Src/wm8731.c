@@ -18,6 +18,7 @@
 
 /* Includes ------------------------------------------------------------------*/
 #include "wm8731.h"
+#include "i2c_guard.h"
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
@@ -29,7 +30,7 @@
 
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
-#define WM8731_TIMEOUT_MS    100U
+#define WM8731_TIMEOUT_MS    3U   /* a write takes 76 µs; 100 ms would cost 19 audio blocks */
 /* USER CODE END PD */
 
 /* Private macro -------------------------------------------------------------*/
@@ -66,9 +67,13 @@ static HAL_StatusTypeDef WM8731_WriteReg(I2C_HandleTypeDef *hi2c,
    * noise on breadboard wiring made the codec refuse 25 of 25 writes, and after
    * a few it held SDA low, which blocks the Si5351 on the same bus too.  With
    * MCLK, BCLK and SD low 60 of 60 were accepted (measured 2026-12-29). */
-  WM8731_QuietSai(true);
-  HAL_StatusTypeDef ret = HAL_I2C_Master_Transmit(hi2c, addr, buf, 2U, WM8731_TIMEOUT_MS);
-  WM8731_QuietSai(false);
+  HAL_StatusTypeDef ret = HAL_BUSY;
+  for (uint8_t n = 0U; n < 2U && ret != HAL_OK; n++) {   /* one retry after a NACK */
+    if (!I2C_BusFree(hi2c)) { ret = HAL_BUSY; break; }   /* bus held: no 25 ms wait */
+    WM8731_QuietSai(true);
+    ret = HAL_I2C_Master_Transmit(hi2c, addr, buf, 2U, WM8731_TIMEOUT_MS);
+    WM8731_QuietSai(false);
+  }
   if (ret != HAL_OK) dbg_wm8731_fail++;
   return ret;
 }
@@ -192,36 +197,6 @@ HAL_StatusTypeDef WM8731_SetVolume(I2C_HandleTypeDef *hi2c, uint8_t addr,
 }
 
 /**
-  * @brief  DAC soft mute bật / tắt.
-  * @param  hi2c  I2C handle
-  * @param  addr  Địa chỉ 8-bit
-  * @param  mute  true = mute
-  */
-HAL_StatusTypeDef WM8731_SetMute(I2C_HandleTypeDef *hi2c, uint8_t addr, bool mute)
-{
-  /* USER CODE BEGIN WM8731_SetMute_0 */
-  uint16_t dp = WM8731_DEEMP_NONE;
-  if (mute) { dp |= WM8731_DACMU; }
-  /* USER CODE END WM8731_SetMute_0 */
-  return WM8731_WriteReg(hi2c, addr, WM8731_REG_DIGITAL_PATH, dp);
-}
-
-/**
-  * @brief  Cài LINE IN gain (runtime).
-  * @param  hi2c  I2C handle
-  * @param  addr  Địa chỉ 8-bit
-  * @param  gain  0..31
-  */
-HAL_StatusTypeDef WM8731_SetInputGain(I2C_HandleTypeDef *hi2c,
-                                       uint8_t addr, uint8_t gain)
-{
-  /* USER CODE BEGIN WM8731_SetInputGain_0 */
-  /* USER CODE END WM8731_SetInputGain_0 */
-  return WM8731_WriteReg(hi2c, addr, WM8731_REG_LLINE_IN,
-                          ((uint16_t)(gain & WM8731_LINVOL_MASK)) | WM8731_LRINBOTH);
-}
-
-/**
   * @brief  Chuyển nguồn input giữa LINE IN và MIC IN (electret hand mic).
   *         use_mic=true : MIC IN + MICBIAS + MICBOOST (+20dB), tắt LINE IN power.
   *         use_mic=false: LINE IN, tắt MICBIAS, mute MIC path.
@@ -250,22 +225,6 @@ HAL_StatusTypeDef WM8731_SetInputSource(I2C_HandleTypeDef *hi2c, uint8_t addr,
   ret = WM8731_WriteReg(hi2c, addr, WM8731_REG_POWER_DOWN, pwr);
   if (ret != HAL_OK) { return ret; }
   return WM8731_WriteReg(hi2c, addr, WM8731_REG_ANALOG_PATH, ap);
-}
-
-/**
-  * @brief  Power-off toàn bộ codec.
-  * @param  hi2c  I2C handle
-  * @param  addr  Địa chỉ 8-bit
-  */
-HAL_StatusTypeDef WM8731_PowerDown(I2C_HandleTypeDef *hi2c, uint8_t addr)
-{
-  /* USER CODE BEGIN WM8731_PowerDown_0 */
-  HAL_StatusTypeDef ret;
-  ret = WM8731_WriteReg(hi2c, addr, WM8731_REG_ACTIVE, 0x0000U);
-  if (ret != HAL_OK) { return ret; }
-  HAL_Delay(1U);
-  /* USER CODE END WM8731_PowerDown_0 */
-  return WM8731_WriteReg(hi2c, addr, WM8731_REG_POWER_DOWN, WM8731_POWEROFF);
 }
 
 /* USER CODE BEGIN 1 */
