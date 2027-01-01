@@ -640,6 +640,6 @@ Editable via Menu → Calibration:
 | `BSP/Src/usb_cat.c` | CAT protocol handler |
 | `BSP/Src/usb_audio.c` | USB Audio streaming, ring buffer, drift correction |
 | `tools/hw_config.py` | Hardware config generator |
-| `tools/csdr_control/` | PC control program (start with `tools/csdr_control.bat`): spectrum from USB audio, tuning, radio settings, boot logo, PTT, and a Hamlib "NET rigctl" server on 127.0.0.1:4532 for WSJT-X, channel memories, recording, decoded CW/RTTY text, backup and restore, firmware update, diagnostics. Uses the 0xFF commands 0x10-0x18 in `usb_flash_proto.h`: firmware v1.19 for the settings, v1.20 for PTT (the radio drops it 1 s after the PC stops renewing it), v1.21 for decoded text, restore and diagnostics |
+| `tools/csdr_control/` | PC control program (start with `tools/csdr_control.bat`; `tools/csdr_control_build.bat` makes `tools/csdr_control/dist/CSDR_Control.exe`, which needs no Python): spectrum from USB audio, tuning, radio settings, boot logo, PTT, and a Hamlib "NET rigctl" server on 127.0.0.1:4532 for WSJT-X, channel memories, recording, decoded CW/RTTY text, backup and restore, firmware update, diagnostics. Uses the 0xFF commands 0x10-0x18 in `usb_flash_proto.h`: firmware v1.19 for the settings, v1.20 for PTT (the radio drops it 1 s after the PC stops renewing it), v1.21 for decoded text, restore and diagnostics |
 | `tools/audio_diag.py` | Audio/USB measurements, stack and crash record over ST-Link |
 | `tools/lcd_shot.py` | Screenshot read back from the LCD (`LCD_SHOT_ENABLE 1`) |

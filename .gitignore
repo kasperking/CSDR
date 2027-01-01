@@ -18,3 +18,7 @@ txul_*.bin
 # PCB/EDA files are not tracked
 *.epro
 tools/easyeda_bridge/
+
+# PC control program: build output
+tools/csdr_control/__pycache__/
+tools/csdr_control/dist/
