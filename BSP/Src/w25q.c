@@ -633,10 +633,34 @@ static void fsave_abort(void)
   }
 }
 
+/* See Flash_HoldSaves. */
+#define FSAVE_HOLD_MS  3000U
+static bool     s_fsave_hold    = false;
+static uint32_t s_fsave_hold_ms = 0U;
+
+void Flash_HoldSaves(void)
+{
+  s_fsave_hold    = true;
+  s_fsave_hold_ms = HAL_GetTick();
+}
+
+void Flash_HoldProlong(void)
+{
+  if (s_fsave_hold) s_fsave_hold_ms = HAL_GetTick();
+}
+
+/* Jobs that wait and may start now. */
+static uint32_t fsave_ready(void)
+{
+  if (s_fsave_hold && (HAL_GetTick() - s_fsave_hold_ms) >= FSAVE_HOLD_MS) s_fsave_hold = false;
+  return s_fsave_hold ? (s_fsave_pending & (1UL << FSAVE_JOB_TX_UNLOCK)) : s_fsave_pending;
+}
+
 static void fsave_start_next(W25Q_Handle_t *dev)
 {
+  uint32_t ready = fsave_ready();
   for (uint8_t j = 0U; j < (uint8_t)FSAVE_JOB_COUNT; j++) {
-    if (!(s_fsave_pending & (1UL << j))) continue;
+    if (!(ready & (1UL << j))) continue;
     s_fsave_pending &= ~(1UL << j);
     s_fsave_cur = (FSave_Job_t)j;
     s_fsave_off = 0U;
@@ -690,7 +714,7 @@ HAL_StatusTypeDef Flash_SaveSettingsAsync(W25Q_Handle_t *dev,
 void Flash_SaveTick(W25Q_Handle_t *dev)
 {
   if (s_fsave_state == FSAVE_IDLE) {
-    if (s_fsave_pending != 0U) fsave_start_next(dev);   /* retry after an abort */
+    if (s_fsave_pending != 0U) fsave_start_next(dev);   /* retry after an abort, or held */
     return;
   }
 
@@ -734,7 +758,7 @@ void Flash_SaveFlush(W25Q_Handle_t *dev)
 
 bool Flash_SaveBusy(void)
 {
-  return s_fsave_state != FSAVE_IDLE || s_fsave_pending != 0U;
+  return s_fsave_state != FSAVE_IDLE || fsave_ready() != 0U;
 }
 
 /* USER CODE END 1 */

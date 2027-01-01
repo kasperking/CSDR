@@ -46,12 +46,17 @@
  *  │  0x17 TEXT        → CSDR_RemoteText_t: decoded CW / RTTY text        │
  *  │  0x18 RESTART     restarts 0.1 s later WITHOUT saving the settings:  │
  *  │                     makes the radio use settings written to flash.   │
+ *  │                     Its own saves wait 3 s after the last flash      │
+ *  │                     command, once settings or calibration were       │
+ *  │                     written, so they cannot overwrite them before.   │
  *  │                     ERR_BUSY while transmitting or saving            │
  *  ├──────────────────────────────────────────────────────────────────────┤
  *  │ STATUS CODES                                                         │
  *  │  0x00 OK  0x01 ERR_FLASH  0x02 ERR_ADDR  0x03 ERR_LEN  0x04 ERR_CMD │
  *  │  0x05 ERR_BUSY (not now)  0x06 ERR_VALUE (not accepted)             │
  *  │  Firmware before v1.19 answers ERR_CMD to 0x10: no PC tool commands │
+ *  │  No answer: a full-screen page is open.  A command that could not    │
+ *  │  run within 0.3 s (flash commands: 2 s) is dropped, not run late.    │
  *  ├──────────────────────────────────────────────────────────────────────┤
  *  │ CONSTRAINTS                                                          │
  *  │  • Max data per READ or WRITE = 256 bytes (one flash page)           │
@@ -128,7 +133,7 @@ bool FlashProto_IsActive(void);
 /* ── Diagnostics ────────────────────────────────────────────────────────── */
 extern volatile uint32_t dbg_fp_rx_frames;   /*!< complete frames received          */
 extern volatile uint32_t dbg_fp_tx_frames;   /*!< responses successfully sent        */
-extern volatile uint32_t dbg_fp_tx_drop;     /*!< responses dropped (CDC busy >1 s) */
+extern volatile uint32_t dbg_fp_tx_drop;     /*!< requests too old to run, or answers not sent */
 extern volatile uint32_t dbg_fp_err_frames;  /*!< frames that returned error         */
 extern volatile uint32_t dbg_fp_last_cmd;    /*!< last CMD byte executed             */
 extern volatile uint32_t dbg_fp_last_status; /*!< last STATUS returned               */

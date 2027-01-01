@@ -32,6 +32,17 @@ static bool fp_hits_protected(uint32_t addr, uint32_t len)
     return (addr < p1) && (addr + len > p0);
 }
 
+/* The host writes a block that the radio saves too (settings, calibration, ATU
+ * memory, SWR cal): a save of the old values must not follow it.  See
+ * Flash_HoldSaves; further flash commands prolong the hold. */
+static void note_host_write(uint32_t addr, uint32_t len)
+{
+    if (addr < FLASH_ADDR_BAND_CAL) Flash_SettingsForget();
+    if (addr < FLASH_ADDR_LOGO
+        || (addr < FLASH_ADDR_TX_LICENSE && addr + len > FLASH_ADDR_ATU_MEM))
+        Flash_HoldSaves();
+}
+
 /* ── State machine ──────────────────────────────────────────────────────── */
 typedef enum {
     FPS_IDLE    = 0,
@@ -50,6 +61,13 @@ static uint8_t     s_data[FP_MAX_DATA_LEN];
 static uint16_t    s_data_cnt;
 static uint16_t    s_data_len;
 
+/* A host stops waiting for an answer: 0.3 s for the PC tool commands, 2 s for a
+ * flash read or write.  A full-screen page (FT8, SWR scan, Calibration) holds
+ * this up for minutes, and a PTT or an erase must not run when it closes. */
+#define FP_TOOL_AGE_MS   300U
+#define FP_FLASH_AGE_MS  2000U
+static volatile uint32_t s_pend_ms;   /* when the frame was complete */
+
 /* Response buffer: magic(1) + status(1) + rlen(2) + data[256] = 260 bytes */
 static uint8_t  s_resp[4U + FP_MAX_DATA_LEN];
 static uint16_t s_resp_len;
@@ -57,7 +75,7 @@ static uint16_t s_resp_len;
 /* ── Diagnostics ────────────────────────────────────────────────────────── */
 volatile uint32_t dbg_fp_rx_frames;
 volatile uint32_t dbg_fp_tx_frames;
-volatile uint32_t dbg_fp_tx_drop;    /* request dropped: CDC busy for 1 s (host gone) */
+volatile uint32_t dbg_fp_tx_drop;    /* request too old, or answer not sent */
 volatile uint32_t dbg_fp_err_frames;
 volatile uint32_t dbg_fp_last_cmd;
 volatile uint32_t dbg_fp_last_status;
@@ -118,8 +136,6 @@ static void exec_tool(uint8_t cmd, uint32_t slot, uint16_t dlen)
             n = Menu_RemoteInfo(&g_menu, (uint8_t)slot, out, FP_MAX_DATA_LEN - 1U);
         }
         if (n == 0U) { build_resp(FP_STATUS_ERR_ADDR, NULL, 0U); break; }
-        /* A multiple of 64 B would need an empty packet to end the transfer. */
-        if (((4U + n) % 64U) == 0U) out[n++] = 0U;
         build_resp(FP_STATUS_OK, NULL, n);
         break;
     }
@@ -232,7 +248,7 @@ static void execute(void)
             build_resp(FP_STATUS_ERR_ADDR, NULL, 0U);
             break;
         }
-        if (addr < FLASH_ADDR_BAND_CAL) Flash_SettingsForget();
+        note_host_write(addr, dlen);
         r = W25Q_Write(&g_flash, addr, s_data, dlen);
         build_resp((r == HAL_OK) ? FP_STATUS_OK : FP_STATUS_ERR_FLASH, NULL, 0U);
         break;
@@ -251,7 +267,7 @@ static void execute(void)
             build_resp(FP_STATUS_ERR_ADDR, NULL, 0U);
             break;
         }
-        if (addr < FLASH_ADDR_BAND_CAL) Flash_SettingsForget();
+        note_host_write(addr, W25Q_SECTOR_SIZE);
         r = W25Q_SectorErase(&g_flash, addr);
         build_resp((r == HAL_OK) ? FP_STATUS_OK : FP_STATUS_ERR_FLASH, NULL, 0U);
         break;
@@ -287,7 +303,7 @@ static void execute(void)
             build_resp(FP_STATUS_ERR_ADDR, NULL, 0U);
             break;
         }
-        if (addr < FLASH_ADDR_BAND_CAL) Flash_SettingsForget();
+        note_host_write(addr, W25Q_BLOCK64_SIZE);
         r = W25Q_BlockErase64K(&g_flash, addr);
         build_resp((r == HAL_OK) ? FP_STATUS_OK : FP_STATUS_ERR_FLASH, NULL, 0U);
         break;
@@ -391,7 +407,8 @@ void FlashProto_Receive(const uint8_t *data, uint16_t len)
                         s_state = FPS_DATA;
                     }
                 } else {
-                    s_state = FPS_PENDING;
+                    s_pend_ms = HAL_GetTick();
+                    s_state   = FPS_PENDING;
                 }
             }
             break;
@@ -399,7 +416,8 @@ void FlashProto_Receive(const uint8_t *data, uint16_t len)
         case FPS_DATA:
             s_data[s_data_cnt++] = b;
             if (s_data_cnt == s_data_len) {
-                s_state = FPS_PENDING;
+                s_pend_ms = HAL_GetTick();
+                s_state   = FPS_PENDING;
             }
             break;
 
@@ -416,29 +434,25 @@ void FlashProto_Process(void)
         return;
     }
 
+    bool flash = s_hdr[1] < FP_CMD_HELLO;
+    if ((HAL_GetTick() - s_pend_ms) > (flash ? FP_FLASH_AGE_MS : FP_TOOL_AGE_MS)) {
+        dbg_fp_tx_drop++;
+        reset_assembler();
+        return;
+    }
+
     /* An async settings save owns the chip (erase/program in flight) —
      * defer a flash command until it completes; the frame stays PENDING. */
-    if (s_hdr[1] < FP_CMD_HELLO && Flash_SaveBusy()) {
+    if (flash && Flash_SaveBusy()) {
         return;
     }
 
     /* Not while the endpoint sends: s_resp may be what it is sending, and waiting
      * here would hold up the audio (the PC tool asks ten times a second).  The
-     * frame stays PENDING; a host that has stopped reading loses it after 1 s. */
-    static uint32_t s_busy_ms = 0U;      /* 0 = the endpoint was free */
-    if (Composite_CDC_IsBusy()) {
-        uint32_t now = HAL_GetTick() | 1U;
-        if (s_busy_ms == 0U) {
-            s_busy_ms = now;
-        } else if ((now - s_busy_ms) > 1000U) {
-            s_busy_ms = 0U;
-            dbg_fp_tx_drop++;
-            reset_assembler();
-        }
-        return;
-    }
-    s_busy_ms = 0U;
+     * frame stays PENDING until it is too old. */
+    if (Composite_CDC_IsBusy()) return;
 
+    if (flash) Flash_HoldProlong();
     execute();
 
     if (CDC_Transmit_FS(s_resp, s_resp_len) == 0U) {

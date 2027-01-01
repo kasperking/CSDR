@@ -1741,7 +1741,9 @@ static void csdr_rtty_update_ui_tones(void)
     int32_t m = (int32_t)RTTY_MarkHz(shift);
     int32_t s = m + (int32_t)shift;
     if (g_sdr.mode == MODE_LSB || g_sdr.mode == MODE_DIGL) { m = -m; s = -s; }
-    SDR_UI_SetRttyTones(m, s);
+    int32_t rit = g_cat.rit_on ? (int32_t)g_sdr.rit_hz : 0;
+    m += rit; s += rit;
+    SDR_UI_SetRttyTones((m != 0) ? m : 1, (s != 0) ? s : 1);   /* 0 = no marker */
   } else {
     SDR_UI_SetRttyTones(0, 0);
   }
@@ -2386,6 +2388,7 @@ void CSDR_Loop(void)
     }
     if (g_sdr.cat_rit_dirty) {
       g_sdr.cat_rit_dirty = false;
+      csdr_marker_clamp_span();   /* RIT moves the limits of the marker */
       csdr_apply_nco_if();
     }
     /* Debounced freq save: write flash 3 s after the last freq change,
@@ -2585,9 +2588,7 @@ bool CSDR_RemoteMenuSetOk(uint8_t slot)
 
 _Static_assert(sizeof(RuntimeDiag_Audio_t) == 19U * 4U && sizeof(RuntimeDiag_Crash_t) == 7U * 4U,
                "CSDR_RemoteDiag_t no longer matches");
-/* One answer fits in a frame and does not end on a full 64 B packet. */
-_Static_assert(sizeof(CSDR_RemoteDiag_t) <= 252U && (sizeof(CSDR_RemoteDiag_t) + 4U) % 64U != 0U,
-               "CSDR_RemoteDiag_t size");
+_Static_assert(sizeof(CSDR_RemoteDiag_t) <= 252U, "CSDR_RemoteDiag_t size");
 
 void CSDR_GetRemoteDiag(CSDR_RemoteDiag_t *d, bool zero_audio)
 {
@@ -2645,6 +2646,7 @@ static uint32_t s_restart_ms = 0U;       /* 0 = none asked for */
 bool CSDR_RemoteRestart(void)
 {
   if (CSDR_TxHwActive() || Flash_SaveBusy()) return false;
+  Flash_HoldSaves();                     /* nothing of the old settings until then */
   s_restart_ms = HAL_GetTick() | 1U;
   return true;
 }
@@ -2656,6 +2658,8 @@ static void csdr_restart_poll(void)
   PA_Bias_SetEnable(false);
   csdr_spk_set_tx_mute(true);            /* no click from the stopping codec clocks */
   (void)csdr_hp_write(csdr_hp_level(0U));
+  TxUnlock_PersistCounters();            /* a log, not a setting: kept as at power-off */
+  Flash_SaveFlush(&g_flash);             /* only that record: the others are held */
   NVIC_SystemReset();
 }
 
@@ -4278,6 +4282,7 @@ static void csdr_apply_nco_if(void)
   /* Marker and RIT move the listening frequency: + = above the LO centre. */
   DSP_SetTuning(&g_dsp, g_sdr.marker_offset_hz + (g_cat.rit_on ? (int32_t)g_sdr.rit_hz : 0),
                 (int32_t)g_sdr.sl_hz, (int32_t)g_sdr.if_shift_hz);
+  csdr_rtty_update_ui_tones();   /* they follow RIT */
 }
 
 /* ── Spectrum marker (Track mode) helpers ─────────────────────
@@ -4303,14 +4308,16 @@ static int32_t csdr_marker_limit_hz(void)
  *            term of CSDR_RxLoOffset() (in AM the LO is parked AM_LOW_IF_HZ
  *            above the dial), so in AM this window sits AM_LOW_IF_HZ to the
  *            right.  Its width is that of the ADC and does NOT follow the zoom.
+ * RIT adds to the marker, so it moves the ADC window the other way.
  * In AM only the low side at zoom 0 is cut by the ADC (−11 kHz, further down it
- * would alias); all other limits, and every other mode, are ±visible. */
+ * would alias); without RIT all other limits, and every other mode, are ±visible. */
 static void csdr_marker_bounds(int32_t *lo, int32_t *hi)
 {
   int32_t lim      = csdr_marker_limit_hz();
   int32_t half     = (int32_t)(CSDR_AUDIO_SAMPLE_RATE / 2U);
   int32_t adc      = half - half / 8;
-  int32_t am_shift = (g_sdr.mode == MODE_AM) ? (int32_t)AM_LOW_IF_HZ : 0;
+  int32_t am_shift = ((g_sdr.mode == MODE_AM) ? (int32_t)AM_LOW_IF_HZ : 0)
+                   - (g_cat.rit_on ? (int32_t)g_sdr.rit_hz : 0);
   *lo = (am_shift - adc > -lim) ? (am_shift - adc) : -lim;
   *hi = (am_shift + adc <  lim) ? (am_shift + adc) :  lim;
 }

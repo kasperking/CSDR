@@ -106,6 +106,7 @@ static __ALIGN_BEGIN uint8_t s_ac_scratch   [8]                  __ALIGN_END;
 static __ALIGN_BEGIN uint8_t s_cdc_rx_buf [COMP_EP_CDC_SIZE] __ALIGN_END;
 static __ALIGN_BEGIN uint8_t s_cdc_cmd_buf[8]                __ALIGN_END;
 static volatile uint8_t      s_cdc_tx_busy = 0U;
+static volatile uint8_t      s_cdc_zlp     = 0U;   /* an empty packet must end this transfer */
 static uint8_t               s_cdc_line_coding[7] =
   { 0x00, 0xC2, 0x01, 0x00,  /* 115200 bps */
     0x00,                    /* 1 stop bit */
@@ -617,6 +618,12 @@ static uint8_t Comp_DataIn(USBD_HandleTypeDef *pdev, uint8_t epnum)
 
   /* CDC IN bulk completion */
   if ((epnum | 0x80U) == COMP_EP_CDC_IN) {
+    /* A transfer that ends on a full packet looks unfinished to the host, which
+     * keeps the data until more arrives. */
+    if (s_cdc_zlp) {
+      s_cdc_zlp = 0U;
+      if (USBD_LL_Transmit(pdev, COMP_EP_CDC_IN, NULL, 0U) == USBD_OK) return USBD_OK;
+    }
     dbg_comp_datain_cnt++;
     s_cdc_tx_busy = 0U;
     if (USBD_Interface_fops_FS.TransmitCplt != NULL) {
@@ -723,6 +730,7 @@ uint8_t Composite_CDC_Transmit(USBD_HandleTypeDef *pdev,
   }
   s_cdc_busy_run = 0U;
 
+  s_cdc_zlp     = ((len % COMP_EP_CDC_SIZE) == 0U) ? 1U : 0U;
   s_cdc_tx_busy = 1U;
   USBD_StatusTypeDef st = USBD_LL_Transmit(pdev, COMP_EP_CDC_IN, buf, len);
   if (st != USBD_OK) {

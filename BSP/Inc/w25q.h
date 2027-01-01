@@ -436,6 +436,14 @@ HAL_StatusTypeDef Flash_LoadSettings(W25Q_Handle_t *dev,
                                       Flash_Settings_t *s);
 void Flash_SettingsForget(void);
 
+/* Flash_HoldSaves: the PC has written blocks that the radio saves too.  The
+ *   radio's own saves (not the TX-unlock record) wait for 3 s: the PC restarts
+ *   the radio within that time, which then reads the new blocks and never writes
+ *   the old values over them.  Without a restart they are written afterwards.
+ * Flash_HoldProlong: 3 s more, if a hold is on (the PC still reads or writes). */
+void Flash_HoldSaves(void);
+void Flash_HoldProlong(void);
+
 /* Async settings save.  A synchronous save would block 45–400 ms on the sector
  * erase (audio/CAT/key stall); this engine issues each flash op without waiting
  * and advances one step per Flash_SaveTick() call, polling BUSY with a single
