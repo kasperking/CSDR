@@ -1,6 +1,7 @@
 /* Host-side regression sim for BSP/Src/rtty_decode.c
  *
- * Generates phase-continuous 45.45 Bd AFSK (mark 2125 / space 2295 Hz,
+ * Generates phase-continuous 45.45 Bd AFSK (mark 2125 / space 2295 Hz;
+ * mark 1275 Hz at 850 Hz shift,
  * fs = 48 kHz) from an independently-written Baudot encoder table, feeds
  * RTTY_FeedAudio sample-by-sample with RTTY_Poll every 10 ms (main-loop
  * cadence), and compares decoded text against the expectation.
@@ -76,8 +77,8 @@ typedef struct {
 
 static void send_bit(gen_t *g, int bit /*1=mark*/)
 {
-    double mark_f  = 2125.0;
-    double space_f = 2125.0 + g->shift;
+    double mark_f  = RTTY_MarkHz((uint16_t)g->shift);
+    double space_f = mark_f + g->shift;
     double f = bit ? mark_f : space_f;
     if (g->reverse) f = bit ? space_f : mark_f;
     f += g->freq_off;

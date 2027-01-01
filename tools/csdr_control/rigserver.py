@@ -98,6 +98,10 @@ class Client:
                     break
                 *lines, buf = (buf + d).split(b"\n")
                 for line in lines:
+                    # a web page in a browser can reach this port too, and its text
+                    # must not key the transmitter: HTTP and TLS end here
+                    if b" HTTP/" in line or any(c < 32 and c not in b"\t\r" for c in line):
+                        return
                     out = self.answer(line.decode("latin1").strip())
                     if out is None:
                         return
@@ -131,7 +135,7 @@ class Client:
             out, rc = None, e.args[0]
         except LinkError:
             out, rc = None, ETIMEOUT
-        except (ValueError, TypeError, KeyError):   # bad argument, or nothing known yet
+        except (ValueError, TypeError, KeyError, OverflowError):    # bad argument, or nothing known yet
             out, rc = None, EINVAL
         if sep:
             vals = [f"{k}: {v}" for k, v in out] if out else []
@@ -175,6 +179,13 @@ class Client:
         if width > 0:
             self._cat(f"FW{max(50, min(9999, width)):04d};", "FW;")
 
+    @staticmethod
+    def _hz(hz):
+        hz = round(float(hz))
+        if not 100_000 <= hz <= 30_000_000:
+            raise Refused(EINVAL)
+        return hz
+
     # ── commands ───────────────────────────────────────────────────────────
     def do_chk_vfo(self):
         return [("ChkVFO", 0)]
@@ -195,10 +206,7 @@ class Client:
         return [("Frequency", self._s()["freq"])]
 
     def do_set_freq(self, hz):
-        hz = round(float(hz))
-        if not 100_000 <= hz <= 30_000_000:
-            raise Refused(EINVAL)
-        self._cat(f"{'FB' if self._active() else 'FA'}{hz:011d};")
+        self._cat(f"{'FB' if self._active() else 'FA'}{self._hz(hz):011d};")
 
     def do_get_mode(self, *_vfo):
         s = self._s()
@@ -245,7 +253,7 @@ class Client:
 
     def do_set_split_freq(self, hz):
         n = "FB" if self._tx_vfo() else "FA"
-        self._cat(f"{n}{round(float(hz)):011d};", f"{n};")
+        self._cat(f"{n}{self._hz(hz):011d};", f"{n};")
 
     def do_get_split_mode(self):
         return [("TX Mode", MODES[self._s()["mode"]]), ("TX Passband", self._s().get("fw", 3000))]

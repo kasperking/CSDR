@@ -266,6 +266,8 @@ class Link(QObject):
             except (serial.SerialException, OSError) as e:
                 c.err = e
                 raise
+            except Exception as e:          # told to the caller, the link goes on
+                c.err = str(e) or type(e).__name__
             finally:
                 c.done.set()
 
@@ -352,7 +354,9 @@ class Link(QObject):
         try:
             for it in self._items:
                 if it.label in LIVE_ITEMS:
-                    self.menu_item.emit(tp.menu_item(ser, it.slot))
+                    new = tp.menu_item(ser, it.slot)
+                    if new:
+                        self.menu_item.emit(new)
             self.menu_values.emit(dict(enumerate(tp.menu_values(ser, self._tool["slots"]))))
         except tp.NoReply:
             pass                            # STATE decides whether the radio is there
@@ -373,8 +377,10 @@ class Link(QObject):
                     self._text_src = src
                     self.text.emit(src, new)
             if self.zero_diag or (self.watch_diag and now - self._diag_t >= DIAG_S):
-                self._diag_t, zero, self.zero_diag = now, self.zero_diag, False
-                self.diag.emit(tp.diag(ser, zero))
+                self._diag_t, zero = now, self.zero_diag
+                d = tp.diag(ser, zero)
+                self.zero_diag = self.zero_diag and not zero    # asked again without an answer
+                self.diag.emit(d)
         except tp.NoReply:
             pass                            # STATE decides whether the radio is there
 
@@ -401,6 +407,9 @@ class Link(QObject):
                 self._session(ser, port)
             except (serial.SerialException, OSError):
                 self._say("off", f"{port}: connection lost")
+                self._stop.wait(0.5)
+            except Exception as e:          # this thread must live: connect again
+                self._say("off", f"{port}: unexpected answer ({type(e).__name__}), connecting again")
                 self._stop.wait(0.5)
             finally:
                 self.ready = False

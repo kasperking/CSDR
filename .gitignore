@@ -19,6 +19,6 @@ txul_*.bin
 *.epro
 tools/easyeda_bridge/
 
-# PC control program: build output
-tools/csdr_control/__pycache__/
+# Python byte code, PC control program build output
+__pycache__/
 tools/csdr_control/dist/

@@ -62,7 +62,7 @@ STATUS_NAMES = {
 MAX_PAGE       = 256          # bytes per read or write
 SECTOR_SIZE    = 4096         # bytes
 BLOCK64_SIZE   = 65536        # bytes
-FLASH_SIZE     = 16 * 1024 * 1024
+FLASH_SIZE     = 16 * 1024 * 1024   # largest the 24-bit address reaches
 
 # Flash layout (mirrors w25q.h)
 FLASH_ADDR_SETTINGS    = 0x000000   # 16KB zone (0x000000-0x003FFF)
@@ -171,6 +171,16 @@ class FlashTool:
         _, data = self._send(CMD_CHIP_ID, 0, b"")
         return struct.unpack(">I", data)[0]
 
+    def check_range(self, addr: int, length: int):
+        """ValueError unless [addr, addr+length) lies within the fitted chip."""
+        code = self.chip_id() & 0xFF                # JEDEC capacity: 2^code bytes
+        size = 1 << code if 0x10 <= code <= 0x18 else FLASH_SIZE
+        if length <= 0:
+            raise ValueError("length must be above 0")
+        if addr < 0 or addr + length > size:
+            raise ValueError(f"0x{addr:06X}+{length} is past the end of the "
+                             f"{size >> 20} MB flash chip")
+
     def read(self, addr: int, length: int) -> bytes:
         """Read `length` bytes starting at `addr` (handles chunking).
 
@@ -209,6 +219,8 @@ class FlashTool:
     def erase_range(self, addr: int, length: int, verbose: bool = True):
         """Erase all sectors covering [addr, addr+length).
         Uses 64 KB block erase where possible."""
+        if length <= 0:             # the rounding below would take a whole sector
+            raise ValueError("nothing to erase: length must be above 0")
         start = (addr // SECTOR_SIZE) * SECTOR_SIZE
         end   = ((addr + length - 1) // SECTOR_SIZE + 1) * SECTOR_SIZE
         pos   = start
@@ -384,6 +396,7 @@ def cmd_chip_id(tool: FlashTool, _args):
 def cmd_read(tool: FlashTool, args):
     addr   = parse_addr(args.addr)
     length = int(args.length, 0)
+    tool.check_range(addr, length)
     print(f"Reading {length} bytes @ 0x{addr:06X}...")
     data = tool.read(addr, length)
     if args.output:
@@ -413,6 +426,7 @@ def cmd_write(tool: FlashTool, args):
     addr = parse_addr(args.addr)
     with open(args.input, "rb") as fh:
         data = fh.read()
+    tool.check_range(addr, len(data))
     _guard_regions(addr, len(data), args.force)
     print(f"Erasing {len(data)} bytes @ 0x{addr:06X}...")
     tool.erase_range(addr, len(data))
@@ -423,6 +437,7 @@ def cmd_write(tool: FlashTool, args):
 def cmd_erase(tool: FlashTool, args):
     addr   = parse_addr(args.addr)
     length = int(args.length, 0)
+    tool.check_range(addr, length)
     _guard_regions(addr, length, args.force)
     print(f"Erasing {length} bytes @ 0x{addr:06X}...")
     tool.erase_range(addr, length)

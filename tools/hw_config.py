@@ -70,10 +70,10 @@ SETTINGS = OrderedDict([
     ("fmc_bus_width", {
         "label":   "FMC Bus Width",
         "choices": OrderedDict([
-            ("8BIT",  "8-bit   (current hardware)"),
-            ("16BIT", "16-bit  (requires DA8-DA15 on PCB; see hw_config docs)"),
+            ("16BIT", "16-bit  (CSDR boards: DB0-DB15 wired)"),
+            ("8BIT",  "8-bit   (early wiring with DB0-DB7 only)"),
         ]),
-        "default": "8BIT",
+        "default": "16BIT",
     }),
     ("gpio_speed", {
         "label":   "GPIO Speed",
@@ -95,11 +95,11 @@ SETTINGS = OrderedDict([
         "default": "TEST",
     }),
     ("dma_chunk_rows", {
-        "label":   "DMA Chunk Rows",
+        "label":   "Spectrum Strip Rows",
         "choices": OrderedDict([
-            ("4",  "4 rows   (lighter per-strip load, more transactions)"),
-            ("8",  "8 rows   (default, good balance)"),
-            ("16", "16 rows  (fewer transactions, higher latency tolerance)"),
+            ("4",  "4 rows   (each strip takes less time, more strips)"),
+            ("8",  "8 rows   (default)"),
+            ("16", "16 rows  (fewer strips, each takes longer)"),
         ]),
         "default": "8",
     }),
@@ -155,8 +155,8 @@ SETTINGS = OrderedDict([
         "choices": OrderedDict([
             ("W25Q16",  "W25Q16   16 Mbit   (2 MB)"),
             ("W25Q32",  "W25Q32   32 Mbit   (4 MB)"),
-            ("W25Q64",  "W25Q64   64 Mbit   (8 MB)"),
-            ("W25Q128", "W25Q128  128 Mbit  (16 MB)  [CSDR default]"),
+            ("W25Q64",  "W25Q64   64 Mbit   (8 MB)   [test board]"),
+            ("W25Q128", "W25Q128  128 Mbit  (16 MB)  [production board]"),
             ("CUSTOM",  "Custom   (enter capacity in Mbit)"),
         ]),
         "default":      "W25Q128",
@@ -184,10 +184,10 @@ PRESETS = OrderedDict([
         "label": "Test board -- ST7796 landscape BGR, MEDIUM GPIO, 25 MHz crystal",
         "config": {
             "lcd_controller":  "ST7796", "lcd_color_order": "BGR",
-            "fmc_bus_width":   "8BIT",   "gpio_speed":      "MEDIUM",
+            "fmc_bus_width":   "16BIT",   "gpio_speed":      "MEDIUM",
             "board_type":      "TEST",   "dma_chunk_rows":  "8",
             "hse_source":      "CRYSTAL","hse_freq_hz":     "25000000",
-            "storage_type":    "W25Q_NOR", "w25q_model":    "W25Q128",
+            "storage_type":    "W25Q_NOR", "w25q_model":    "W25Q64",
             "encoder_type":    "EC11",    "touch_panel":     "NONE",
         },
     }),
@@ -195,7 +195,7 @@ PRESETS = OrderedDict([
         "label": "Production board -- ST7796 landscape BGR, VERY_HIGH GPIO",
         "config": {
             "lcd_controller":  "ST7796", "lcd_color_order": "BGR",
-            "fmc_bus_width":   "8BIT",   "gpio_speed":      "VERY_HIGH",
+            "fmc_bus_width":   "16BIT",   "gpio_speed":      "VERY_HIGH",
             "board_type":      "PRODUCTION", "dma_chunk_rows": "8",
             "hse_source":      "CRYSTAL","hse_freq_hz":     "24000000",
             "storage_type":    "W25Q_NOR", "w25q_model":    "W25Q128",
@@ -206,10 +206,10 @@ PRESETS = OrderedDict([
         "label": "Long FPC debug cable -- relaxed FMC timing",
         "config": {
             "lcd_controller":  "ST7796", "lcd_color_order": "BGR",
-            "fmc_bus_width":   "8BIT",   "gpio_speed":      "MEDIUM",
+            "fmc_bus_width":   "16BIT",   "gpio_speed":      "MEDIUM",
             "board_type":      "LONG_FPC", "dma_chunk_rows": "8",
             "hse_source":      "CRYSTAL","hse_freq_hz":     "25000000",
-            "storage_type":    "W25Q_NOR", "w25q_model":    "W25Q128",
+            "storage_type":    "W25Q_NOR", "w25q_model":    "W25Q64",
             "encoder_type":    "EC11",    "touch_panel":     "NONE",
         },
     }),
@@ -218,10 +218,10 @@ PRESETS = OrderedDict([
         "config": {
             "lcd_controller":  "ILI9488", "lcd_color_order": "BGR",
             "lcd_invert":      "OFF",
-            "fmc_bus_width":   "8BIT",   "gpio_speed":      "MEDIUM",
+            "fmc_bus_width":   "16BIT",   "gpio_speed":      "MEDIUM",
             "board_type":      "TEST",   "dma_chunk_rows":  "8",
             "hse_source":      "CRYSTAL","hse_freq_hz":     "25000000",
-            "storage_type":    "W25Q_NOR", "w25q_model":    "W25Q128",
+            "storage_type":    "W25Q_NOR", "w25q_model":    "W25Q64",
             "encoder_type":    "EC11",    "touch_panel":     "NONE",
         },
     }),
@@ -375,6 +375,7 @@ def compute_pll1(hse_hz):
     """Find integer PLLM/N/P giving SYSCLK = 480 MHz exactly.
 
     Returns dict(m, n, p, vco_in, vco_out, rge) or None.
+    VCO input 2-16 MHz: below 2 MHz the wide VCO used here is out of range.
     Prefers smallest p (=2) to keep VCO_out = 960 MHz so PLL1Q/R outputs
     remain unchanged from the original CubeMX values.
     """
@@ -382,7 +383,7 @@ def compute_pll1(hse_hz):
     hse_hz = int(hse_hz)
     for m in range(1, 64):
         vco_in = hse_hz / m
-        if not (1_000_000 <= vco_in <= 16_000_000):
+        if not (2_000_000 <= vco_in <= 16_000_000):
             continue
         for p in range(2, 129):
             vco_out = TARGET * p          # exact: VCO_out = SYSCLK * p
@@ -407,7 +408,8 @@ def compute_pll1(hse_hz):
 
 
 def compute_pll2(hse_hz):
-    """Find PLL2M/N/P minimising |SAI1 clock - 12.288 MHz|.
+    """Find PLL2M/N/P minimising |SAI1 clock - 12.288 MHz|, VCO input 2-16 MHz
+    as for PLL1.
 
     Returns dict(m, n, p, vco_in, vco_out, sai_hz, err_hz, rge) or None.
     """
@@ -417,7 +419,7 @@ def compute_pll2(hse_hz):
     best_err = float("inf")
     for m in range(1, 64):
         vco_in = hse_hz / m
-        if not (1_000_000 <= vco_in <= 16_000_000):
+        if not (2_000_000 <= vco_in <= 16_000_000):
             continue
         for p in range(2, 129):
             n_exact = TARGET * p / vco_in
@@ -523,12 +525,11 @@ def validate(cfg):
     width  = cfg["fmc_bus_width"]
 
     # ── FMC/LCD ──
-    if width == "16BIT":
+    if width == "8BIT":
         warnings.append(
-            "16-bit FMC requires DA8-DA15 (8 extra GPIO pins) routed on the PCB "
-            "and the LCD controller's MCU interface strapped for 16-bit mode "
-            "(ILI9488: IM[2:0]=010 for 16-bit, 011 for 8-bit). "
-            "Verify hardware before enabling. DMA pixel path falls back to CPU in 16-bit mode."
+            "CSDR boards connect the panel with 16 data lines; 8-bit is only for "
+            "early wiring with DB0-DB7. The panel must be strapped to match "
+            "(ILI9488: IM[2:0]=010 for 16-bit, 011 for 8-bit)."
         )
     color = "BGR" if "BGR" in orient else "RGB"
     expected = DEFAULT_COLOR_ORDER.get(ctrl, "BGR")
@@ -1100,7 +1101,7 @@ def apply_config(cfg):
           f"  DATA_SETUP={t['data_setup']}  BUS_TURN={t['bus_turn']}"
           f"  DATA_OFFSET=0x{r['fmc_data_addr_offset']:05X}")
     print(f"  GPIO    : {r['gpio_speed']}")
-    print(f"  DMA     : {r['dma_rows']} rows/strip")
+    print(f"  Spectrum: {r['dma_rows']} rows/strip")
     print(f"  Board   : {BOARD_LABEL[cfg['board_type']]}")
     print(f"  Encoder : {e['label']}  ({e['counts_step']} count/step,"
           f" {e['guard_ms']} ms guard)  HW_ENC_PROFILE = {e['profile_id']}")
@@ -1468,7 +1469,7 @@ def cmd_show():
     print(f"    FMC    : ADDR_SETUP={t['addr_setup']}  DATA_SETUP={t['data_setup']}"
           f"  BUS_TURN={t['bus_turn']}")
     print(f"    GPIO   : {r['gpio_speed']}")
-    print(f"    DMA    : {r['dma_rows']} rows/strip")
+    print(f"    Strip  : {r['dma_rows']} spectrum rows")
     print(f"    Encoder: {r['encoder']['label']}"
           f"  ({r['encoder']['counts_step']} count/step,"
           f" {r['encoder']['guard_ms']} ms guard)"

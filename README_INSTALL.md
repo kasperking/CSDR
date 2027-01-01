@@ -255,12 +255,7 @@ python tools/hw_config.py           # interactive wizard (lần đầu)
 python tools/hw_config.py --apply   # reuse saved state (sau regen)
 ```
 
-Hoặc apply một preset:
-
-```
-python tools/select_hw_profile.py hw_test_fmc     # bench/dev board
-python tools/select_hw_profile.py hw_prod_v1      # production board
-```
+Trong menu, mục **Load preset** nạp sẵn cấu hình cho từng bo: `hw_test_fmc` (bench/dev board), `hw_prod_v1` (production board).
 
 Xem **HARDWARE_PROFILES.md** để biết thêm chi tiết về các option và preset.
 
@@ -352,11 +347,9 @@ CSDR/
 │   └── App/
 │       └── usbd_cdc_if.c       ← USER CODE patches (Bước 4d)
 ├── tools/
-│   ├── hw_config.py            ← Hardware config wizard
-│   └── select_hw_profile.py    ← Apply named preset
+│   └── hw_config.py            ← Hardware config wizard, có preset
 ├── config/
-│   ├── hw_config_state.json    ← Saved hw_config selections
-│   └── hw_profiles/            ← Named preset .h files
+│   └── hw_config_state.json    ← Saved hw_config selections
 └── CSDR.ioc
 ```
 

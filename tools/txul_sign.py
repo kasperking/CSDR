@@ -133,7 +133,7 @@ def cmd_sign(a):
     print(f"license     : {out}  ({LIC_LEN} B)")
     print(f"device      : {fmt_uid(uid)}   seq {a.seq}")
     print(f"load with   : python tools/flash_tool.py <PORT> write "
-          f"0x{FLASH_ADDR_TX_LICENSE:06X} {out}")
+          f"0x{FLASH_ADDR_TX_LICENSE:06X} {out} --force")
 
 
 def cmd_verify(a):

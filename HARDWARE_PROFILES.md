@@ -30,19 +30,17 @@ Use this after a CubeMX regeneration or clean build.
 
 ---
 
-## Quick start — profile by name (scripting / CI)
+## Presets
 
-```
-python tools/select_hw_profile.py hw_test_fmc
-```
-
-Applies a named preset directly.  Available presets:
+**Load preset** in the menu fills in every option for one board.  All presets
+use the 16-bit panel bus.
 
 | Name | Description |
 |---|---|
-| `hw_test_fmc` | ST7796 landscape BGR, MEDIUM GPIO, test-board timing |
-| `hw_prod_v1` | ST7796 landscape BGR, VERY_HIGH GPIO, production timing |
-| `hw_long_fpc_debug` | ST7796 landscape BGR, MEDIUM GPIO, relaxed FMC timing |
+| `hw_test_fmc` | Test board: ST7796, MEDIUM GPIO, 25 MHz crystal, W25Q64 |
+| `hw_prod_v1` | Production board: ST7796, VERY_HIGH GPIO, 24 MHz, W25Q128 |
+| `hw_long_fpc_debug` | Test board on a long FPC: relaxed FMC timing |
+| `hw_ili9488` | Test board with an ILI9488 panel |
 
 ---
 
@@ -54,10 +52,10 @@ Applies a named preset directly.  Available presets:
 ========================================================
   1.  LCD Controller      : ST7796
   2.  LCD Color Order     : BGR
-  3.  FMC Bus Width       : 8-bit
+  3.  FMC Bus Width       : 16-bit
   4.  GPIO Speed          : MEDIUM
   5.  Board Type          : Test board
-  6.  DMA Chunk Rows      : 8
+  6.  Spectrum Strip Rows : 8
 
   Resolved:
     LCD    : 480 x 320  (HW_LCD_PANEL = 1)
@@ -82,13 +80,13 @@ named hardware profile, or choose **Generate** to write the header.
 | LCD Controller | ST7796, ILI9488 | Selects init sequence and MADCTL base (both 480×320 landscape) |
 | Color Inversion *(sub)* | OFF / ON | ILI9488 only — sends INVON for IPS modules (`HW_LCD_INVERT`) |
 | LCD Color Order | BGR / RGB | Sets the MADCTL BGR bit |
-| FMC Bus Width | 8-bit | Bus width (16-bit not yet supported) |
+| FMC Bus Width | 16-bit / 8-bit | Panel data lines. CSDR boards wire 16; 8-bit is only for early wiring with DB0-DB7 |
 | GPIO Speed | LOW / MEDIUM / HIGH / VERY_HIGH | FMC GPIO drive strength |
 | Board Type | Test / Production / Long FPC | FMC timing preset (AHB cycles) |
-| DMA Chunk Rows | 4 / 8 / 16 | Spectrum strip height for async DMA |
+| Spectrum Strip Rows | 4 / 8 / 16 | Rows of the spectrum drawn at a time (`HW_DMA_CHUNK_ROWS`; the CPU pushes the pixels) |
 | HSE Source | Crystal / TCXO / Bypass | Sets RCC_HSE_ON or RCC_HSE_BYPASS |
 | HSE Frequency | 24 / 25 / 26 MHz or custom | PLL input; determines SYSCLK and SAI1 |
-| Ext NVM Storage | None / I2C EEPROM / SPI EEPROM / W25Q NOR | Generates storage type flags and capability flags |
+| Ext NVM Storage | None / W25Q NOR | Generates storage type flags and capability flags |
 | W25Q Model *(sub)* | W25Q16/32/64/128 / Custom Mbit | Geometry defines; shown only when W25Q NOR selected |
 | Front-panel Encoder | EC11 / Optical 4 cnt/det / Optical 1 cnt/det | `HW_ENC_PROFILE` → counts per step + direction guard (`encoder_config.h`) |
 | Touch Panel | None / GT911 | `HW_HAS_TOUCH`: 0 = HP35006-D without CTP, `touch_gt911.c` compiled out (no I2C probes, no touch UI); 1 = HP35006-DCT GT911 on UI_PCB J3 (RST = PCA9555 P0.4, INT = P0.3) — tap/drag tuning + pinch zoom. Default None until touch is confirmed for production. |
@@ -131,7 +129,10 @@ The tool computes integer PLL1/PLL2 dividers from the chosen HSE frequency.
 |---|---|---|---|---|---|
 | 24 MHz (crystal) | 2/80/2 | 480 MHz | 5/64/25 | 12.2880 MHz | 0 Hz (exact) |
 | 25 MHz (default) | 5/192/2 | 480 MHz | 2/58/59 | 12.2881 MHz | 136 Hz |
-| 26 MHz (TCXO) | 13/480/2 | 480 MHz | 17/233/29 | 12.2880 MHz | 32 Hz |
+| 26 MHz (TCXO) | 13/480/2 | 480 MHz | 9/302/71 | 12.2879 MHz | 50 Hz |
+
+The PLL input (HSE / M) stays within 2-16 MHz: the wide VCO used here does not
+accept less.
 
 The algorithm keeps VCO_out = 960 MHz for all cases (PLLP = 2), so PLL1Q and
 PLL1R outputs are unchanged from their CubeMX defaults.
@@ -210,7 +211,7 @@ stm32h7xx_hal_msp.c  (user-code block) ← HW_FMC_GPIO_SPEED for GPIO speed
 ```
 
 `LCD_W` and `LCD_H` are defined directly in the generated header (always
-480×320); `lcd_panel_config.h` only falls back to them for profile headers.
+480×320).
 
 ### CubeMX regeneration
 
@@ -243,11 +244,9 @@ This re-patches all files and regenerates the header in one step.
 | Menu option | `HW_STORAGE_*` flag | Type ID | Notes |
 |---|---|---|---|
 | None | `HW_STORAGE_NONE = 1` | 0 | No NVM fitted; all capability flags = 0 |
-| I2C EEPROM | `HW_STORAGE_I2C_EE = 1` | 1 | AT24Cxx, M24xxx; `HAS_PERSISTENT` only |
-| SPI EEPROM | `HW_STORAGE_SPI_EE = 1` | 2 | M95xxx, CAT25xxx; `HAS_PERSISTENT` only |
-| W25Q NOR Flash | `HW_STORAGE_W25Q = 1` | 3 | W25Q16–W25Q128+; full capability flags |
+| W25Q NOR Flash | `HW_STORAGE_W25Q = 1` | 1 | W25Q16–W25Q128+; full capability flags |
 
-Future variants (type IDs 4–7) use the same flag pattern and are reserved as
+Future variants (next free type IDs) use the same flag pattern and are reserved as
 `HW_STORAGE_FRAM`, `HW_STORAGE_QSPI_NOR`, `HW_STORAGE_NAND`, `HW_STORAGE_SD`.
 
 ### W25Q model selection
@@ -258,8 +257,8 @@ Shown in the menu only when W25Q NOR Flash is selected.
 |---|---|---|
 | W25Q16 | 16 Mbit (2 MB) | Minimum for settings + small buffers |
 | W25Q32 | 32 Mbit (4 MB) | |
-| W25Q64 | 64 Mbit (8 MB) | Meets `HW_HAS_LARGE_NVM` threshold |
-| W25Q128 | 128 Mbit (16 MB) | **CSDR default** — fitted on current board |
+| W25Q64 | 64 Mbit (8 MB) | Fitted on the test board |
+| W25Q128 | 128 Mbit (16 MB) | Production board |
 | Custom | 1–16384 Mbit | Enter exact capacity in Mbit |
 
 All W25Q variants share the same SPI NOR geometry:
@@ -281,8 +280,6 @@ Firmware usage pattern:
 #if HW_STORAGE_W25Q
     /* W25Q driver active — Flash_Settings_t, sector layout, etc. */
     Flash_LoadSettings(&g_flash, &fs);
-#elif HW_STORAGE_I2C_EE || HW_STORAGE_SPI_EE
-    /* Small EEPROM — settings only, no large buffers */
 #else
     /* HW_STORAGE_NONE — use RAM-only defaults */
 #endif
@@ -328,7 +325,7 @@ The interactive tool rejects or warns on:
 
 | Condition | Severity |
 |---|---|
-| 16-bit FMC bus selected | Error — not implemented |
+| 8-bit FMC bus selected | Warning — CSDR boards wire 16 data lines |
 | HSE outside 1–50 MHz | Error — out of STM32H7 PLL input range |
 | No integer PLL1 solution for SYSCLK = 480 MHz | Error — try 24/25/26 MHz |
 | ILI9488 selected | Warning — init untested on CSDR HW; IM strap / 180° / inversion hints |
@@ -389,7 +386,7 @@ Add an entry to `PRESETS` in `tools/hw_config.py`:
         "lcd_controller":  "ILI9488",
         "lcd_color_order": "BGR",
         "lcd_invert":      "OFF",
-        "fmc_bus_width":   "8BIT",
+        "fmc_bus_width":   "16BIT",
         "gpio_speed":      "MEDIUM",
         "board_type":      "TEST",
         "dma_chunk_rows":  "8",
@@ -401,6 +398,4 @@ Add an entry to `PRESETS` in `tools/hw_config.py`:
 }),
 ```
 
-The preset is immediately available via **Load preset** in the interactive menu
-and via `select_hw_profile.py` if you also create a matching `.h` file in
-`config/hw_profiles/`.
+The preset is then available via **Load preset** in the interactive menu.

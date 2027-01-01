@@ -47,10 +47,14 @@ def request(ser, cmd, addr=0, payload=b"", dlen=None, timeout=0.3):
 def hello(ser):
     """dict(version, date, slots, proto), or None for firmware without these commands."""
     st, d = request(ser, HELLO)
-    if st != OK or d[0] < 1 or d[2] < _STATE.size:
+    if st != OK:
         return None
-    ver, date = d[3:].split(b"\0")[:2]
-    return dict(version=ver.decode(), date=date.decode(), slots=d[1], proto=d[0])
+    text = d[3:].split(b"\0")
+    if len(text) < 2:                       # the late answer to something else
+        raise NoReply
+    if d[0] < 1 or d[2] < _STATE.size:
+        return None
+    return dict(version=text[0].decode("latin1"), date=text[1].decode("latin1"), slots=d[1], proto=d[0])
 
 
 def state(ser):
@@ -58,6 +62,8 @@ def state(ser):
     if st != OK or len(d) < _STATE.size:
         raise NoReply
     s = dict(zip(_NAMES, _STATE.unpack(d[:_STATE.size])))
+    if s["mode"] >= len(_MODE):
+        raise NoReply
     f = s.pop("flags")
     for bit, name in enumerate("tx tune rit_on split iq track cw_rev menu ovl usb_off".split()):
         s[name] = bool(f >> bit & 1)
@@ -107,9 +113,11 @@ def menu_item(ser, slot):
     st, d = request(ser, MENU_INFO, slot)
     if st != OK:
         return None
+    text = [t.decode("latin1") for t in d[16:].split(b"\0")]
+    if len(text) < 2 or d[0] > T_TIME or len(text) < 2 + d[3]:
+        raise NoReply                       # the late answer to something else
     typ, parent, rank, n = struct.unpack_from("<BbBB", d)
     lo, hi, step = struct.unpack_from("<3i", d, 4)
-    text = [t.decode("latin1") for t in d[16:].split(b"\0")]
     return Item(slot, typ, parent, rank, lo, hi, step, text[0], text[1], tuple(text[2:2 + n]))
 
 
@@ -129,4 +137,6 @@ def menu_set(ser, slot, value):
     st, d = request(ser, MENU_SET, slot, struct.pack("<i", value), timeout=1.0)
     if st != OK:
         return None, ERRORS.get(st, f"error {st}")
+    if len(d) != 4:
+        raise NoReply
     return struct.unpack("<i", d)[0], ""

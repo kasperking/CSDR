@@ -14,6 +14,19 @@ HOLD_S = 1.2
 USB_ITEM = "USB"    # switching it off would cut the link this page uses
 
 
+def spin_box(lo, hi, step):
+    """A box that reports a typed number once, when it is complete."""
+    w = QSpinBox(minimum=lo, maximum=hi, singleStep=step)
+    w.setKeyboardTracking(False)
+    w.editingFinished.connect(lambda: w.lineEdit().setModified(False))
+    return w
+
+
+def typing(w):
+    """A number is half typed here: a value read from the radio must not replace it."""
+    return isinstance(w, QSpinBox) and w.hasFocus() and w.lineEdit().isModified()
+
+
 class NoWheel(QObject):
     """Scrolling the page must not change a setting under the mouse."""
 
@@ -81,9 +94,8 @@ class SettingsPage(QScrollArea):
             w.setToolTip("Click to set the radio's clock to the time of this PC")
             w.clicked.connect(lambda: self.changed.emit(it.slot, self._pc_time()))
         elif it.type == tp.T_INT:
-            w = QSpinBox(minimum=it.min, maximum=it.max, singleStep=max(1, it.step))
+            w = spin_box(it.min, it.max, max(1, it.step))
             w.setSuffix(f" {it.suffix}" if it.suffix else "")
-            w.setKeyboardTracking(False)
             w.valueChanged.connect(lambda v: self._edit(it.slot, v))
         else:
             w = QComboBox()
@@ -123,6 +135,8 @@ class SettingsPage(QScrollArea):
         w = self.widgets.get(it.slot)
         if w is None or it == self.items.get(it.slot):
             return
+        if typing(w):                       # comes again in a second
+            return
         self.items[it.slot] = it
         if isinstance(w, QLabel):
             w.setText(it.strings[0] if it.strings else "")
@@ -136,7 +150,7 @@ class SettingsPage(QScrollArea):
     def show_values(self, values):
         now = time.monotonic()
         for slot, w in self.widgets.items():
-            if slot not in values or self._held.get(slot, 0.0) > now:
+            if slot not in values or self._held.get(slot, 0.0) > now or typing(w):
                 continue
             v = values[slot]
             w.blockSignals(True)

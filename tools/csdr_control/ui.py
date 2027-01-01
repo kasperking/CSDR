@@ -13,7 +13,7 @@ from PySide6.QtGui import QColor, QDesktopServices, QFont, QImage, QPainter, QPa
 from PySide6.QtWidgets import (
     QApplication, QButtonGroup, QCheckBox, QComboBox, QFileDialog, QFormLayout, QGridLayout,
     QGroupBox, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QMainWindow, QMessageBox,
-    QPlainTextEdit, QProgressBar, QPushButton, QScrollArea, QSlider, QSpinBox, QTabWidget,
+    QPlainTextEdit, QProgressBar, QPushButton, QScrollArea, QSlider, QTabWidget,
     QVBoxLayout, QWidget)
 
 import backup
@@ -26,7 +26,7 @@ from link import Link, radio_ports
 from memories import MemoryPage
 from recorder import Recorder
 from rigserver import PORT as RIG_PORT, RigServer
-from settings import NoWheel, SettingsPage
+from settings import NoWheel, SettingsPage, spin_box, typing
 from speaker import Speaker, outputs
 from stream import RATE, Balance, Capture, spectrum
 
@@ -66,6 +66,7 @@ QProgressBar::chunk { background: #2e8b57; }
 QCheckBox::indicator { width: 12px; height: 12px; border: 1px solid #8a8f98; border-radius: 2px; background: #22252a; }
 QCheckBox::indicator:checked { background: #c77700; }
 """
+TEXT_MAX = 8000             # decoded characters kept
 
 
 def fmt_freq(hz):
@@ -590,9 +591,7 @@ class Window(QMainWindow):
         return s
 
     def _spin(self, lo, hi, step):
-        s = QSpinBox(minimum=lo, maximum=hi, singleStep=step)
-        s.setKeyboardTracking(False)
-        return s
+        return spin_box(lo, hi, step)
 
     def _combo(self, items):
         c = QComboBox()
@@ -783,6 +782,11 @@ class Window(QMainWindow):
             c = QTextCursor(self.decoded.document())    # the user's selection stays
             c.movePosition(QTextCursor.End)
             c.insertText(new)
+            n = self.decoded.document().characterCount() - TEXT_MAX
+            if n > 0:                                   # CW has no line breaks: one endless block
+                c.movePosition(QTextCursor.Start)
+                c.setPosition(n + TEXT_MAX // 4, QTextCursor.KeepAnchor)
+                c.removeSelectedText()
             if end:
                 bar.setValue(bar.maximum())
 
@@ -976,7 +980,7 @@ class Window(QMainWindow):
         for w in (self.vol, self.sql, self.bw, self.lo, self.shift, self.att, self.rfagc,
                   self.nr, self.nrl, self.nb, self.bc, self.rit, self.pwr):
             k = w.property("key")
-            if k in new and not self._mine(k):
+            if k in new and not self._mine(k) and not typing(w):
                 w.blockSignals(True)
                 w.setCurrentIndex(new[k]) if isinstance(w, QComboBox) else w.setValue(new[k])
                 w.blockSignals(False)
@@ -1295,6 +1299,7 @@ class Window(QMainWindow):
         path = r and QFileDialog.getSaveFileName(self, "Save", "flash.bin", "Binary (*.bin)")[0]
         if path:
             def run(t):
+                t.check_range(*r)
                 data = t.read(*r)
                 with open(path, "wb") as fh:
                     fh.write(data)
@@ -1310,6 +1315,7 @@ class Window(QMainWindow):
         r = self._range(len(data))
         if r and self._sure("Erase and write", *r):
             def run(t):
+                t.check_range(*r)
                 t.erase_range(r[0], r[1], verbose=False)
                 t.write_binary(r[0], data, verbose=False)
                 if t.read(*r) != data:
@@ -1320,7 +1326,10 @@ class Window(QMainWindow):
     def _flash_erase(self):
         r = self._range()
         if r and self._sure("Erase", *r):
-            self._job("Flash erase", r[1], lambda t: t.erase_range(*r, verbose=False))
+            def run(t):
+                t.check_range(*r)
+                t.erase_range(*r, verbose=False)
+            self._job("Flash erase", r[1], run)
 
     def closeEvent(self, e):
         if self.bar.isVisible() or self.page_srv.busy:
