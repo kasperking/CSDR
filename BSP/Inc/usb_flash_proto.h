@@ -50,6 +50,18 @@
  *  │                     command, once settings or calibration were       │
  *  │                     written, so they cannot overwrite them before.   │
  *  │                     ERR_BUSY while transmitting or saving            │
+ *  │  0x19 STATION     dlen 0 → call[12] grid[5], NUL-padded (empty = not │
+ *  │                     set); dlen 17 with both → sets and answers them  │
+ *  │  0x1A LOG_INFO    → u32 first, next (record numbers), capacity, lost;│
+ *  │                     u8 a record is still being written               │
+ *  │  0x1B LOG_READ    record number, dlen = count 1..4 → count x 64 B as │
+ *  │                     stored (LogRecord_t); damaged ones come as zeros │
+ *  │  0x1C LOG_CLEAR   addr = the "next" the PC has read up to, else      │
+ *  │                     ERR_VALUE: a contact made meanwhile is not lost  │
+ *  │  0x1D CLOCK       dlen 0 → u8 (bit 0 time set, bit 1 date set),      │
+ *  │                     i8 time zone h, u16 ms, u32 UTC seconds since    │
+ *  │                     1970 (time of day only while the date is not set)│
+ *  │                     dlen 6: u32 UTC seconds, u16 ms → sets both      │
  *  ├──────────────────────────────────────────────────────────────────────┤
  *  │ STATUS CODES                                                         │
  *  │  0x00 OK  0x01 ERR_FLASH  0x02 ERR_ADDR  0x03 ERR_LEN  0x04 ERR_CMD │
@@ -95,7 +107,13 @@ extern "C" {
 #define FP_CMD_DIAG             0x16U
 #define FP_CMD_TEXT             0x17U
 #define FP_CMD_RESTART          0x18U
-#define FP_TOOL_PROTO           3U      /* HELLO byte 0; 2 = has PTT, 3 = DIAG to RESTART */
+#define FP_CMD_STATION          0x19U
+#define FP_CMD_LOG_INFO         0x1AU
+#define FP_CMD_LOG_READ         0x1BU
+#define FP_CMD_LOG_CLEAR        0x1CU
+#define FP_CMD_CLOCK            0x1DU
+#define FP_TOOL_PROTO           4U      /* HELLO byte 0; 2 = has PTT, 3 = DIAG to RESTART,
+                                           4 = STATION to CLOCK */
 
 /* ── Status codes ───────────────────────────────────────────────────────── */
 #define FP_STATUS_OK            0x00U

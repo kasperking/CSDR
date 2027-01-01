@@ -23,6 +23,7 @@ from demod import Demod
 from diag import DiagPage
 from firmware import ServicePage
 from link import Link, radio_ports
+from logbook import LogPage
 from memories import MemoryPage
 from recorder import Recorder
 from rigserver import PORT as RIG_PORT, RigServer
@@ -340,6 +341,9 @@ class Window(QMainWindow):
         self.page_mem.wanted.connect(self._mem_store)
         self.page_mem.recall.connect(self._mem_recall)
         self.tabs.addTab(self.page_mem, "Memories")
+        self.page_log = LogPage(self.cfg)
+        self.page_log.job.connect(self._job)
+        self.tabs.addTab(self.page_log, "Logbook")
         self.tabs.addTab(self._logo_tab(), "Boot logo")
         self.page_srv = ServicePage(self.cfg)
         self.page_srv.may_update = self._may_update
@@ -723,6 +727,8 @@ class Window(QMainWindow):
     def _tab_changed(self, *_):
         w = self.tabs.currentWidget()
         self.link.watch_menu, self.link.watch_diag = w is self.page_set, w is self.page_diag
+        if w is self.page_log and self.online and not self.r.get("tx") and self.page_log.proto >= 4:
+            self.page_log.refresh()
 
     def _mem_store(self):
         if "freq" in self.r:
@@ -1018,6 +1024,7 @@ class Window(QMainWindow):
         if r.get("xs") != old_xs:
             self._stream_changed()
         if "proto" in new:
+            self.page_log.connected(new["proto"], self.link.version, list(self.page_set.items.values()))
             self.page_srv.can_restore = new["proto"] >= 3
             self.link.zero_diag = new["proto"] >= 3             # also tells which radio it is
             if new["proto"] < 3:
@@ -1029,7 +1036,9 @@ class Window(QMainWindow):
         self._marks()
 
     def _on_status(self, st, text):
-        self.online = st == "ok"
+        was, self.online = self.online, st == "ok"
+        if self.online and not was:         # also after a full-screen page, where contacts are made
+            self._tab_changed()
         self.lbl_status.setText(text)
         self.lbl_status.setStyleSheet("color:" + {"ok": "#63d08a", "busy": "#f2c14e"}.get(st, "#a8adb5"))
         for p in self.panels:
@@ -1040,6 +1049,7 @@ class Window(QMainWindow):
             self.cap.stop()
             self.page_srv.can_restore, self.page_srv.uid = False, ""
             self.page_diag.clear("Not connected")
+            self.page_log.clear("Not connected")
             self.decoded.hide()
             for k in ("xs", "lo", "pitch", "sl_hz", "cw_rev"):      # may be another firmware next
                 self.r.pop(k, None)
@@ -1165,6 +1175,8 @@ class Window(QMainWindow):
 
     def _on_job(self, name, result, err):
         self.bar.hide()
+        if self.page_log.on_job(name, result, err):
+            return
         if err:
             self._log(f"{name}: FAILED - {err}")
             QMessageBox.warning(self, name, err)

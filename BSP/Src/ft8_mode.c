@@ -776,7 +776,7 @@ int32_t FT8_GetCycleMs(void)
 
 #define FT8M_TX_NN        79U
 #define FT8M_TX_SPSYM     7680U           /* 48 kHz × 0.16 s                 */
-#define FT8M_TX_F0_HZ     1500.0f         /* audio offset of tone 0          */
+#define FT8M_TX_F0_HZ     ((float)FT8_TX_F0_HZ)   /* audio offset of tone 0  */
 #define FT8M_TX_START_MS  500             /* nominal in-slot signal start    */
 #define FT8M_TX_RAMP      960             /* 20 ms raised-cosine level ramp  */
 #define FT8M_TX_PULSE_RES 128             /* LUT entries per symbol          */

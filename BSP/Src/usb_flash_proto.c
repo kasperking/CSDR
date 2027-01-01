@@ -8,6 +8,9 @@
 #include "menu.h"
 #include "csdr_app.h"
 #include "build_info.h"
+#include "logbook.h"
+#include "rtc_clock.h"
+#include "gps_nmea.h"
 #include <string.h>
 
 /* ── CDC transmit helpers (avoid cross-directory includes) ──────────────── */
@@ -186,6 +189,81 @@ static void exec_tool(uint8_t cmd, uint32_t slot, uint16_t dlen)
     case FP_CMD_RESTART:
         build_resp(CSDR_RemoteRestart() ? FP_STATUS_OK : FP_STATUS_ERR_BUSY, NULL, 0U);
         break;
+
+    case FP_CMD_STATION: {
+        enum { CALL = sizeof(g_sdr.ft8_call), GRID = sizeof(g_sdr.ft8_grid) };
+        if (dlen != 0U) {
+            if (dlen != CALL + GRID) { build_resp(FP_STATUS_ERR_LEN, NULL, 0U); break; }
+            s_data[CALL - 1U] = s_data[CALL + GRID - 1U] = 0U;
+            if (!CSDR_SetStation((const char *)s_data, (const char *)&s_data[CALL])) {
+                build_resp(FP_STATUS_ERR_VALUE, NULL, 0U);
+                break;
+            }
+        }
+        memcpy(out, g_sdr.ft8_call, CALL);
+        memcpy(&out[CALL], g_sdr.ft8_grid, GRID);
+        build_resp(FP_STATUS_OK, NULL, CALL + GRID);
+        break;
+    }
+
+    case FP_CMD_LOG_INFO: {
+        uint32_t v[4];
+        LogBook_Range(&v[0], &v[1]);
+        v[2] = LogBook_Capacity();
+        v[3] = LogBook_Lost();
+        memcpy(out, v, sizeof(v));
+        out[sizeof(v)] = LogBook_Busy() ? 1U : 0U;
+        build_resp(FP_STATUS_OK, NULL, (uint16_t)(sizeof(v) + 1U));
+        break;
+    }
+
+    case FP_CMD_LOG_READ:
+        if (dlen == 0U || dlen > FP_MAX_DATA_LEN / sizeof(LogRecord_t)) {
+            build_resp(FP_STATUS_ERR_LEN, NULL, 0U);
+            break;
+        }
+        for (uint16_t i = 0U; i < dlen; i++) {
+            LogRecord_t r;
+            if (!LogBook_Read(slot + i, &r)) memset(&r, 0, sizeof(r));
+            memcpy(&out[i * sizeof(r)], &r, sizeof(r));
+        }
+        build_resp(FP_STATUS_OK, NULL, (uint16_t)(dlen * sizeof(LogRecord_t)));
+        break;
+
+    case FP_CMD_LOG_CLEAR: {
+        uint32_t first, next;
+        LogBook_Range(&first, &next);
+        if (LogBook_Busy())                  { build_resp(FP_STATUS_ERR_BUSY, NULL, 0U); break; }
+        if ((next & 0xFFFFFFU) != slot)      { build_resp(FP_STATUS_ERR_VALUE, NULL, 0U); break; }
+        build_resp((next == first || LogBook_Clear()) ? FP_STATUS_OK : FP_STATUS_ERR_FLASH, NULL, 0U);
+        break;
+    }
+
+    case FP_CMD_CLOCK: {
+        uint32_t t;
+        uint16_t ms;
+        if (dlen != 0U) {
+            if (dlen != 6U) { build_resp(FP_STATUS_ERR_LEN, NULL, 0U); break; }
+            memcpy(&t, s_data, 4U);
+            memcpy(&ms, &s_data[4], 2U);
+            if (t < LOGBOOK_NO_DATE_S || ms > 999U) { build_resp(FP_STATUS_ERR_VALUE, NULL, 0U); break; }
+            uint32_t local = (uint32_t)((int32_t)t + GPS_NMEA_GetUtcOffset() * 3600);
+            RTC_Clock_SetDateTime((int32_t)(local / 86400U), (int32_t)((local % 86400U) * 1000U + ms));
+            /* answers what was set: the RTC takes a moment to add the fraction */
+        } else {
+            do {                              /* the ms belong to this second */
+                t  = LogBook_Now();
+                int32_t d = RTC_Clock_GetMsOfDay();
+                ms = (uint16_t)((d < 0) ? 0 : d % 1000);
+            } while (t != LogBook_Now());
+        }
+        out[0] = (uint8_t)((RTC_Clock_IsSet() ? 1U : 0U) | (RTC_Clock_DateIsSet() ? 2U : 0U));
+        out[1] = (uint8_t)GPS_NMEA_GetUtcOffset();
+        memcpy(&out[2], &ms, 2U);
+        memcpy(&out[4], &t, 4U);
+        build_resp(FP_STATUS_OK, NULL, 8U);
+        break;
+    }
 
     default:
         build_resp(FP_STATUS_ERR_CMD, NULL, 0U);
@@ -399,7 +477,8 @@ void FlashProto_Receive(const uint8_t *data, uint16_t len)
                 s_data_cnt  = 0U;
 
                 /* These carry a payload; everything else is header-only. */
-                if ((cmd == FP_CMD_WRITE || cmd == FP_CMD_WRITE_SR1 || cmd == FP_CMD_MENU_SET)
+                if ((cmd == FP_CMD_WRITE || cmd == FP_CMD_WRITE_SR1 || cmd == FP_CMD_MENU_SET
+                     || cmd == FP_CMD_STATION || cmd == FP_CMD_CLOCK)
                     && s_data_len > 0U) {
                     if (s_data_len > FP_MAX_DATA_LEN) {
                         reset_assembler(); /* reject oversized write */
@@ -435,7 +514,7 @@ void FlashProto_Process(void)
     }
 
     bool flash = s_hdr[1] < FP_CMD_HELLO;
-    if ((HAL_GetTick() - s_pend_ms) > (flash ? FP_FLASH_AGE_MS : FP_TOOL_AGE_MS)) {
+    if ((HAL_GetTick() - s_pend_ms) > ((flash || s_hdr[1] == FP_CMD_LOG_READ) ? FP_FLASH_AGE_MS : FP_TOOL_AGE_MS)) {
         dbg_fp_tx_drop++;
         reset_assembler();
         return;
@@ -443,7 +522,7 @@ void FlashProto_Process(void)
 
     /* An async settings save owns the chip (erase/program in flight) —
      * defer a flash command until it completes; the frame stays PENDING. */
-    if (flash && Flash_SaveBusy()) {
+    if ((flash || s_hdr[1] == FP_CMD_LOG_READ) && Flash_SaveBusy()) {
         return;
     }
 

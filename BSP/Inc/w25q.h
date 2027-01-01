@@ -18,6 +18,7 @@
   *   0x060000-0x063FFF  FFT twiddle 16KB
   *   0x064000-0x067FFF  FFT bitrev  16KB
   *   0x068000-0x06BFFF  TX unlock log, ATU mem, SWR cal, TX license (4KB each)
+  *   0x080000-0x0BFFFF  FT8 logbook 256KB (logbook.c)
   *
   *  Hỗ trợ: Read, Page Program, Sector/Block/Chip Erase
   ******************************************************************************
@@ -90,7 +91,9 @@ extern "C" {
  *  0x058000–0x05FFFF  Font data  32KB  zone
  *  0x060000–0x067FFF  unused (FFT tables until 2027-01, now compiled in only)
  *  0x068000–0x06BFFF  TX unlock log / ATU mem / SWR cal / TX license (4KB each)
- *  0x06C000–0xFFFFFF  free (15.6 MB on W25Q128)
+ *  0x06C000–0x07FFFF  free
+ *  0x080000–0x0BFFFF  FT8 logbook 256KB (64 sectors used in turn, logbook.c)
+ *  0x0C0000–          free up to the end of the chip
  *  Keep tools/flash_tool.py FLASH_REGIONS in step with this map.     */
 #define FLASH_ADDR_SETTINGS      0x000000UL   /* 16KB: system settings, 4 slots of 4KB in turn */
 #define FLASH_ADDR_BAND_CAL      0x004000UL   /* 16KB: band / SI5351 cal */
@@ -112,7 +115,9 @@ extern "C" {
 #define FLASH_ADDR_TX_LICENSE    0x06B000UL   /* 4KB: signed TX-unlock license (96 B,
                                                * written by the PC tool over USB;
                                                * Ed25519-verified by tx_unlock.c). */
-/* 0x06C000 and beyond: free (15.6 MB remaining on W25Q128) */
+#define FLASH_ADDR_LOG           0x080000UL   /* FT8 logbook, FLASH_LOG_SECTORS x 4KB */
+#define FLASH_LOG_SECTORS        64U
+/* 0x0C0000 and beyond: free */
 
 /* Timeouts */
 #define W25Q_TIMEOUT_SECTOR_MS   400U
@@ -426,6 +431,7 @@ HAL_StatusTypeDef W25Q_Write(W25Q_Handle_t *dev, uint32_t addr,
                               const uint8_t *buf, uint32_t len);
 HAL_StatusTypeDef W25Q_WaitBusy(W25Q_Handle_t *dev, uint32_t timeout_ms);
 HAL_StatusTypeDef W25Q_ReadSR1(W25Q_Handle_t *dev, uint8_t *sr);
+uint32_t W25Q_Crc32(const uint8_t *data, uint32_t len);   /* as zlib's crc32 */
 HAL_StatusTypeDef W25Q_WriteSR1(W25Q_Handle_t *dev, uint8_t new_sr);
 
 /* Settings API */
@@ -463,6 +469,11 @@ HAL_StatusTypeDef Flash_SaveSettingsAsync(W25Q_Handle_t *dev,
 /* TX unlock record (tx_unlock.c), written in the background like the others. */
 #define FLASH_TX_UNLOCK_SIZE  36U
 HAL_StatusTypeDef Flash_SaveTxUnlock(W25Q_Handle_t *dev, const void *rec, uint32_t size);
+/* One logbook record (logbook.c), written to addr inside the log area; erase:
+ * its sector first.  One at a time: not while Flash_LogBusy(). */
+#define FLASH_LOG_REC_SIZE    64U
+HAL_StatusTypeDef Flash_LogWrite(W25Q_Handle_t *dev, uint32_t addr, const void *rec, bool erase);
+bool Flash_LogBusy(void);
 void Flash_SaveTick(W25Q_Handle_t *dev);
 void Flash_SaveFlush(W25Q_Handle_t *dev);
 bool Flash_SaveBusy(void);

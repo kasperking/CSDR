@@ -8,7 +8,8 @@
   *  fully alive: every loop iteration pumps CSDR_ProcessAudioPending(),
   *  ticks FT8_Poll() and refreshes the watchdog.  Shows a WSJT-X-style
   *  scrolling decode list (UTC time, SNR, DT, freq, message) that persists
-  *  across app sessions.  Exit with MENU or F4.
+  *  across app sessions.  Exit with MENU or F4.  A finished contact goes into
+  *  the logbook (logbook.h); F3 shows it.
   *
   *  Caller contract (see csdr_app.c ACTION dispatch):
   *   - mode must already be DIGU/USB (launcher forces DIGU),
@@ -28,6 +29,10 @@ extern "C" {
 #endif
 
 void FT8_App_Run(void);
+
+/* The same editor as F1 in the app, as a page of its own (System → Callsign &
+ * Grid).  Any mode; the decoder stays off. */
+void FT8_App_Station(void);
 
 #ifdef __cplusplus
 }

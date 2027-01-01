@@ -1,11 +1,13 @@
 """PC tool commands of the radio (0xFF frames, see BSP/Inc/usb_flash_proto.h)."""
 import struct
+import zlib
 from collections import namedtuple
 
 HELLO, STATE, MENU_INFO, MENU_VALUES, MENU_SET, PTT = 0x10, 0x11, 0x12, 0x13, 0x14, 0x15
 DIAG, TEXT, RESTART = 0x16, 0x17, 0x18
+STATION, LOG_INFO, LOG_READ, LOG_CLEAR, CLOCK = 0x19, 0x1A, 0x1B, 0x1C, 0x1D
 PTT_OFF, PTT_ON, PTT_KEEP = 0, 1, 2     # the radio drops PTT 1 s after the last ON or KEEP
-OK, ERR_CMD = 0, 4
+OK, ERR_CMD, ERR_BUSY, ERR_VALUE = 0, 4, 5, 6
 ERRORS = {2: "no such setting", 5: "not now: the radio transmits or its menu is open",
           6: "value not accepted"}
 VALUES_MAX = 60
@@ -21,6 +23,11 @@ _NAMES = ("freq other lo bw sl_hz fwd_mw marker rit shift dbm10 pitch swr_x100 s
 _MODE = (5, 4, 2, 1, 3, 6, 9)
 NONE16 = -32768
 
+# LogRecord_t (logbook.h)
+_LOG = struct.Struct("<6I12s4s12s4sbbBBI")
+LOG_MAGIC, LOG_MAX = 0x31474F4C, 4      # records in one answer
+
+Contact = namedtuple("Contact", "seq t_on t_off hz call grid my_call my_grid sent rcvd kind")
 Item = namedtuple("Item", "slot type parent rank min max step label suffix strings")
 
 
@@ -107,6 +114,63 @@ def text(ser):
 def restart(ser):
     """Restart without saving; False = not now."""
     return request(ser, RESTART)[0] == OK
+
+
+def _cstr(b):
+    return b.split(b"\0")[0].decode("latin1")
+
+
+def station(ser, call=None, grid=""):
+    """(callsign, grid) in the radio, after setting them if given; None = not accepted."""
+    st, d = request(ser, STATION, 0, b"" if call is None
+                    else call.encode("latin1").ljust(12, b"\0") + grid.encode("latin1").ljust(5, b"\0"))
+    if st == ERR_VALUE:
+        return None
+    if st != OK or len(d) != 17:
+        raise NoReply
+    return _cstr(d[:12]), _cstr(d[12:])
+
+
+def log_info(ser):
+    st, d = request(ser, LOG_INFO)
+    if st != OK or len(d) != 17:
+        raise NoReply
+    return dict(zip(("first", "next", "capacity", "lost", "busy"), struct.unpack("<4IB", d)))
+
+
+def log_read(ser, seq, count):
+    """One Contact for each record, None where it is damaged."""
+    st, d = request(ser, LOG_READ, seq, dlen=count, timeout=2.0)
+    if st != OK or len(d) != count * _LOG.size:
+        raise NoReply
+    out = []
+    for i in range(count):
+        b = d[i * _LOG.size:(i + 1) * _LOG.size]
+        v = _LOG.unpack(b)
+        good = v[0] == LOG_MAGIC and v[1] == seq + i and v[-1] == zlib.crc32(b[:-4])
+        out.append(Contact(v[1], v[3], v[4], v[5], *map(_cstr, v[6:10]), v[10], v[11], v[12]) if good else None)
+    return out
+
+
+def log_clear(ser, end):
+    """end: the "next" read before; False = there are newer records, nothing cleared."""
+    st, _ = request(ser, LOG_CLEAR, end & 0xFFFFFF)
+    if st not in (OK, ERR_VALUE, ERR_BUSY):
+        raise NoReply
+    return st == OK
+
+
+def clock(ser, utc=None):
+    """(bit 0 time set, bit 1 date set; time zone h; UTC seconds), after setting utc if given."""
+    p = b""
+    if utc is not None:
+        ms = round(utc * 1000)
+        p = struct.pack("<IH", ms // 1000, ms % 1000)
+    st, d = request(ser, CLOCK, 0, p)
+    if st != OK or len(d) != 8:
+        raise NoReply
+    flags, zone, ms, t = struct.unpack("<BbHI", d)
+    return flags, zone, t + ms / 1000
 
 
 def menu_item(ser, slot):

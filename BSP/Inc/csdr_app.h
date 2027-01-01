@@ -257,6 +257,10 @@ bool CSDR_IsSpeakerAuto(void);
 void CSDR_SetBacklight(uint8_t pct);
 uint8_t CSDR_GetBacklight(void);
 
+/* Callsign and 4-character grid for FT8.  Checked; "" clears one.  Saves the
+ * settings.  false = not accepted, nothing changed. */
+bool CSDR_SetStation(const char *call, const char *grid);
+
 /* Immediate TX/RX transition for full-screen apps (ft8_app beacon).
  * Call ONLY from CSDR_Loop-equivalent context — runs the full apply chain
  * (relays, codec, SI5351, PA_Protect OnTxStart/Stop). */

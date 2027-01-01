@@ -301,7 +301,9 @@ Firmware usage pattern:
 0x008000 .. 0x052FFF  300 KB   Boot logo (480×320 RGB565; blank = built-in splash)
 0x058000 .. 0x067FFF   64 KB   Unused (fonts and FFT tables are compiled in)
 0x068000 .. 0x06BFFF   16 KB   TX unlock log, ATU memory, SWR cal, TX license
-0x06C000 onwards               Free
+0x06C000 .. 0x07FFFF   80 KB   Free
+0x080000 .. 0x0BFFFF  256 KB   FT8 logbook
+0x0C0000 onwards               Free
 (authoritative map: BSP/Inc/w25q.h)
 ```
 

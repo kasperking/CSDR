@@ -8,6 +8,7 @@
 #include "menu.h"
 #include "sdr_ui.h"
 #include "gps_nmea.h"
+#include "rtc_clock.h"
 #include "atu.h"
 #include "fsdr_analog.h"
 #include "build_info.h"
@@ -76,6 +77,7 @@ static int32_t _spk_val;   /* mirrors CSDR_IsSpeakerAuto(), same scheme */
 static int32_t _bl_val, _usb_val, _iq_stream_val, _tx_src_val;
 static int32_t _clk_val;   /* seconds 0-86399, decomposed to HH:MM:SS for display */
 static int32_t s_clk_ofs;  /* what the edit adds to the running clock, seconds   */
+static int32_t _year_val, _month_val, _day_val;    /* of the running clock */
 static int32_t _utcofs_val; /* Time Zone: RTC = UTC + offset (giờ, -12..+14) */
 
 /* Misc */
@@ -141,6 +143,23 @@ static void edit_done(Menu_Handle_t *m)
 static void apply_backlight(void)
 {
   CSDR_SetBacklight((uint8_t)_bl_val);
+}
+
+static void date_load(void)
+{
+  int32_t day;
+  (void)RTC_Clock_Read(&day);
+  RTC_Clock_DateFromDay(day, &_year_val, &_month_val, &_day_val);
+}
+
+/* Any of the three: 31 in a shorter month becomes its last day */
+static void apply_date(void)
+{
+  int32_t y = _year_val + _month_val / 12, m = _month_val % 12 + 1;      /* next month */
+  int32_t len = RTC_Clock_DayFromDate(y, m, 1) - RTC_Clock_DayFromDate(_year_val, _month_val, 1);
+  if (_day_val > len) _day_val = len;
+  RTC_Clock_SetDate(RTC_Clock_DayFromDate(_year_val, _month_val, _day_val));
+  date_load();
 }
 
 static void apply_utcofs(void)
@@ -215,13 +234,13 @@ static const uint8_t s_view_order[] = {
   /* RTTY */
   18, 60, 64,                             /* Decode Baud Shift */
   /* System: everyday → hardware → calibration → info → destructive last */
-  55, 45, 79, 46, 47, 76, 48, 49, 50, 67, 51, /* Clock Backlight Speaker USB USBStream Fan ExtPA ATU Calibration About FactoryReset */
+  83, 55, 45, 79, 46, 47, 76, 48, 49, 50, 67, 51, /* Callsign Clock Backlight Speaker USB USBStream Fan ExtPA ATU Calibration About FactoryReset */
   /* System → External PA */
   34, 57, 58, 59, 75,                     /* Enable KeyDelay DriveMax ALCInput ALCRange */
   /* System → ATU */
   52, 70, 71, 72, 73,
   /* System → Clock */
-  61, 62,
+  61, 80, 81, 82, 62,                     /* SetTime Year Month Day TimeZone */
   /* System → About */
   68, 69, 77, 74,                         /* Version BuildDate MCUTemp Terms */
 };
@@ -502,6 +521,12 @@ void Menu_Init(Menu_Handle_t *m)
   /* ── Clock sub-group (parent = 55) ──────────────────────── */
   m->items[61] = (MenuItem_t){ "Set Time",  MENU_TYPE_TIME, 0,86399,1,&_clk_val,   NULL,0U,NULL,        NULL,55 };
   m->items[62] = (MenuItem_t){ "Time Zone", MENU_TYPE_INT,  -12,14,1, &_utcofs_val,NULL,0U,apply_utcofs,"h", 55 };
+  m->items[80] = (MenuItem_t){ "Year",      MENU_TYPE_INT,  2026,2099,1,&_year_val, NULL,0U,apply_date,  NULL,55 };
+  m->items[81] = (MenuItem_t){ "Month",     MENU_TYPE_INT,  1,12,1,   &_month_val, NULL,0U,apply_date,  NULL,55 };
+  m->items[82] = (MenuItem_t){ "Day",       MENU_TYPE_INT,  1,31,1,   &_day_val,   NULL,0U,apply_date,  NULL,55 };
+
+  /* Full-screen page, dispatched by label in csdr_handle_keys */
+  m->items[83] = (MenuItem_t){ "Callsign & Grid",MENU_TYPE_ACTION,0,0,0,NULL,NULL,0U,NULL,NULL,5 };
 
   /* ── About sub-group (parent = 67) ──────────────────────── */
   m->items[68] = (MenuItem_t){ "Version",    MENU_TYPE_INFO,  0,0,0, NULL,about_ver_strs, 1U,NULL,NULL,67 };
@@ -550,6 +575,7 @@ static void menu_load_direct(void)
 {
   s_clk_ofs   = 0;
   clock_load();
+  date_load();
   _bl_val     = (int32_t)CSDR_GetBacklight();
   _utcofs_val = GPS_NMEA_GetUtcOffset();
   menu_load_atu();

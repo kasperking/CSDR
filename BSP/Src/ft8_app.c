@@ -5,9 +5,10 @@
   * @brief   Full-screen FT8 monitor + beacon app (see ft8_app.h)
   *
   *  Keys (list view):  F1 station setup · F2 arm/disarm CQ beacon ·
-  *                     MENU/F4 exit.
+  *                     F3 logbook · MENU/F4 exit.
   *  Keys (editor):     encoder = change char · ENC push = next position ·
-  *                     F1 save · F4 cancel.
+  *                     F2 = position before · F1 save · MENU/F4 cancel.
+  *  Keys (logbook):    encoder = scroll · F3/MENU/F4 back.
   *
   *  Beacon: transmits "CQ <call> <grid>" on every other 15 s slot (RX slots
   *  in between decode replies).  TX runs through CSDR_RequestTX → the full
@@ -29,9 +30,12 @@
 #include "pa_protect.h"
 #include "pa_overcurrent.h"
 #include "fsdr_analog.h"
+#include "logbook.h"
+#include "rtc_clock.h"
 
 #include <string.h>
 #include <stdio.h>
+#include <stdlib.h>
 
 /* ── Layout ───────────────────────────────────────────────────────────────
  * Header (22 px) / decode list (18 px per row) / footer (20 px); text is
@@ -62,13 +66,14 @@ static uint16_t   s_hist_wr;    /* ring write index                         */
 static uint32_t   s_total_dec;  /* lifetime decode counter (footer)         */
 
 /* ── App state ───────────────────────────────────────────────────────────── */
-typedef enum { APP_VIEW_LIST = 0, APP_VIEW_EDIT } app_view_t;
+typedef enum { APP_VIEW_LIST = 0, APP_VIEW_EDIT, APP_VIEW_LOG } app_view_t;
 
 #define EDIT_CALL_LEN 11U
 #define EDIT_GRID_LEN 4U
 #define EDIT_LEN      (EDIT_CALL_LEN + EDIT_GRID_LEN)
 
 static app_view_t s_view;
+static bool       s_station_page;         /* FT8_App_Station: only the editor */
 static char       s_edit[EDIT_LEN + 1U];  /* positions 0-10 call, 11-14 grid */
 static uint8_t    s_cursor;
 static bool       s_beacon_arm;
@@ -111,6 +116,21 @@ static int8_t  s_qso_rpt;            /* their signal SNR as measured by us  */
 static char    s_qso_peer[14];
 static char    s_qso_msg[40];
 
+/* ── Log entry of the running QSO ─────────────────────────────────────────
+ * Filled in as the messages come and written when the QSO is complete, with
+ * both reports known.  Calling the same station again within APP_LOG_SAME_S on
+ * the same frequency goes on with it: a repeated R-report is not a new contact. */
+#define APP_LOG_SAME_S 600U
+static LogRecord_t s_log;
+static bool        s_log_sent, s_log_rcvd;    /* reports known                */
+static bool        s_log_done;                /* already in the logbook       */
+static uint32_t    s_log_lost;                /* LogBook_Lost() when last seen */
+static uint32_t    s_log_tick;                /* last message of this QSO     */
+
+/* Logbook view: entry on the first row, 0 = newest; drawn up to record s_log_next */
+static uint32_t    s_log_top, s_log_next;
+static bool        s_log_redraw;
+
 static const char s_charset[] = " 0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ/";
 #define CHARSET_LEN (sizeof(s_charset) - 1U)
 
@@ -148,7 +168,9 @@ static void app_draw_header(const FT8_Status_t *st)
   uint32_t f = g_sdr.freq_hz;
   uint16_t bg = s_tx_active ? APP_TX_BG : APP_HDR_BG;
   uint16_t fg = s_tx_active ? 0xFFFFU : APP_HDR_FG;
-  if (!st->init_ok) {
+  if (s_station_page) {
+    snprintf(line, sizeof(line), "CALLSIGN & GRID");
+  } else if (!st->init_ok) {
     snprintf(line, sizeof(line), "FT8 INIT FAIL (fft mem)");
   } else {
     char tag[20] = "";
@@ -178,13 +200,19 @@ static void app_draw_footer(const FT8_Status_t *st)
   /* Wrap-safe remaining-time check (signed difference), not a raw compare */
   if (s_notice[0] != '\0' && (int32_t)(s_notice_until - HAL_GetTick()) > 0) {
     snprintf(line, sizeof(line), "%s", s_notice);
+  } else if (s_view == APP_VIEW_EDIT) {
+    line[0] = '\0';
+  } else if (s_view == APP_VIEW_LOG) {
+    uint32_t first, next;
+    LogBook_Range(&first, &next);
+    snprintf(line, sizeof(line), "%lu CONTACTS  ENC:SCROLL  F3:BACK", (unsigned long)(next - first));
   } else {
     /* Diagnostic chain readout: blk → tap+STFT · cand/top → Costas sync ·
      * dec → LDPC+CRC · dt → slot-phase correction */
     int dt = (int)st->dt_offset_ms;
     int dta = (dt < 0) ? -dt : dt;
-    /* 39-column budget (old 12-px font; 47 fit now): blk/top dropped, cand kept short */
-    snprintf(line, sizeof(line), "F1:CALL F2:CQ c%u d%u/%lu dt%c%d.%02u",
+    /* 47 columns: blk/top dropped, cand kept short */
+    snprintf(line, sizeof(line), "F1:CALL F2:CQ F3:LOG c%u d%u/%lu dt%c%d.%02u",
              (unsigned)st->num_cand,
              (unsigned)st->num_dec, (unsigned long)s_total_dec,
              (dt < 0) ? '-' : '+', dta / 1000, (unsigned)((dta % 1000) / 10));
@@ -299,6 +327,85 @@ static uint8_t app_split(const char *text, char tok[3][14])
   return n;
 }
 
+/* ── Logbook ─────────────────────────────────────────────────────────────── */
+static void app_log_begin(const char *peer)
+{
+  uint32_t hz  = CSDR_TxCarrierHz() + FT8_TX_F0_HZ;
+  uint32_t now = HAL_GetTick();
+  bool same = strncmp(s_log.call, peer, sizeof(s_log.call)) == 0 && s_log.freq_hz == hz
+           && (now - s_log_tick) < APP_LOG_SAME_S * 1000U;
+  s_log_tick = now;
+  if (same) return;
+  memset(&s_log, 0, sizeof(s_log));
+  memcpy(s_log.call, peer, strnlen(peer, sizeof(s_log.call)));
+  s_log.freq_hz = hz;
+  s_log.t_on    = LogBook_Now();
+  s_log_sent = s_log_rcvd = s_log_done = false;
+}
+
+/* The sender's grid, if the message ends with one ("RR73" looks like one) */
+static void app_log_grid(const char *text)
+{
+  const char *last = strrchr(text, ' ');
+  if (last != NULL && FT8_GridOk(last + 1) && strcmp(last + 1, "RR73") != 0)
+    memcpy(s_log.grid, last + 1, sizeof(s_log.grid));
+}
+
+static void app_log_finish(void)
+{
+  if (s_log_done) { app_notice("QSO COMPLETE"); return; }
+  if (!s_log_sent || !s_log_rcvd) { app_notice("QSO COMPLETE, NO REPORT: NOT LOGGED"); return; }
+  s_log.t_off = LogBook_Now();
+  memcpy(s_log.my_call, g_sdr.ft8_call, sizeof(s_log.my_call));
+  memcpy(s_log.my_grid, g_sdr.ft8_grid, sizeof(s_log.my_grid));
+  if (!LogBook_Add(&s_log)) { app_notice("QSO COMPLETE, LOG WRITE FAILED"); return; }
+  s_log_done = true;
+  app_notice(RTC_Clock_DateIsSet() ? "QSO COMPLETE, LOGGED" : "QSO COMPLETE, LOGGED WITHOUT DATE");
+}
+
+static void app_log_draw(void)
+{
+  uint32_t first, next;
+  LogBook_Range(&first, &next);
+  uint32_t n = next - first;
+  s_log_next   = next;
+  s_log_redraw = false;
+  uint32_t max = (n > APP_DATA_ROWS) ? (n - APP_DATA_ROWS) : 0U;
+  if (s_log_top > max) s_log_top = max;
+
+  app_row_render(APP_LIST_Y, "DATE       UTC  CALL        GRID SNT RCV MHz", APP_HDR_FG, APP_BG);
+  for (uint32_t r = 0U; r < APP_DATA_ROWS; r++) {
+    char     line[64] = "";
+    uint16_t fg = APP_TXT;
+    if (s_log_top + r < n) {
+      LogRecord_t e;
+      uint32_t seq = next - 1U - s_log_top - r;
+      if (LogBook_Read(seq, &e)) {
+        char     date[12] = "----------";
+        uint32_t sod = e.t_on % 86400U;
+        if (e.t_on >= LOGBOOK_NO_DATE_S) {
+          int32_t y, m, d;
+          RTC_Clock_DateFromDay((int32_t)(e.t_on / 86400U), &y, &m, &d);
+          snprintf(date, sizeof(date), "%04u-%02u-%02u", (unsigned)y % 10000U,
+                   (unsigned)m % 100U, (unsigned)d % 100U);
+        }
+        snprintf(line, sizeof(line), "%s %02u%02u %-11.12s %-4.4s %+03d %+03d %lu.%03lu", date,
+                 (unsigned)(sod / 3600U), (unsigned)(sod / 60U % 60U), e.call, e.grid,
+                 (int)e.rpt_sent, (int)e.rpt_rcvd,
+                 (unsigned long)(e.freq_hz / 1000000U), (unsigned long)(e.freq_hz / 1000U % 1000U));
+      } else {
+        snprintf(line, sizeof(line), "(damaged entry)");
+        fg = APP_DIM;
+      }
+    } else if (n == 0U && r == 1U) {
+      snprintf(line, sizeof(line), "%s", LogBook_Capacity() ? "THE LOGBOOK IS EMPTY" : "NO FLASH FOR A LOGBOOK");
+      fg = APP_DIM;
+    }
+    app_row_render((uint16_t)(APP_LIST_Y + (1U + r) * APP_ROW_H), line, fg, APP_BG);
+    CSDR_ProcessAudioPending();
+  }
+}
+
 /* Our own callsign and grid, checked before anything is sent */
 static bool app_station_ok(void)
 {
@@ -323,6 +430,8 @@ static bool app_qso_respond(const char *x)
   s_qso_done_after_tx = false;
 
   if (x[0] == 'R' && (x[1] == '-' || x[1] == '+')) {
+    s_log.rpt_rcvd = (int8_t)atoi(&x[1]);
+    s_log_rcvd     = true;
     snprintf(s_qso_msg, sizeof(s_qso_msg), "%s %s RR73", s_qso_peer, g_sdr.ft8_call);
     s_qso_done_after_tx = true;
   } else if (strcmp(x, "RRR") == 0 || strcmp(x, "RR73") == 0) {
@@ -330,11 +439,17 @@ static bool app_qso_respond(const char *x)
     s_qso_done_after_tx = true;
   } else if (strcmp(x, "73") == 0) {
     s_qso_active = false;
-    app_notice("QSO COMPLETE");
+    app_log_finish();
     return false;
   } else if (x[0] == '-' || x[0] == '+') {           /* their report to us */
+    s_log.rpt_rcvd = (int8_t)atoi(x);
+    s_log_rcvd     = true;
+    s_log.rpt_sent = (int8_t)rpt;
+    s_log_sent     = true;
     snprintf(s_qso_msg, sizeof(s_qso_msg), "%s %s R%+03d", s_qso_peer, g_sdr.ft8_call, rpt);
   } else {                                            /* grid / unknown     */
+    s_log.rpt_sent = (int8_t)rpt;
+    s_log_sent     = true;
     snprintf(s_qso_msg, sizeof(s_qso_msg), "%s %s %+03d", s_qso_peer, g_sdr.ft8_call, rpt);
   }
   return true;
@@ -362,6 +477,8 @@ static void app_qso_start(const FT8_Decode_t *d)
   s_qso_rpt           = d->snr_db;
   s_qso_tx_odd        = !d->slot_odd;
   s_beacon_arm        = false;   /* the sequencer owns TX from here */
+  app_log_begin(peer);
+  app_log_grid(d->text);
 
   bool tx_due;
   if (strcmp(tok[0], "CQ") == 0) {
@@ -405,6 +522,8 @@ static void app_qso_on_slot(const FT8_Status_t *st)
       s_qso_rpt     = d->snr_db;
       s_qso_tx_odd  = !d->slot_odd;
       s_qso_retries = 0U;
+      s_log_tick    = HAL_GetTick();
+      app_log_grid(d->text);
       if (app_qso_respond(tok[2])) s_qso_tx_due = true;
       return;
     }
@@ -454,7 +573,7 @@ static void app_edit_draw(void)
   app_row_render((uint16_t)(APP_LIST_Y + 4U * APP_ROW_H), line, APP_CQ, APP_BG);
 
   app_row_render((uint16_t)(APP_LIST_Y + 5U * APP_ROW_H),
-                 "ENC:next pos  F1:SAVE  F4:CANCEL", APP_DIM, APP_BG);
+                 "ENC:NEXT  F2:BACK  F1:SAVE  F4:CANCEL", APP_DIM, APP_BG);
 }
 
 static void app_edit_open(void)
@@ -473,18 +592,23 @@ static void app_edit_open(void)
   app_edit_draw();
 }
 
-static void app_edit_save(void)
+/* false = not valid, a notice says what; an empty field is accepted */
+static bool app_edit_save(void)
 {
   /* strip spaces (callsigns/grids contain none) */
+  char    call[EDIT_CALL_LEN + 1U] = "", grid[EDIT_GRID_LEN + 1U] = "";
   uint8_t n = 0U;
-  memset(g_sdr.ft8_call, 0, sizeof(g_sdr.ft8_call));
   for (uint8_t i = 0U; i < EDIT_CALL_LEN; i++)
-    if (s_edit[i] != ' ') g_sdr.ft8_call[n++] = s_edit[i];
+    if (s_edit[i] != ' ') call[n++] = s_edit[i];
   n = 0U;
-  memset(g_sdr.ft8_grid, 0, sizeof(g_sdr.ft8_grid));
   for (uint8_t i = 0U; i < EDIT_GRID_LEN; i++)
-    if (s_edit[EDIT_CALL_LEN + i] != ' ') g_sdr.ft8_grid[n++] = s_edit[EDIT_CALL_LEN + i];
-  CSDR_SaveSettings();
+    if (s_edit[EDIT_CALL_LEN + i] != ' ') grid[n++] = s_edit[EDIT_CALL_LEN + i];
+  if (!CSDR_SetStation(call, grid)) {
+    app_notice((call[0] != '\0' && !FT8_CallsignOk(call)) ? "CALLSIGN NOT VALID"
+                                                          : "GRID NOT VALID (LIKE OK30)");
+    return false;
+  }
+  return true;
 }
 
 /* Toggle the CQ beacon (F2).  Validates station data + packs the message. */
@@ -524,7 +648,7 @@ static void app_tx_end(bool complete)
   } else if (s_qso_done_after_tx) {            /* RR73 / 73 fully sent */
     s_qso_active        = false;
     s_qso_done_after_tx = false;
-    app_notice("QSO COMPLETE");
+    app_log_finish();
   }
 }
 
@@ -582,22 +706,23 @@ static bool app_tx_schedule(const FT8_Status_t *st)
 }
 
 /* ── Main app loop ───────────────────────────────────────────────────────── */
-void FT8_App_Run(void)
+static void app_run(void)
 {
   /* Own key instances (cal.c pattern) — synced so the press that launched
    * the app never fires inside it. */
-  Key_t k_f4 = {0}, k_menu = {0}, k_f1 = {0}, k_f2 = {0}, k_enc = {0};
+  Key_t k_f4 = {0}, k_menu = {0}, k_f1 = {0}, k_f2 = {0}, k_f3 = {0}, k_enc = {0};
   Key_InitPCA(&k_f4,   &g_pca9555_raw, PCA_BIT_F4);
   Key_InitPCA(&k_menu, &g_pca9555_raw, PCA_BIT_MENU);
   Key_InitPCA(&k_f1,   &g_pca9555_raw, PCA_BIT_F1);
   Key_InitPCA(&k_f2,   &g_pca9555_raw, PCA_BIT_F2);
+  Key_InitPCA(&k_f3,   &g_pca9555_raw, PCA_BIT_F3);
   Key_Init   (&k_enc,  ENC_SW_GPIO_Port, ENC_SW_Pin);
   Key_Sync(&k_f4); Key_Sync(&k_menu); Key_Sync(&k_f1); Key_Sync(&k_f2);
-  Key_Sync(&k_enc);
+  Key_Sync(&k_f3); Key_Sync(&k_enc);
   (void)Encoder_GetSteps(&g_encoder);   /* discard counts from before entry */
 
   FT8_SetStripUI(false);
-  FT8_SetEnabled(true);
+  FT8_SetEnabled(!s_station_page);
 
   s_view       = APP_VIEW_LIST;
   s_beacon_arm = false;
@@ -607,6 +732,11 @@ void FT8_App_Run(void)
   s_sel_off    = 0U;
   s_view_off   = 0U;
   s_notice[0]  = '\0';
+  s_log_lost   = LogBook_Lost();
+  if (!s_station_page && !RTC_Clock_DateIsSet()) {
+    app_notice("DATE NOT SET: SYSTEM > CLOCK");      /* the log needs it */
+    s_notice_until += 5000U;
+  }
 
   FT8_Status_t st;
   FT8_GetStatus(&st);
@@ -617,7 +747,8 @@ void FT8_App_Run(void)
                                     * (TX keying would blank SPEC/WF here) */
   app_clear_screen();
   app_draw_header(&st);
-  app_draw_list();
+  if (s_station_page) app_edit_open();
+  else                app_draw_list();
   app_draw_footer(&st);
 
   uint32_t t_hdr = 0U, t_pa = 0U, t_analog = 0U, t_fan = 0U;
@@ -640,7 +771,7 @@ void FT8_App_Run(void)
 
     Input_Scan();
     Key_Poll(&k_f4); Key_Poll(&k_menu); Key_Poll(&k_f1); Key_Poll(&k_f2);
-    Key_Poll(&k_enc);
+    Key_Poll(&k_f3); Key_Poll(&k_enc);
     /* Step thô, KHÔNG gia tốc: ở đây mỗi nấc phải là đúng một dòng / một ký
      * tự.  Dùng Encoder_GetDelta() sẽ kéo theo hệ số nhân tới ×100 → con trỏ
      * và ký tự callsign nhảy loạn khi quay nhanh. */
@@ -668,11 +799,22 @@ void FT8_App_Run(void)
         app_tx_end(done);
         redraw_hdr = true;
       }
-    } else if (s_view == APP_VIEW_LIST) {
+    } else if (s_view != APP_VIEW_EDIT) {
       redraw_hdr = app_tx_schedule(&st);
     }
     if (redraw_hdr) app_draw_header(&st);
     if (new_slot && s_view == APP_VIEW_LIST) app_draw_list();
+
+    /* ── Logbook: failed writes, and entries added while it is shown ── */
+    if (LogBook_Lost() != s_log_lost) {
+      s_log_lost = LogBook_Lost();
+      app_notice("LOG WRITE FAILED");
+    }
+    if (s_view == APP_VIEW_LOG) {
+      uint32_t first, next;
+      LogBook_Range(&first, &next);
+      if ((s_log_redraw || next != s_log_next) && !Flash_SaveBusy()) app_log_draw();
+    }
 
     /* ── Keys ── */
     if (s_view == APP_VIEW_LIST) {
@@ -680,6 +822,11 @@ void FT8_App_Run(void)
       if (Key_Press(&k_f1) && !s_tx_active && !s_qso_active) {
         s_beacon_arm = false;          /* editing invalidates the message */
         app_edit_open();
+      }
+      if (Key_Press(&k_f3)) {
+        s_view       = APP_VIEW_LOG;
+        s_log_top    = 0U;
+        s_log_redraw = true;           /* drawn when the flash is free */
       }
       if (Key_Press(&k_f2)) {
         if (s_qso_active) {            /* F2 = abort a running QSO */
@@ -709,6 +856,16 @@ void FT8_App_Run(void)
         if (h != NULL) app_qso_start(h);
         app_draw_header(&st);
       }
+    } else if (s_view == APP_VIEW_LOG) {
+      if (enc_delta != 0) {
+        int32_t top = (int32_t)s_log_top + enc_delta;
+        s_log_top    = (top > 0) ? (uint32_t)top : 0U;       /* the draw clamps */
+        s_log_redraw = true;
+      }
+      if (Key_Press(&k_f3) || Key_Press(&k_f4) || Key_Press(&k_menu)) {
+        s_view = APP_VIEW_LIST;
+        app_draw_list();
+      }
     } else { /* APP_VIEW_EDIT */
       if (enc_delta != 0) {
         /* rotate the char at the cursor through the charset */
@@ -724,13 +881,18 @@ void FT8_App_Run(void)
         s_cursor = (uint8_t)((s_cursor + 1U) % EDIT_LEN);
         app_edit_draw();
       }
-      if (Key_Press(&k_f1)) {
-        app_edit_save();
+      if (Key_Press(&k_f2)) {
+        s_cursor = (uint8_t)((s_cursor + EDIT_LEN - 1U) % EDIT_LEN);
+        app_edit_draw();
+      }
+      if (Key_Press(&k_f1) && app_edit_save()) {
+        if (s_station_page) break;
         s_view = APP_VIEW_LIST;
         app_draw_list();
         if (app_station_ok()) app_notice("STATION SAVED");
       }
-      if (Key_Press(&k_f4)) {
+      if (Key_Press(&k_f4) || Key_Press(&k_menu)) {
+        if (s_station_page) break;
         s_view = APP_VIEW_LIST;
         app_draw_list();
       }
@@ -771,4 +933,16 @@ void FT8_App_Run(void)
   FT8_SetStripUI(true);
   FT8_SetEnabled(false);   /* decode runs only inside this app */
   SDR_UI_SetOverlayActive(false);   /* caches + footer + INFO strip */
+}
+
+void FT8_App_Run(void)
+{
+  s_station_page = false;
+  app_run();
+}
+
+void FT8_App_Station(void)
+{
+  s_station_page = true;
+  app_run();
 }

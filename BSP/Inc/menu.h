@@ -26,9 +26,9 @@
   *   ├─ [RTTY]   → Decode / Baud / Shift
   *   ├─ FT8       (root action — full-screen app; FT8 decode runs only inside it)
   *   ├─ SWR Scan  (root action)
-  *   └─ [System] → Clock / Backlight / Speaker / USB / USB Stream / Cooling Fan
-  *                 / External PA / ATU / Calibration / About / Factory Reset
-  *                    ├─ [Clock]       → Set Time / Time Zone
+  *   └─ [System] → Callsign & Grid / Clock / Backlight / Speaker / USB / USB Stream
+  *                 / Cooling Fan / External PA / ATU / Calibration / About / Factory Reset
+  *                    ├─ [Clock]       → Set Time / Year / Month / Day / Time Zone
   *                    ├─ [External PA] → Enable / Key Delay / Drive Max / ALC Input
   *                    │                  / ALC Input Range
   *                    ├─ [ATU]         → Antenna Tuner / Auto Tune / Bypass / Tune Now
@@ -61,7 +61,7 @@ extern "C" {
 
 /* Exported defines ----------------------------------------------------------*/
 
-#define MENU_ITEM_COUNT      80U   /* slots 0..79, ALL must be assigned in Menu_Init (a hole = ghost item, hard fault) */
+#define MENU_ITEM_COUNT      84U   /* slots 0..83, ALL must be assigned in Menu_Init (a hole = ghost item, hard fault) */
 /* Full-screen layout, text = AA_Med (anti-aliased bold, 16-px cell, menu.c mtxt):
  * header + MENU_VISIBLE_ROWS items + hint row = LCD_H
  * (480×320: 30 + 10×27 + 20 = 320). */

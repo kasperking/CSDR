@@ -5,7 +5,7 @@ flash_tool.py  –  NOR flash programmer for CSDR over USB CDC binary protocol.
 Usage examples:
   python flash_tool.py COM5 chip-id
   python flash_tool.py COM5 read  0x008000 256 logo_first256.bin
-  python flash_tool.py COM5 write 0x100000 mydata.bin        (free area: >= 0x06C000)
+  python flash_tool.py COM5 write 0x100000 mydata.bin        (free area: >= 0x0C0000)
   python flash_tool.py COM5 erase 0x100000 4096
   python flash_tool.py COM5 logo-upload  boot_logo.png        (resized to 480x320, aspect not kept)
   python flash_tool.py COM5 logo-download logo_out.png
@@ -72,7 +72,7 @@ FLASH_ADDR_LOGO_END    = 0x053000   # first byte AFTER the logo area
 LOGO_W, LOGO_H         = 480, 320   # firmware reads the logo as LCD_W×LCD_H scanlines
 FLASH_ADDR_FONT_DATA   = 0x058000   # 32KB zone (0x058000-0x05FFFF), unused since fonts
                                     # are compiled in (AA fonts); kept as logo upper bound
-FLASH_ADDR_FREE        = 0x06C000   # first byte not used by firmware
+FLASH_ADDR_FREE        = 0x0C0000   # not used by firmware from here on
 
 # Regions in use (start, end-exclusive, name) — keep in step with w25q.h
 FLASH_REGIONS = [
@@ -85,6 +85,7 @@ FLASH_REGIONS = [
     (0x069000, 0x06A000, "ATU memory"),
     (0x06A000, 0x06B000, "SWR cal"),
     (0x06B000, 0x06C000, "TX unlock license"),
+    (0x080000, 0x0C0000, "FT8 logbook"),
 ]
 
 

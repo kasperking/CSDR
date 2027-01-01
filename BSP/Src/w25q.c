@@ -53,7 +53,7 @@ static HAL_StatusTypeDef __attribute__((unused)) w25q_addr_cmd(W25Q_Handle_t *d,
   _CS_L(d); HAL_StatusTypeDef r=spi_tx(d,b,4); _CS_H(d); return r; }
 
 /* Simple CRC32 */
-static uint32_t crc32_simple(const uint8_t *data, uint32_t len)
+uint32_t W25Q_Crc32(const uint8_t *data, uint32_t len)
 { uint32_t crc=0xFFFFFFFFUL;
   for(uint32_t i=0;i<len;i++){
     crc^=(uint32_t)data[i];
@@ -63,6 +63,8 @@ static uint32_t crc32_simple(const uint8_t *data, uint32_t len)
   return ~crc;
 }
 
+#define crc32_simple  W25Q_Crc32
+
 /* Background saves, see "Async saves" below */
 typedef enum {
   FSAVE_JOB_SETTINGS = 0,
@@ -71,6 +73,7 @@ typedef enum {
   FSAVE_JOB_SWR_CAL,
   FSAVE_JOB_ATU_MEM,
   FSAVE_JOB_TX_UNLOCK,
+  FSAVE_JOB_LOG,
   FSAVE_JOB_COUNT
 } FSave_Job_t;
 static HAL_StatusTypeDef fsave_submit(W25Q_Handle_t *dev, FSave_Job_t job,
@@ -518,6 +521,17 @@ HAL_StatusTypeDef Flash_SaveTxUnlock(W25Q_Handle_t *dev, const void *rec, uint32
   return fsave_submit(dev, FSAVE_JOB_TX_UNLOCK, rec, size);
 }
 
+static uint32_t s_fsave_log_addr;      /* where the waiting log record goes */
+static bool     s_fsave_log_erase;
+
+HAL_StatusTypeDef Flash_LogWrite(W25Q_Handle_t *dev, uint32_t addr, const void *rec, bool erase)
+{
+  if (Flash_LogBusy()) return HAL_BUSY;
+  s_fsave_log_addr  = addr;
+  s_fsave_log_erase = erase;
+  return fsave_submit(dev, FSAVE_JOB_LOG, rec, FLASH_LOG_REC_SIZE);
+}
+
 /* ── Async saves ──────────────────────────────────────────────────────────
  * State machine driven by Flash_SaveTick() from the main loop.  Each tick
  * costs one SR1 read (2-byte SPI transaction) while the flash is BUSY; the
@@ -526,8 +540,9 @@ HAL_StatusTypeDef Flash_SaveTxUnlock(W25Q_Handle_t *dev, const void *rec, uint32
  * (45–400 ms) or tPP (0.7–3 ms).
  *
  * One job per flash block (settings, band cal, TX IQ cal, SWR cal, ATU memory,
- * TX unlock record), each in its own sector.  A job keeps only its latest snapshot; the one being
- * written is a private copy, so a new request never changes it half way.
+ * TX unlock record), each in its own sector; log records are added to a sector.
+ * A job keeps only its latest snapshot; the one being written is a private copy,
+ * so a new request never changes it half way.
  *
  * Interleaving with the synchronous erase/program API is safe: those begin with
  * W25Q_WaitBusy, so they wait out an in-flight step.  W25Q_Read does NOT wait:
@@ -548,6 +563,7 @@ typedef union {     /* large enough for any block */
   SwrCalBlock_t    swr;
   AtuMemBlock_t    atu;
   uint8_t          tx_unlock[FLASH_TX_UNLOCK_SIZE];
+  uint8_t          log[FLASH_LOG_REC_SIZE];
 } FSave_Blob_t;
 
 /* latest snapshot per job (settings: s_fsave_settings above) */
@@ -556,6 +572,7 @@ static TxIqCalBlock_t   s_fsave_tx_iq;
 static SwrCalBlock_t    s_fsave_swr;
 static AtuMemBlock_t    s_fsave_atu;
 static uint8_t          s_fsave_tx_unlock[FLASH_TX_UNLOCK_SIZE];
+static uint8_t          s_fsave_log[FLASH_LOG_REC_SIZE];
 
 static const struct { uint32_t addr; void *snap; uint32_t size; }
 s_fsave_job[FSAVE_JOB_COUNT] = {
@@ -566,6 +583,7 @@ s_fsave_job[FSAVE_JOB_COUNT] = {
   [FSAVE_JOB_SWR_CAL]   = { FLASH_ADDR_SWR_CAL,   &s_fsave_swr,      sizeof(s_fsave_swr)      },
   [FSAVE_JOB_ATU_MEM]   = { FLASH_ADDR_ATU_MEM,   &s_fsave_atu,      sizeof(s_fsave_atu)      },
   [FSAVE_JOB_TX_UNLOCK] = { FLASH_ADDR_TX_UNLOCK, s_fsave_tx_unlock, sizeof(s_fsave_tx_unlock) },
+  [FSAVE_JOB_LOG]       = { FLASH_ADDR_LOG,       s_fsave_log,       sizeof(s_fsave_log)       },
 };
 
 static FSave_State_t s_fsave_state = FSAVE_IDLE;
@@ -653,7 +671,8 @@ void Flash_HoldProlong(void)
 static uint32_t fsave_ready(void)
 {
   if (s_fsave_hold && (HAL_GetTick() - s_fsave_hold_ms) >= FSAVE_HOLD_MS) s_fsave_hold = false;
-  return s_fsave_hold ? (s_fsave_pending & (1UL << FSAVE_JOB_TX_UNLOCK)) : s_fsave_pending;
+  const uint32_t never_held = (1UL << FSAVE_JOB_TX_UNLOCK) | (1UL << FSAVE_JOB_LOG);
+  return s_fsave_hold ? (s_fsave_pending & never_held) : s_fsave_pending;
 }
 
 static void fsave_start_next(W25Q_Handle_t *dev)
@@ -672,8 +691,14 @@ static void fsave_start_next(W25Q_Handle_t *dev)
       s_fsave_blob.settings.seq     = s_set_seq + 1U;
       s_fsave_blob.settings.seq_inv = ~(s_set_seq + 1U);
     }
-    if (fsave_start_erase(dev) != HAL_OK) { fsave_abort(); return; }
-    s_fsave_state = FSAVE_ERASE;
+    if (s_fsave_cur == FSAVE_JOB_LOG) s_fsave_addr = s_fsave_log_addr;
+    if (s_fsave_cur == FSAVE_JOB_LOG && !s_fsave_log_erase) {
+      if (fsave_program_chunk(dev) != HAL_OK) { fsave_abort(); return; }
+      s_fsave_state = FSAVE_PROGRAM;
+    } else {
+      if (fsave_start_erase(dev) != HAL_OK) { fsave_abort(); return; }
+      s_fsave_state = FSAVE_ERASE;
+    }
     dbg_fsave_started++;
     return;
   }
@@ -754,6 +779,12 @@ void Flash_SaveFlush(W25Q_Handle_t *dev)
     Flash_SaveTick(dev);
     if (Flash_SaveBusy()) HAL_Delay(1U);
   }
+}
+
+bool Flash_LogBusy(void)
+{
+  return (s_fsave_pending & (1UL << FSAVE_JOB_LOG)) != 0U
+      || (s_fsave_state != FSAVE_IDLE && s_fsave_cur == FSAVE_JOB_LOG);
 }
 
 bool Flash_SaveBusy(void)

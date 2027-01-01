@@ -116,6 +116,8 @@ int32_t FT8_GetCycleMs(void);
 bool  FT8_CallsignOk(const char *call);
 bool  FT8_GridOk(const char *grid);        /* AA00..RR99                      */
 
+#define FT8_TX_F0_HZ  1500U              /* audio offset of our lowest tone    */
+
 bool  FT8_TxSetMessage(const char *text);  /* pack77+LDPC; false = bad text */
 void  FT8_TxStart(int32_t cycle_ms_now);   /* arm synth; silent until +0.5 s */
 void  FT8_TxStop(void);

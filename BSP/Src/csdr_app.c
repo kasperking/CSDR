@@ -46,6 +46,7 @@
 #include "gps_nmea.h"
 #include "ft8_mode.h"
 #include "ft8_app.h"
+#include "logbook.h"
 #include "rtty_decode.h"
 #include "tx_unlock.h"
 #include "terms.h"
@@ -813,6 +814,7 @@ void CSDR_Init(void)
       g_sdr.vfo_b.if_shift_hz = fs.vfo_b_if_shift_hz;
       g_sdr.active_vfo        = fs.active_vfo;
     }
+    LogBook_Init();
     Flash_LoadBandCal(&g_flash, g_band_cal);  /* defaults kept on failure */
     Flash_LoadTxIqCal(&g_flash, g_tx_iq_cal); /* blank sector → identity */
     Flash_LoadSwrCal(&g_flash, g_swr_cal);    /* blank sector → no correction */
@@ -1562,6 +1564,7 @@ void CSDR_ProcessAudioPending(void)
 #endif
   if (LCD_HealthPoll(HAL_GetTick())) g_sdr.display_dirty |= DIRTY_ALL;
   Flash_SaveTick(&g_flash);   /* saves queued by a full-screen page */
+  LogBook_Tick();
   /* PCA9555 keys (F1-F4/BAND/MODE/TUNE) are only refreshed by Input_Scan()
    * (INT-driven since 06-22).  Full-screen loops that pump here but never
    * scanned (TX Unlock, Terms, GPS cal) saw g_pca9555_raw frozen — the TX
@@ -1812,6 +1815,15 @@ static void csdr_on_mode_changed(SDR_Mode_t old_mode)
     }
 }
 
+/* A page that painted the FULL screen covered the static skeleton too, which is
+ * otherwise drawn only once at boot.  Repaint frame + footer ruler; the caller's
+ * DIRTY_ALL restores the rest against the caches the page invalidated. */
+static void csdr_redraw_frame(void)
+{
+  SDR_UI_DrawFrame(CSDR_AUDIO_SAMPLE_RATE, DSP_FFT_SIZE, csdr_zone_pump);
+  SDR_UI_RedrawFooter();
+}
+
 /* Launch the full-screen FT8 monitor app (menu root ACTION "FT8").
  * The decoder tap only runs in DIGU/USB, so force DIGU first when needed —
  * same call sequence as a menu mode change.  The mode intentionally stays
@@ -1841,12 +1853,7 @@ static void csdr_ft8_app_launch(void)
   (void)Encoder_GetDelta(&g_encoder);
   (void)Encoder_GetButton(&g_encoder);
   (void)Encoder_GetLongPress(&g_encoder);
-  /* The app painted the FULL screen (incl. the static skeleton, which is
-   * otherwise drawn only once at boot — DIRTY_ALL repaints dynamic zones
-   * only).  Repaint the frame + footer ruler; the caller's DIRTY_ALL then
-   * restores the rest against the caches the app already invalidated. */
-  SDR_UI_DrawFrame(CSDR_AUDIO_SAMPLE_RATE, DSP_FFT_SIZE, csdr_zone_pump);
-  SDR_UI_RedrawFooter();
+  csdr_redraw_frame();
 }
 
 /* System → Calibration (menu ACTION, dispatched from both the ENC and the F3
@@ -1950,6 +1957,18 @@ void CSDR_RequestTX(bool tx)
 void CSDR_SaveSettings(void)
 {
   csdr_save_settings();
+}
+
+bool CSDR_SetStation(const char *call, const char *grid)
+{
+  if (call[0] != '\0' && !FT8_CallsignOk(call)) return false;      /* at most 11 characters */
+  if (grid[0] != '\0' && !FT8_GridOk(grid))     return false;
+  memset(g_sdr.ft8_call, 0, sizeof(g_sdr.ft8_call));
+  memset(g_sdr.ft8_grid, 0, sizeof(g_sdr.ft8_grid));
+  memcpy(g_sdr.ft8_call, call, strlen(call));
+  memcpy(g_sdr.ft8_grid, grid, strlen(grid));
+  csdr_save_settings();
+  return true;
 }
 
 /* RF AGC: update PE4302 attenuation from the raw ADC level.
@@ -2423,6 +2442,7 @@ void CSDR_Loop(void)
   /* Async settings save: advance one flash step (erase poll / next page).
    * No-op when idle; one 2-byte SR1 read per tick while a save is in flight. */
   Flash_SaveTick(&g_flash);
+  LogBook_Tick();
 
   /* DAC bias ramp + bù nhiệt — no-op khi FIXED hoặc đã tới target */
   PA_Bias_Tick();
@@ -3065,7 +3085,8 @@ static void csdr_run_menu_action(const char *name)
 {
   Menu_Toggle(&g_menu);
   bool page = (strcmp(name, "Calibration") == 0) || (strcmp(name, "SWR Scan") == 0)
-           || (strcmp(name, "FT8") == 0) || (strcmp(name, "Terms & Disclaimer") == 0);
+           || (strcmp(name, "FT8") == 0) || (strcmp(name, "Terms & Disclaimer") == 0)
+           || (strcmp(name, "Callsign & Grid") == 0);
   bool rx_only = page || (strcmp(name, "Factory Reset") == 0);
   if (rx_only && csdr_page_refused_in_tx()) {
     csdr_input_flush();
@@ -3079,6 +3100,9 @@ static void csdr_run_menu_action(const char *name)
     SWR_Scan_Run();
   } else if (strcmp(name, "FT8") == 0) {
     csdr_ft8_app_launch();
+  } else if (strcmp(name, "Callsign & Grid") == 0) {
+    FT8_App_Station();
+    csdr_redraw_frame();
   } else if (strcmp(name, "Tune Now") == 0) {
     /* Keys a low-power carrier itself and runs asynchronously —
      * ATU_Poll drives it, the result lands via ATU_PollResult. */

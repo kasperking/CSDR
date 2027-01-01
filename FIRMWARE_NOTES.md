@@ -536,7 +536,7 @@ Frame must be **37 data characters** before `;` (38 total). Hamlib 4.7.1 `kenwoo
 - `CSDR_PrepareShutdown` drops PA_BIAS_EN before the power-off animation (Q6 turns off slowly, ~30 ms).
 
 **Hang and crash protection (2027-01-01, `runtime_diag.c`):**
-- A stopped CPU does not stop the transmitter: the circular SAI DMA replays the last block into the QSE. CPU faults and `Error_Handler` go to `RuntimeDiag_Crash()`: PA_BIAS_EN low, SAI muted, 5 ms, T/R released, cause stored in RTC BKP2–7, restart. IWDG1 (2 s) ends every other hang.
+- A stopped CPU does not stop the transmitter: the circular SAI DMA replays the last block into the QSE. CPU faults and `Error_Handler` go to `RuntimeDiag_Crash()`: PA_BIAS_EN low, SAI muted, 5 ms, T/R released, cause stored in RTC BKP2–7 (BKP0 = DFU request, BKP1 = time set, BKP8 = date set), restart. IWDG1 (2 s) ends every other hang.
 - Three crashes in a row, each within 10 s of its start: the radio stays stopped with RF off; PW still turns it off.
 - After such a restart the INFO strip shows "RESTARTED: SYSTEM HANG" or "RESTARTED: SYSTEM FAULT". `python tools/audio_diag.py crash` prints the cause and address, `... stack` the unused stack.
 - **Any new loop that holds the main loop for more than about 1 s must call `CSDR_ProcessAudioPending()` or `RuntimeDiag_WatchdogKick()`.**
@@ -549,6 +549,8 @@ Frame must be **37 data characters** before `;` (38 total). Hamlib 4.7.1 `kenwoo
 **W25Q128** (128 Mbit) via SPI3 (PC10/PC11/PC12), CS=PD0. Used for settings, calibration, ATU memory, TX licence and boot logo (map in `BSP/Inc/w25q.h`).
 
 Settings: 4 sectors at `0x000000` used in turn, each copy with a sequence number and CRC; boot takes the newest valid one. A save with unchanged content is skipped. Firmware before 2027-01-01 reads sector 0 only.
+
+FT8 logbook (`logbook.c`, v1.26): 64 sectors at `0x080000`, 4096 records of 64 bytes (`LogRecord_t`). Record number n lies at n modulo 4096; boot finds the newest one. A sector is erased only when its first record is written, so at least the last 4032 contacts stay. "Clear" appends a record that moves the start of the log; nothing is erased. Each record is read back; a place that reads back wrong is skipped. A contact is logged by the FT8 page when it is complete and both reports are known, in UTC: RTC time and date minus the Time Zone setting. The date comes from GPS (RMC field 9), the PC tool (0x1D) or System > Clock, and `RTC_Clock_DateIsSet()` (BKP8R) tells whether there is one.
 
 ---
 
@@ -632,6 +634,7 @@ Editable via Menu → Calibration:
 | `BSP/Src/nr_spec.c` | NR2 spectral noise reduction |
 | `BSP/Src/menu.c`, `cal.c` | Menu; full-screen Calibration pages |
 | `BSP/Src/ft8_*.c`, `kiss_fft*.c` | FT8 receiver (ft8_lib port) and its full-screen page |
+| `BSP/Src/logbook.c` | FT8 contacts in the SPI flash |
 | `BSP/Src/pa_protect.c`, `pa_overcurrent.c`, `pa_bias.c` | PA protection, INA226 current trip, bias |
 | `BSP/Src/si5351.c`, `bpf_lpf.c`, `atu.c` | LO, band filters, antenna tuner |
 | `BSP/Src/w25q.c`, `usb_flash_proto.c` | SPI flash, settings, flashing over CAT |
@@ -640,6 +643,6 @@ Editable via Menu → Calibration:
 | `BSP/Src/usb_cat.c` | CAT protocol handler |
 | `BSP/Src/usb_audio.c` | USB Audio streaming, ring buffer, drift correction |
 | `tools/hw_config.py` | Hardware config generator |
-| `tools/csdr_control/` | PC control program (start with `tools/csdr_control.bat`; `tools/csdr_control_build.bat` makes `tools/csdr_control/dist/CSDR_Control.exe`, which needs no Python): spectrum from USB audio, tuning, radio settings, boot logo, PTT, and a Hamlib "NET rigctl" server on 127.0.0.1:4532 for WSJT-X, channel memories, recording, the receiver on a PC loudspeaker (Demod, or its own demodulator for IQ), decoded CW/RTTY text, backup and restore, firmware update, diagnostics. Uses the 0xFF commands 0x10-0x18 in `usb_flash_proto.h`: firmware v1.19 for the settings, v1.20 for PTT (the radio drops it 1 s after the PC stops renewing it), v1.21 for decoded text, restore and diagnostics |
+| `tools/csdr_control/` | PC control program (start with `tools/csdr_control.bat`; `tools/csdr_control_build.bat` makes `tools/csdr_control/dist/CSDR_Control.exe`, which needs no Python): spectrum from USB audio, tuning, radio settings, boot logo, PTT, and a Hamlib "NET rigctl" server on 127.0.0.1:4532 for WSJT-X, FT8 logbook with ADIF export, channel memories, recording, the receiver on a PC loudspeaker (Demod, or its own demodulator for IQ), decoded CW/RTTY text, backup and restore, firmware update, diagnostics. Uses the 0xFF commands 0x10-0x1D in `usb_flash_proto.h`: firmware v1.19 for the settings, v1.20 for PTT (the radio drops it 1 s after the PC stops renewing it), v1.21 for decoded text, restore and diagnostics, v1.26 for callsign, clock and logbook |
 | `tools/audio_diag.py` | Audio/USB measurements, stack and crash record over ST-Link |
 | `tools/lcd_shot.py` | Screenshot read back from the LCD (`LCD_SHOT_ENABLE 1`) |

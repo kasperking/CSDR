@@ -5,7 +5,7 @@
   *
   *  ISR đẩy byte vào ring 256 B; GPS_NMEA_Poll (main-loop) ráp câu, kiểm
   *  checksum, parse $GxRMC.  Status 'A' (có fix) + giờ UTC hợp lệ → so với
-  *  RTC (RTC = UTC + utc_offset_h).
+  *  RTC (RTC = UTC + utc_offset_h).  Câu RMC có ngày thì so và ghi cả ngày.
   *
   *  Phần dưới giây: module phát cả chùm câu một lần mỗi giây, byte đầu ra
   *  khoảng GPSNMEA_BURST_LAG_MS sau sườn PPS của giây nó mô tả.  ISR ghi mốc
@@ -48,6 +48,7 @@ static bool     s_in_line;
 static int32_t  s_utc_off_h;      /* RTC = UTC + offset (giờ nguyên)        */
 static uint8_t  s_utc_h, s_utc_m, s_utc_s;
 static int32_t  s_utc_frac_ms;    /* phần .sss của RMC                      */
+static int32_t  s_utc_day;        /* ngày UTC (từ 1970), -1 = câu không có  */
 static uint32_t s_line_burst_ms;  /* mốc đầu chùm của câu đang ráp          */
 static int32_t  s_prev_diff_ms;   /* lệch ở câu RMC trước                   */
 static bool     s_prev_diff_ok;   /* câu trước cũng lệch quá ngưỡng         */
@@ -136,13 +137,23 @@ static void nmea_try_sync(void)
   int32_t t = ((int32_t)s_utc_h * 3600 + (int32_t)s_utc_m * 60 + (int32_t)s_utc_s
                + s_utc_off_h * 3600) * 1000
             + s_utc_frac_ms + (fine ? (int32_t)since + GPSNMEA_BURST_LAG_MS : 0);
-  t = ((t % 86400000) + 86400000) % 86400000;
+  int32_t day = s_utc_day;
+  if (t < 0)         { t += 86400000; if (day >= 0) day--; }
+  if (t >= 86400000) { t -= 86400000; if (day >= 0) day++; }
 
-  int32_t rtc = RTC_Clock_GetMsOfDay();
+  int32_t rtc_day;
+  int32_t rtc = RTC_Clock_Read(&rtc_day);
   if (rtc < 0) return;                       /* RTC không chạy */
   int32_t diff = t - rtc;
   if (diff >  43200000) diff -= 86400000;
   if (diff < -43200000) diff += 86400000;
+  bool no_date = (day >= 0) && !RTC_Clock_DateIsSet();
+  if (day >= 0 && !no_date) {                /* sai cả ngày: tính luôn vào độ lệch */
+    int64_t full = (int64_t)(day - rtc_day) * 86400000 + (t - rtc);
+    if (full >  1000000000) full =  1000000000;
+    if (full < -1000000000) full = -1000000000;
+    diff = (int32_t)full;
+  }
   dbg_gps_nmea_diff_ms = diff;
 
   if (RTC_Clock_IsSet()) {
@@ -150,7 +161,7 @@ static void nmea_try_sync(void)
     int32_t step = diff - s_prev_diff_ms;
     bool    prev = s_prev_diff_ok;
     s_prev_diff_ms = diff;
-    s_prev_diff_ok = (diff > lim || diff < -lim);
+    s_prev_diff_ok = (no_date || diff > lim || diff < -lim);
     if (!s_prev_diff_ok) return;
     if (!prev) return;                       /* chờ câu sau xác nhận */
     if (fine && (step > GPSNMEA_AGREE_MS || step < -GPSNMEA_AGREE_MS)) return;
@@ -158,7 +169,8 @@ static void nmea_try_sync(void)
   if (s_last_set_ms != 0U && (now - s_last_set_ms) < GPSNMEA_SET_GAP_MS)
     return;
 
-  RTC_Clock_SetMsOfDay(t);
+  if (day >= 0) RTC_Clock_SetDateTime(day, t);
+  else          RTC_Clock_SetMsOfDay(t);
   s_last_set_ms  = now;
   s_prev_diff_ok = false;
   dbg_gps_nmea_syncs++;
@@ -173,6 +185,22 @@ static uint8_t nmea_field(uint8_t n, uint8_t star)
     i++;
   }
   return (n == 0U) ? i : star;
+}
+
+/* Field 9 của RMC: ddmmyy → ngày từ 1970; -1 = rỗng/sai.  Năm trước 2026 là module
+ * đếm tuần GPS bị tràn: bỏ. */
+static int32_t nmea_rmc_day(uint8_t star)
+{
+  uint8_t i = nmea_field(9U, star);
+  int32_t v[3];
+  if ((uint8_t)(star - i) < 6U) return -1;
+  for (uint8_t k = 0U; k < 3U; k++) {
+    char a = s_line[i + 2U * k], b = s_line[i + 2U * k + 1U];
+    if (a < '0' || a > '9' || b < '0' || b > '9') return -1;
+    v[k] = (a - '0') * 10 + (b - '0');
+  }
+  if (v[0] < 1 || v[0] > 31 || v[1] < 1 || v[1] > 12 || v[2] < 26) return -1;
+  return RTC_Clock_DayFromDate(2000 + v[2], v[1], v[0]);
 }
 
 /* $GxGGA,time,lat,N,lon,E,quality,numSV,... — chỉ lấy numSV (field 7) */
@@ -233,7 +261,7 @@ static void nmea_line(void)
   if (s_line[3] != 'R' || s_line[4] != 'M' || s_line[5] != 'C')
     return;
 
-  /* Field 1 = time, field 2 = status; các field sau không cần */
+  /* Field 1 = time, field 2 = status, field 9 = ngày */
   uint8_t f1 = 7U;                       /* sau "$GxRMC,"                   */
   if (s_line[6] != ',') return;
   /* hhmmss — 6 chữ số liền, rồi tới 3 chữ số phần lẻ */
@@ -260,6 +288,7 @@ static void nmea_line(void)
     return;                              /* 'V' = chưa fix → giờ chưa tin   */
 
   s_utc_h = h; s_utc_m = m; s_utc_s = s; s_utc_frac_ms = frac;
+  s_utc_day = nmea_rmc_day(star);
   s_seen_fix    = true;
   s_last_fix_ms = HAL_GetTick();
   nmea_try_sync();
