@@ -86,7 +86,7 @@ typedef struct {
   FreqStep_t step;
   int16_t    rit_hz;
   uint32_t   bw_hz;       /*!< SH high-cut edge in Hz (= DSP LPF cutoff)        */
-  uint32_t   sl_hz;       /*!< SL low-cut edge in Hz (= DSP IF shift magnitude)  */
+  uint32_t   sl_hz;       /*!< SL low-cut edge in Hz (SSB/DIGI)               */
   int16_t    if_shift_hz; /*!< IS: IF shift Hz — per-VFO, survives VFO swap      */
 } VFO_State_t;
 
@@ -112,7 +112,7 @@ typedef struct {
   uint8_t     att_db;
   bool        pwr_hold;
   uint32_t    bw_hz;       /*!< SH high-cut edge in Hz (= DSP LPF cutoff)        */
-  uint32_t    sl_hz;       /*!< SL low-cut edge in Hz (= DSP IF shift magnitude)  */
+  uint32_t    sl_hz;       /*!< SL low-cut edge in Hz (SSB/DIGI)               */
   int16_t     if_shift_hz;
   /* Spectrum marker (Track mode): freq_hz stays the listening frequency;
    * LO center = freq_hz - marker_offset_hz.  Fix mode keeps offset at 0. */
@@ -146,7 +146,7 @@ typedef struct {
   bool        cat_mode_dirty; /* MD SET: apply DSP mode/BW outside CAT context      */
   bool        cat_tx_dirty;   /* TX/RX: apply T/R relay + codec outside CAT context */
   bool        cat_att_dirty;  /* RA SET: apply PE4302 attenuator outside CAT context */
-  bool        cat_rit_dirty;  /* RT/RC/RU/RD/IS: recompute nco_if = if_shift_hz + (rit_on ? rit_hz : 0) */
+  bool        cat_rit_dirty;  /* RT/RC/RU/RD/IS: apply RIT, IF shift and low cut to the DSP */
   /* RF front-end AGC (PE4302) */
   bool        rf_agc_on;     /*!< Automatic PE4302 RF attenuator control (overload prevention) */
   /* External PA ALC feedback (PA0 / ADC1_INP16) */

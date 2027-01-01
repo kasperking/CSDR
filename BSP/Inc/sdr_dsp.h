@@ -271,7 +271,7 @@ typedef struct {
 /** Trạng thái DSP toàn bộ */
 typedef struct {
   NCO_t        nco;        /*!< Stage 1: LO offset correction (+lo_offset_hz) */
-  NCO_t        nco_if;     /*!< Stage 2: IF shift (independent passband tuning) */
+  NCO_t        nco_if;     /*!< Stage 2: brings the passband centre to 0 Hz (rx_retune) */
   ChanFilter_t chan;       /*!< Channel filter — sets the RX selectivity */
   FIR_Filter_t fir_audio;
   IIR_Biquad_t dc_block_i;
@@ -339,16 +339,20 @@ typedef struct {
   IIR_Biquad_t treble_shelf;
 
   /* CW RX — demodulated via the same phasing product detector as USB/LSB
-   * (see DSP_Process).  The IF LPF is centred on the correctly-tuned signal:
-   * eff_if (csdr_apply_nco_if) pre-shifts by −pitch (CW-N) so the station at
-   * dial+pitch lands at 0 Hz for filtering, then nco_cw_shift (step 5d in
-   * DSP_Process) shifts +pitch back so the product detector yields the
-   * sidetone pitch.  Net audio mapping is unchanged; only the filter window
-   * moves from [0, bw] to pitch ± bw/2. */
+   * (see DSP_Process).  The passband is centred on the correctly-tuned signal
+   * at dial ± pitch, see chan_set_width. */
   bool          cw_reverse;      /*!< Pick LSB- vs USB-like product detector for CW   */
   volatile bool cw_key_out;      /*!< TUNE carrier key; the keyer uses DSP_CwKeyPush  */
-  NCO_t         nco_cw_shift;    /*!< Stage 3 (CW only): post-FIR re-centre, ±pitch   */
-  uint16_t      cw_pitch_hz;     /*!< Stored pitch so SetCWReverse can re-program NCO */
+  uint16_t      cw_pitch_hz;
+
+  /* Where the channel filter sits.  nco_if moves the passband centre to 0 Hz,
+   * nco_post moves it back after the filter, so low cut, IF shift and CW pitch
+   * move the filter only and never the pitch of a signal. */
+  NCO_t         nco_post;
+  int32_t       tune_hz;         /*!< Listening frequency above dial - LO offset: marker + RIT */
+  int32_t       lo_cut_hz;       /*!< SSB/DIGI: lower audio edge, bw_hz is the upper one       */
+  int32_t       pb_shift_hz;     /*!< IF shift, + = towards higher RF                          */
+  int32_t       pb_centre_hz;    /*!< Filter centre from the listening frequency, + = up       */
 
   /* CW keying envelope – pre-AGC tap for decoder */
   CWEnv_t    cw_env;
@@ -377,7 +381,7 @@ typedef struct {
 void DSP_Init(DSP_State_t *dsp, uint32_t sample_rate);
 void DSP_SetSquelch(DSP_State_t *dsp, uint8_t sq);
 void DSP_SetFrequency(DSP_State_t *dsp, uint32_t lo_offset_hz, uint32_t sample_rate);
-void DSP_SetIFShift(DSP_State_t *dsp, int32_t if_shift_hz, uint32_t sample_rate);
+void DSP_SetTuning(DSP_State_t *dsp, int32_t tune_hz, int32_t lo_cut_hz, int32_t shift_hz);
 void DSP_SetMode(DSP_State_t *dsp, SDR_Mode_t mode, uint32_t sample_rate);
 void DSP_SetBW(DSP_State_t *dsp, float bw_hz);
 void DSP_SetCWPitch(DSP_State_t *dsp, uint16_t pitch_hz, uint32_t sample_rate);

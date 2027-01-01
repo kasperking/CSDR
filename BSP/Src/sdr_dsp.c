@@ -1017,19 +1017,62 @@ static void rx_flush(DSP_State_t *dsp)
   rx_soft_start(dsp);
 }
 
-/* Channel filter for dsp->mode and dsp->bw_hz.
- * CW: bw_hz is the full passband width centred on the tuned signal (the −pitch
- * pre-shift in eff_if puts it at 0 Hz here), so the one-sided LPF cutoff is half
+/* New frequency without a jump of the phase, so tuning does not click. */
+static void nco_retune(NCO_t *nco, int32_t freq_hz, uint32_t sample_rate)
+{
+  nco->phase_inc = (uint32_t)((int64_t)freq_hz * (int64_t)4294967296LL / (int64_t)sample_rate);
+}
+
+/* A positive NCO frequency moves signals up (see DSP_SetFrequency). */
+static void rx_retune(DSP_State_t *dsp)
+{
+  uint32_t sr = dsp->sample_rate ? dsp->sample_rate : 48000U;
+  nco_retune(&dsp->nco_if,   -(dsp->tune_hz + dsp->pb_centre_hz), sr);
+  nco_retune(&dsp->nco_post, dsp->pb_centre_hz, sr);
+}
+
+/* Channel filter for dsp->mode, bw_hz, lo_cut_hz and pb_shift_hz.
+ * CW: bw_hz is the full passband width centred on the tuned signal at dial ±
+ * pitch, so the one-sided LPF cutoff is half
  * of it; below 500 Hz the narrow filter behind it sets the width.  AM: bw_hz is
  * the full RF bandwidth centred on the carrier (TS-2000 FW semantics — FW6000 =
  * ±3 kHz sidebands), so the cutoff is likewise half.  SSB/DIGI: the sideband is
- * selected in the phasing demod, so the cutoff equals the audio bandwidth. */
+ * selected in the phasing demod, so without a lower edge the filter stays
+ * centred on the carrier and the cutoff equals the audio bandwidth; with one
+ * (low cut, IF shift) the filter covers lo..hi of the wanted sideband only. */
 static void chan_set_width(DSP_State_t *dsp)
 {
   uint32_t sr  = dsp->sample_rate ? dsp->sample_rate : 48000U;
   bool  narrow = (dsp->mode == MODE_CW) && (dsp->bw_hz < 499.5f);
-  float cutoff = (dsp->mode == MODE_CW || dsp->mode == MODE_AM)
-                   ? (dsp->bw_hz * 0.5f) : dsp->bw_hz;
+  float cutoff = dsp->bw_hz;
+  int32_t centre = dsp->pb_shift_hz;
+  switch (dsp->mode)
+  {
+    case MODE_CW:
+      centre += dsp->cw_reverse ? -(int32_t)dsp->cw_pitch_hz : (int32_t)dsp->cw_pitch_hz;
+      cutoff *= 0.5f;
+      break;
+    case MODE_AM:
+      cutoff *= 0.5f;
+      break;
+    case MODE_USB:
+    case MODE_LSB:
+    case MODE_DIGU:
+    case MODE_DIGL: {
+      int32_t side = (dsp->mode == MODE_LSB || dsp->mode == MODE_DIGL) ? -1 : 1;
+      int32_t hi = (int32_t)dsp->bw_hz + side * dsp->pb_shift_hz;
+      int32_t lo = dsp->lo_cut_hz      + side * dsp->pb_shift_hz;
+      if (hi < 100)      hi = 100;
+      if (lo > hi - 100) lo = hi - 100;
+      if (lo > 0) { centre = side * ((lo + hi) / 2); cutoff = (float)(hi - lo) * 0.5f; }
+      else        { centre = 0;                      cutoff = (float)hi; }
+      break;
+    }
+    default:
+      break;
+  }
+  dsp->pb_centre_hz = centre;
+  rx_retune(dsp);
   if (narrow) {
     CwNarrow_SetBW(dsp->bw_hz, sr);
     if (!dsp->cw_narrow) CwNarrow_Reset();
@@ -1069,10 +1112,8 @@ void DSP_Init(DSP_State_t *dsp, uint32_t sample_rate)
 
   NCO_SetFrequency(&dsp->nco,    0, sample_rate);
   NCO_SetFrequency(&dsp->nco_if, 0, sample_rate);
-  /* CW post-FIR re-centre shift: +pitch (CW-N).  Kept in sync by
-   * DSP_SetCWPitch / DSP_SetCWReverse; memset above cleared cw_reverse. */
+  NCO_SetFrequency(&dsp->nco_post, 0, sample_rate);
   dsp->cw_pitch_hz = 700U;
-  NCO_SetFrequency(&dsp->nco_cw_shift, 700, sample_rate);
 
   float bw = 6000.0f / (float)sample_rate;
   ChanFilter_Reset(&dsp->chan);
@@ -1189,11 +1230,18 @@ void DSP_SetSquelch(DSP_State_t *dsp, uint8_t sq)
   }
 }
 
-void DSP_SetIFShift(DSP_State_t *dsp, int32_t if_shift_hz, uint32_t sample_rate)
+/* tune_hz: listening frequency minus the tuned centre (marker, RIT), + = up.
+ * lo_cut_hz: lower audio edge in SSB/DIGI.  shift_hz: moves the filter only. */
+void DSP_SetTuning(DSP_State_t *dsp, int32_t tune_hz, int32_t lo_cut_hz, int32_t shift_hz)
 {
-  /* USER CODE BEGIN DSP_SetIFShift_0 */
-  NCO_SetFrequency(&dsp->nco_if, if_shift_hz, sample_rate);
-  /* USER CODE END DSP_SetIFShift_0 */
+  dsp->tune_hz = tune_hz;
+  if (lo_cut_hz != dsp->lo_cut_hz || shift_hz != dsp->pb_shift_hz) {
+    dsp->lo_cut_hz   = lo_cut_hz;
+    dsp->pb_shift_hz = shift_hz;
+    chan_set_width(dsp);
+  } else {
+    rx_retune(dsp);
+  }
 }
 
 void DSP_SetMode(DSP_State_t *dsp, SDR_Mode_t mode, uint32_t sample_rate)
@@ -1290,17 +1338,8 @@ void DSP_SetTxPassband(DSP_State_t *dsp, float hp_hz, float lp_hz)
 }
 
 /* ── CW pitch / reverse / sidetone ─────────────────────────────────────────
- * Pitch drives (a) the TX carrier/sidetone NCO and (b) the RX post-FIR
- * re-centre shift (nco_cw_shift, step 5d in DSP_Process).  The matching
- * −pitch pre-shift lives in eff_if (csdr_apply_nco_if), so both must be
- * updated together when pitch or reverse changes. */
-
-static void cw_program_shift_nco(DSP_State_t *dsp, uint32_t sample_rate)
-{
-  int32_t f = dsp->cw_reverse ? -(int32_t)dsp->cw_pitch_hz
-                              :  (int32_t)dsp->cw_pitch_hz;
-  NCO_SetFrequency(&dsp->nco_cw_shift, f, sample_rate);
-}
+ * Pitch drives (a) the TX carrier/sidetone NCO and (b) the place of the RX
+ * passband (chan_set_width). */
 
 void DSP_SetCWPitch(DSP_State_t *dsp, uint16_t pitch_hz, uint32_t sample_rate)
 {
@@ -1309,13 +1348,13 @@ void DSP_SetCWPitch(DSP_State_t *dsp, uint16_t pitch_hz, uint32_t sample_rate)
   uint32_t inc = (uint32_t)((int64_t)pitch_hz * (int64_t)4294967296LL / (int64_t)sample_rate);
   dsp->tx.cw_bfo_inc = inc;
   dsp->cw_pitch_hz   = pitch_hz;
-  cw_program_shift_nco(dsp, sample_rate);
+  if (dsp->mode == MODE_CW) chan_set_width(dsp);
 }
 
 void DSP_SetCWReverse(DSP_State_t *dsp, bool reverse)
 {
   dsp->cw_reverse = reverse;
-  cw_program_shift_nco(dsp, dsp->sample_rate ? dsp->sample_rate : 48000U);
+  if (dsp->mode == MODE_CW) chan_set_width(dsp);
 }
 
 /* ── Static DC offset ───────────────────────────────────────────────────────
@@ -1690,8 +1729,8 @@ void DSP_Process(DSP_State_t *dsp,
       }
     }
 
-    /* ── 4b. IF shift – independent passband tuning, applied after FFT so the
-     *         waterfall/spectrum always centres on the VFO frequency. */
+    /* ── 4b. Passband centre (marker, RIT, IF shift, low cut, CW pitch) to 0 Hz,
+     *         after the FFT so the waterfall always centres on the VFO frequency. */
     NCO_Step(&dsp->nco_if);
     float shift_i = mix_i * dsp->nco_if.cos_val - mix_q * dsp->nco_if.sin_val;
     float shift_q = mix_i * dsp->nco_if.sin_val + mix_q * dsp->nco_if.cos_val;
@@ -1747,23 +1786,19 @@ void DSP_Process(DSP_State_t *dsp,
       }
     }
 
-    /* ── 5d. CW passband re-centre — eff_if carries an extra −pitch (CW-N,
-     *        +pitch for CW-R, see csdr_apply_nco_if) so the IF LPF above is
-     *        centred on the correctly-tuned signal.  Shift the filtered
-     *        baseband back by ±pitch so the product detector below yields
-     *        the sidetone pitch again: the net audio mapping (tone = offset
-     *        from dial) is identical to the unshifted chain, only the filter
-     *        window moved from [0, bw] to pitch ± bw/2.
-     *        Residual LO/DC leakage sits at −pitch here — outside the LPF
+    /* ── 5d. Move the filtered passband back to where it was (nco_post), so the
+     *        tone of a signal is its distance from the dial whatever the place
+     *        of the filter.  AM needs no such thing: the envelope is the same.
+     *        CW: residual LO/DC leakage sits at −pitch here — outside the LPF
      *        passband — and lands on 0 Hz audio after this shift, where the
      *        post-demod DC blocker (7b) removes it: it can never appear as
      *        a tone at the pitch frequency (the old envelope+BFO CW demod
      *        failure mode).  Taps 5b/5c above use |·|², which is invariant
      *        under this rotation, so they stay pre-shift. */
-    if (dsp->mode == MODE_CW) {
-      NCO_Step(&dsp->nco_cw_shift);
-      float cwr_i = filt_i * dsp->nco_cw_shift.cos_val - filt_q * dsp->nco_cw_shift.sin_val;
-      float cwr_q = filt_i * dsp->nco_cw_shift.sin_val + filt_q * dsp->nco_cw_shift.cos_val;
+    if (dsp->pb_centre_hz != 0 && dsp->mode != MODE_AM) {
+      NCO_Step(&dsp->nco_post);
+      float cwr_i = filt_i * dsp->nco_post.cos_val - filt_q * dsp->nco_post.sin_val;
+      float cwr_q = filt_i * dsp->nco_post.sin_val + filt_q * dsp->nco_post.cos_val;
       filt_i = cwr_i;
       filt_q = cwr_q;
     }

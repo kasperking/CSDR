@@ -244,7 +244,7 @@ NCO down-mix                 32-bit phase acc, 1024-entry LUT, supports −freq
   ↓
 FFT accumulate               Hann window → arm_cfft_f32 → mag² per bin
   ↓
-IF-shift NCO mix             programmable IF/RIT shift
+IF-shift NCO mix             RIT, and passband centre (low cut, IF shift, CW pitch) to 0 Hz; moved back after the filter
   ↓
 Channel filter (I and Q)     255-tap Hann-windowed sinc, folded (ChanFilter_t), 2.65 ms delay
                              −6 dB at the BW edge, −56 dB 600 Hz further out

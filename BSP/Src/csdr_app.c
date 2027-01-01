@@ -910,7 +910,7 @@ void CSDR_Init(void)
   DSP_SetNotch(&g_dsp, g_sdr.notch_on, (float)g_sdr.notch_hz);
   DSP_SetTone(&g_dsp, g_sdr.bass_db, g_sdr.treble_db);
   DSP_SetFrequency(&g_dsp, CSDR_RxLoOffset(), CSDR_AUDIO_SAMPLE_RATE);
-  DSP_SetIFShift(&g_dsp, (int32_t)g_sdr.if_shift_hz, CSDR_AUDIO_SAMPLE_RATE);
+  csdr_apply_nco_if();
   DSP_SetMode(&g_dsp, g_sdr.mode, CSDR_AUDIO_SAMPLE_RATE);
   DSP_SetBW(&g_dsp, (float)g_sdr.bw_hz);
   DSP_SetIQCorr(&g_dsp, g_sdr.iq_gain, g_sdr.iq_phase);
@@ -2370,7 +2370,7 @@ void CSDR_Loop(void)
       DSP_SetBW(&g_dsp, (float)g_sdr.bw_hz);
       AGC_SetMode(&g_dsp.agc, g_sdr.mode, g_sdr.agc_speed, CSDR_AUDIO_SAMPLE_RATE);
       csdr_on_mode_changed(old_mode);
-      g_sdr.cat_rit_dirty = true;  /* recompute nco_if with updated sl_sign for new mode */
+      g_sdr.cat_rit_dirty = true;
     }
     if (g_sdr.cat_tx_dirty) {
       g_sdr.cat_tx_dirty = false;
@@ -2386,11 +2386,6 @@ void CSDR_Loop(void)
     }
     if (g_sdr.cat_rit_dirty) {
       g_sdr.cat_rit_dirty = false;
-      /* nco_if = marker offset + IF shift + RIT + SL contribution.
-       * SL (low-cut) shifts the passband centre away from DC:
-       *   USB/CW/DIGU: +sl_hz (passband starts above carrier)
-       *   LSB/DIGL:    -sl_hz (passband starts below carrier)
-       *   AM/FM:        0     (symmetric / fixed filter, no low cut) */
       csdr_apply_nco_if();
     }
     /* Debounced freq save: write flash 3 s after the last freq change,
@@ -2904,7 +2899,7 @@ static void csdr_factory_reset(void)
   DSP_SetTxPassband(&g_dsp, 200.0f, 2800.0f);
   DSP_SetNotch(&g_dsp, false, 1000.0f);
   DSP_SetFrequency(&g_dsp, CSDR_RxLoOffset(), CSDR_AUDIO_SAMPLE_RATE);
-  DSP_SetIFShift(&g_dsp, 0, CSDR_AUDIO_SAMPLE_RATE);
+  csdr_apply_nco_if();
   DSP_SetMode(&g_dsp, MODE_USB, CSDR_AUDIO_SAMPLE_RATE);
   DSP_SetBW(&g_dsp, 3000.0f);
   AGC_SetMode(&g_dsp.agc, MODE_USB, true, CSDR_AUDIO_SAMPLE_RATE);
@@ -3707,24 +3702,24 @@ static void csdr_update_spectrum(void)
    * side (used by CW whose passband is offset to pitch ± bw/2). */
   float bw_lo_ratio = 0.0f, bw_hi_ratio = 0.0f;
   if (g_dsp.sample_rate > 0U && g_sdr.bw_hz > 0U) {
-    float sr   = (float)g_dsp.sample_rate;
-    float full = (float)g_sdr.bw_hz / sr;
-    float half = full * 0.5f;
+    float sr = (float)g_dsp.sample_rate;
+    int32_t bw = (int32_t)g_sdr.bw_hz, sh = (int32_t)g_sdr.if_shift_hz;
+    int32_t lo, hi;                      /* edges above the listening frequency */
     switch (g_sdr.mode) {
       case MODE_LSB:
-      case MODE_DIGL: bw_lo_ratio = full; bw_hi_ratio = 0.0f; break;
+      case MODE_DIGL: lo = -bw + sh; hi = -(int32_t)g_sdr.sl_hz + sh; if (hi > 0) hi = 0; break;
       case MODE_USB:
-      case MODE_DIGU: bw_lo_ratio = 0.0f; bw_hi_ratio = full; break;
+      case MODE_DIGU: lo = (int32_t)g_sdr.sl_hz + sh; hi = bw + sh;  if (lo < 0) lo = 0; break;
       case MODE_CW: {
-        /* Passband centred on the pitch (bw_hz = full CW filter width):
-         * pitch − bw/2 .. pitch + bw/2 above the dial (mirrored for CW-R). */
-        float p = (float)g_sdr.cw_pitch_hz / sr;
-        if (g_sdr.cw_reverse) { bw_lo_ratio = p + half;    bw_hi_ratio = -(p - half); }
-        else                  { bw_lo_ratio = -(p - half); bw_hi_ratio = p + half;    }
+        int32_t p = g_sdr.cw_reverse ? -(int32_t)g_sdr.cw_pitch_hz : (int32_t)g_sdr.cw_pitch_hz;
+        lo = p + sh - bw / 2; hi = p + sh + bw / 2;
         break;
       }
-      default:        bw_lo_ratio = half; bw_hi_ratio = half;  break;
+      default:        lo = sh - bw / 2; hi = sh + bw / 2; break;
     }
+    int32_t rit = g_cat.rit_on ? (int32_t)g_sdr.rit_hz : 0;
+    bw_lo_ratio = -(float)(lo + rit) / sr;
+    bw_hi_ratio =  (float)(hi + rit) / sr;
   }
   RuntimeDiag_UiSectionBegin(RUNTIME_DIAG_UI_SPECTRUM);
   uint32_t centre;
@@ -4087,17 +4082,13 @@ static void menu_apply_cb(void)
     RTTY_Configure(g_rtty_baud_x100[rtty_baud], g_rtty_shift_hz[rtty_shift]);
     csdr_rtty_update_ui_tones();   /* space marker follows the shift */
   }
-  /* CW settings apply.  Pitch/reverse also move the eff_if pre-shift that
-   * centres the IF LPF on the tuned signal — recompute nco_if in CW mode. */
   if (cw_pitch != g_sdr.cw_pitch_hz) {
     g_sdr.cw_pitch_hz = cw_pitch;
     DSP_SetCWPitch(&g_dsp, cw_pitch, CSDR_AUDIO_SAMPLE_RATE);
-    if (g_sdr.mode == MODE_CW) csdr_apply_nco_if();
   }
   if (cw_rev != g_sdr.cw_reverse) {
     g_sdr.cw_reverse = cw_rev;
     DSP_SetCWReverse(&g_dsp, cw_rev);
-    if (g_sdr.mode == MODE_CW) csdr_apply_nco_if();
   }
   g_sdr.sidetone_vol = sidetone;   /* used at the next CW key-down */
   if (cw_filter != g_sdr.cw_filter_hz) {
@@ -4278,36 +4269,15 @@ static void csdr_vox_poll(void)
  *  Dual-VFO helpers
  * ══════════════════════════════════════════════════════════ */
 
-/* Recompute and apply DSP nco_if from current g_sdr state.
- * Call whenever mode, sl_hz, if_shift_hz, rit, or marker_offset changes via a
+/* Give the DSP the listening frequency and passband place from g_sdr.
+ * Call whenever sl_hz, if_shift_hz, rit, or marker_offset changes via a
  * direct (non-deferred) path — e.g. physical key presses, VFO swap.
  * CAT-deferred path uses cat_rit_dirty. */
 static void csdr_apply_nco_if(void)
 {
-  int32_t sl_sign = 0;
-  if (g_sdr.mode == MODE_USB || g_sdr.mode == MODE_DIGU)
-      sl_sign = +1;
-  else if (g_sdr.mode == MODE_LSB || g_sdr.mode == MODE_DIGL)
-      sl_sign = -1;
-  /* CW: pre-shift by −pitch (CW-N; +pitch for CW-R) so the IF LPF is centred
-   * on the correctly-tuned signal at dial±pitch; DSP_Process step 5d shifts
-   * the filtered baseband back, so the audio tone mapping is unchanged.
-   * Computed statelessly from g_sdr.mode/pitch on every call — no stale term
-   * can leak into other modes.  SL (SSB lo-cut) is excluded in CW: it would
-   * drag the signal off the filter centre. */
-  int32_t cw_shift = 0;
-  if (g_sdr.mode == MODE_CW)
-      cw_shift = g_sdr.cw_reverse ? +(int32_t)g_sdr.cw_pitch_hz
-                                  : -(int32_t)g_sdr.cw_pitch_hz;
-  /* Marker sign: NCO_Step applies exp(−j·ω·t) (see DSP_SetFrequency), so
-   * listening at +offset ABOVE the LO (right of spectrum center) requires
-   * programming −offset into nco_if. */
-  int32_t eff_if = -g_sdr.marker_offset_hz
-                 + (int32_t)g_sdr.if_shift_hz
-                 + (g_cat.rit_on ? (int32_t)g_sdr.rit_hz : 0)
-                 + sl_sign * (int32_t)g_sdr.sl_hz
-                 + cw_shift;
-  DSP_SetIFShift(&g_dsp, eff_if, CSDR_AUDIO_SAMPLE_RATE);
+  /* Marker and RIT move the listening frequency: + = above the LO centre. */
+  DSP_SetTuning(&g_dsp, g_sdr.marker_offset_hz + (g_cat.rit_on ? (int32_t)g_sdr.rit_hz : 0),
+                (int32_t)g_sdr.sl_hz, (int32_t)g_sdr.if_shift_hz);
 }
 
 /* ── Spectrum marker (Track mode) helpers ─────────────────────
@@ -4557,7 +4527,7 @@ static void     cat_set_mode(uint8_t m)
   if (mode_changed || !is_am_fm) {
     g_sdr.bw_hz = default_bw_for_mode(new_mode);
   }
-  /* sl_hz unconditional: stale lo-cut shifts eff_if and breaks FT8 decode. */
+  /* sl_hz unconditional: a stale low cut would hide FT8 signals. */
   g_sdr.sl_hz = 0U;
   if (!g_sdr.cat_mode_dirty) s_cat_old_mode = g_sdr.mode;
   g_sdr.mode = new_mode;
@@ -5476,7 +5446,7 @@ static void cat_set_rit_hz(int32_t hz)
   if (hz > 9999)  hz = 9999;
   if (hz < -9999) hz = -9999;
   g_sdr.rit_hz = (int16_t)hz;
-  g_sdr.cat_rit_dirty = true;  /* recompute nco_if = if_shift_hz + (rit_on ? rit_hz : 0) */
+  g_sdr.cat_rit_dirty = true;
   g_sdr.display_dirty |= (DIRTY_VFO | DIRTY_SBR);
 }
 static void cat_set_step(uint32_t hz)
@@ -5499,7 +5469,7 @@ static void cat_set_if_shift(int32_t hz)
   if (hz >  9999) hz =  9999;
   if (hz < -9999) hz = -9999;
   g_sdr.if_shift_hz = (int16_t)hz;
-  g_sdr.cat_rit_dirty = true;  /* nco_if = if_shift_hz + (rit_on ? rit_hz : 0) */
+  g_sdr.cat_rit_dirty = true;
   g_sdr.display_dirty |= DIRTY_VFO;
 }
 
@@ -5509,7 +5479,7 @@ static void cat_set_lo_cut(uint32_t hz)
 {
   if (hz > 9999U) hz = 9999U;
   g_sdr.sl_hz = hz;
-  g_sdr.cat_rit_dirty = true;  /* nco_if recomputed with updated sl_sign * sl_hz */
+  g_sdr.cat_rit_dirty = true;
   g_sdr.display_dirty |= DIRTY_VFO;
 }
 static uint32_t cat_get_lo_cut(void) { return g_sdr.sl_hz; }
