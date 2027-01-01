@@ -640,5 +640,6 @@ Editable via Menu → Calibration:
 | `BSP/Src/usb_cat.c` | CAT protocol handler |
 | `BSP/Src/usb_audio.c` | USB Audio streaming, ring buffer, drift correction |
 | `tools/hw_config.py` | Hardware config generator |
+| `tools/csdr_control/` | PC control program (start with `tools/csdr_control.bat`): spectrum from USB audio, tuning, radio settings, boot logo. Uses the 0xFF commands 0x10-0x14 in `usb_flash_proto.h`, firmware v1.19 or later for the settings |
 | `tools/audio_diag.py` | Audio/USB measurements, stack and crash record over ST-Link |
 | `tools/lcd_shot.py` | Screenshot read back from the LCD (`LCD_SHOT_ENABLE 1`) |
