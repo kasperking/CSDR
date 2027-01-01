@@ -158,6 +158,7 @@ typedef struct {
   int16_t  rx_hist[2][2];     /* last two I/Q frames of the previous block */
   uint32_t rx_stretch;        /* blocks sent one sample longer             */
   uint32_t rx_squeeze;        /* blocks sent one sample shorter            */
+  volatile bool tx_mute;      /* PC muted its CSDR playback device (USB IRQ) */
 } USB_Audio_Handle_t;
 
 /* Exported variables --------------------------------------------------------*/

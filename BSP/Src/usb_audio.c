@@ -271,8 +271,9 @@ void USB_Audio_WriteTX(USB_Audio_Handle_t *au,
     au->tx_overrun++;
     return;
   }
+  const uint8_t keep = au->tx_mute ? 0x00U : 0xFFU;   /* muted: silence, same timing */
   for (uint16_t i = 0U; i < len; i++) {
-    au->tx_ring[au->tx_wr] = src[i];
+    au->tx_ring[au->tx_wr] = src[i] & keep;
     au->tx_wr = (uint16_t)((au->tx_wr + 1U) % USB_AUDIO_RING_SIZE);
   }
   au->tx_count = (uint16_t)(au->tx_count + len);

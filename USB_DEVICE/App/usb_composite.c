@@ -113,6 +113,10 @@ static uint8_t               s_cdc_line_coding[7] =
     0x08 };                  /* 8 data bits*/
 static uint8_t s_cdc_cmd_opcode = 0xFFU;
 static uint8_t s_cdc_cmd_length = 0U;
+/* Mute of the two feature units (0 = PC playback, 1 = capture).  Only playback
+ * acts on it; capture just reads back what the PC has set. */
+static uint8_t s_fu_mute[2]   = { 0U, 0U };
+static uint8_t s_ac_set_idx   = 0xFFU;   /* unit of the SET_CUR on its way */
 
 /* CDC class request codes come from usbd_cdc.h (via usb_composite.h) */
 
@@ -399,12 +403,16 @@ static uint8_t CDC_Setup(USBD_HandleTypeDef *pdev, USBD_SetupReqTypedef *req)
 
 static uint8_t Comp_AC_Setup(USBD_HandleTypeDef *pdev, USBD_SetupReqTypedef *req)
 {
+  uint8_t unit = (uint8_t)(req->wIndex >> 8);
+  uint8_t fu   = (unit == UNIT_FU_OUT) ? 0U : (unit == UNIT_FU_IN) ? 1U : 0xFFU;
+  bool    mute = (fu != 0xFFU) && ((uint8_t)(req->wValue >> 8) == 0x01U);   /* MUTE_CONTROL */
+
   switch (req->bRequest) {
     case AC_GET_CUR:
     case AC_GET_MIN:
     case AC_GET_MAX:
     case AC_GET_RES:
-      s_ac_scratch[0] = 0U;
+      s_ac_scratch[0] = (mute && req->bRequest == AC_GET_CUR) ? s_fu_mute[fu] : 0U;
       s_ac_scratch[1] = 0U;
       USBD_CtlSendData(pdev, s_ac_scratch,
                         (req->wLength < 2U) ? req->wLength : 2U);
@@ -412,7 +420,9 @@ static uint8_t Comp_AC_Setup(USBD_HandleTypeDef *pdev, USBD_SetupReqTypedef *req
 
     case AC_SET_CUR: {
       uint16_t ln = req->wLength;
+      if (ln == 0U) break;
       if (ln > sizeof(s_ac_scratch)) ln = sizeof(s_ac_scratch);
+      s_ac_set_idx = mute ? fu : 0xFFU;
       USBD_CtlPrepareRx(pdev, s_ac_scratch, ln);
       break;
     }
@@ -430,6 +440,10 @@ static uint8_t Comp_EP0_RxReady(USBD_HandleTypeDef *pdev)
   if (s_cdc_cmd_opcode == CDC_SET_LINE_CODING) {
     s_cdc_cmd_opcode = 0xFFU;
     s_cdc_cmd_length = 0U;
+  } else if (s_ac_set_idx != 0xFFU) {
+    s_fu_mute[s_ac_set_idx] = (s_ac_scratch[0] != 0U) ? 1U : 0U;
+    s_ac_set_idx = 0xFFU;
+    g_usb_audio.tx_mute = (s_fu_mute[0] != 0U);
   }
   return USBD_OK;
 }
@@ -460,6 +474,9 @@ static uint8_t Comp_DeInit(USBD_HandleTypeDef *pdev, uint8_t cfgidx)
     pdev->ep_out[COMP_EP_AUDIO_OUT & 0x0FU].is_used = 0U;
     s_as_out_alt = 0U;
   }
+  s_fu_mute[0] = s_fu_mute[1] = 0U;   /* the next host sets its own */
+  s_ac_set_idx = 0xFFU;
+  g_usb_audio.tx_mute = false;
   CDC_Close(pdev);
   USB_Audio_SetStreaming(&g_usb_audio, 0);
   return USBD_OK;
@@ -537,10 +554,10 @@ static uint8_t Comp_Setup(USBD_HandleTypeDef *pdev, USBD_SetupReqTypedef *req)
         return USBD_OK;
 
       case USB_REQ_GET_INTERFACE: {
-        uint8_t alt = 0U;
-        if (ifnum == COMP_IF_AS_OUT) alt = s_as_out_alt;
-        else if (ifnum == COMP_IF_AS_IN) alt = s_as_in_alt;
-        USBD_CtlSendData(pdev, &alt, 1U);
+        /* Not a local: the USB IRQ reads the buffer after this has returned. */
+        s_ac_scratch[0] = (ifnum == COMP_IF_AS_OUT) ? s_as_out_alt
+                        : (ifnum == COMP_IF_AS_IN)  ? s_as_in_alt : 0U;
+        USBD_CtlSendData(pdev, s_ac_scratch, 1U);
         return USBD_OK;
       }
 
@@ -548,6 +565,9 @@ static uint8_t Comp_Setup(USBD_HandleTypeDef *pdev, USBD_SetupReqTypedef *req)
         s_ac_scratch[0] = 0U;
         s_ac_scratch[1] = 0U;
         USBD_CtlSendData(pdev, s_ac_scratch, 2U);
+        return USBD_OK;
+
+      case USB_REQ_CLEAR_FEATURE:   /* clear halt: the core has done it and answered */
         return USBD_OK;
 
       default:

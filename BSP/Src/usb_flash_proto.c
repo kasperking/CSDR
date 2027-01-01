@@ -249,13 +249,24 @@ void FlashProto_Init(void)
     dbg_fp_last_status = 0U;
 }
 
+/* USB ISR only.  A frame that stopped half way (host tool closed) would swallow
+ * all CAT traffic and take it for the rest of its payload: give up 1 s after its first byte. */
+#define FP_RX_TIMEOUT_MS  1000U
+static uint32_t s_rx_tick;   /* first byte of the frame */
+
 bool FlashProto_IsActive(void)
 {
+    if ((s_state == FPS_HDR || s_state == FPS_DATA) &&
+        (HAL_GetTick() - s_rx_tick) > FP_RX_TIMEOUT_MS) {
+        reset_assembler();
+        dbg_fp_err_frames++;
+    }
     return s_state != FPS_IDLE;
 }
 
 void FlashProto_Receive(const uint8_t *data, uint16_t len)
 {
+    if (s_state == FPS_IDLE) s_rx_tick = HAL_GetTick();
     for (uint16_t i = 0U; i < len; i++) {
         uint8_t b = data[i];
 

@@ -27,7 +27,7 @@
   *  │ SM   │ Signal meter (DSP power)     │ REAL   │ SM00012;              │
   *  │ VS   │ Active VFO select            │ REAL   │ VS0; / VS1;           │
   *  │ FR   │ RX VFO route                 │ REAL   │ FR0; / FR1;           │
-  *  │ FT   │ TX VFO / split               │ REAL   │ FT0; / FT1;           │
+  *  │ FT   │ TX VFO (split if not FR)     │ REAL   │ FT0; / FT1;           │
   *  │ SP   │ Split on/off                 │ REAL   │ SP0; / SP1;           │
   *  │ DC   │ Dual-VFO + split             │ REAL   │ DC00; / DC11;         │
   *  │ RT   │ RIT on/off                   │ REAL   │ RT0; / RT1;           │
@@ -51,6 +51,7 @@
   *  │ RM   │ TX meter (SWR/COMP/ALC)      │ REAL*  │ RM1/RM3 live, COMP 0  │
   *  │ RL   │ NR level                     │ REAL   │ RL0n; live nr_level   │
   *  │ BC   │ Beat canceller               │ REAL   │ BC0-2; DSP auto-notch │
+  *  │ SA   │ Satellite mode               │ STUB   │ SA0000000; (off)      │
   *  │ TS   │ TF-SET                       │ STUB   │ TS0; (fixed off)      │
   *  │ IS   │ IF shift                     │ REAL   │ IS0±nnnn; live        │
   *  │ XT   │ XIT on/off                   │ STUB   │ XT0; (fixed off)      │
@@ -97,6 +98,7 @@ extern "C" {
 
 /* Exported defines ----------------------------------------------------------*/
 #define CAT_BUF_SIZE      128U   /* Max command length */
+#define CAT_RX_BUF_SIZE   512U   /* Received, not yet parsed (one 10 ms tick) */
 #define CAT_TX_BUF_SIZE   128U   /* Response buffer    */
 #define CAT_FIFO_SIZE      16U   /* Pending responses  */
 
@@ -191,8 +193,9 @@ typedef struct {
 
 /** CAT driver state */
 typedef struct {
-  char     rx_buf[CAT_BUF_SIZE];
+  char     rx_buf[CAT_RX_BUF_SIZE];
   uint16_t rx_len;
+  bool     rx_skip;                /*!< rx_buf was full: ignore up to ';' */
   char     tx_buf[CAT_TX_BUF_SIZE];
   uint8_t  ai_level;               /*!< 0=off, 1=AI1, 2=AI2      */
   uint32_t last_freq;
@@ -342,8 +345,8 @@ extern volatile uint32_t dbg_resp_null_drop;                 /*!< responses bloc
  *  dbg_cdc_busy_skips:    FlushTX deferred: CDC IN busy, out[] not overwritten.
  *                         Non-zero = IsBusy guard firing (data NOT dropped, retried).
  *                         Reset to 0 on each CAT_Init (USB reconnect).
- *  dbg_fifo_high_water:   Peak s_tx_fifo fill level in bytes (max 511).
- *                         Watch: if approaching 512 under flrig, increase FIFO.
+ *  dbg_fifo_high_water:   Peak s_tx_fifo fill level in bytes (max 2047).
+ *                         Watch: if approaching 2048 under flrig, increase FIFO.
  *                         Reset to 0 on each CAT_Init (USB reconnect).
  *  dbg_cat_pending_bytes: Live bytes currently queued in s_tx_fifo.
  *                         Non-zero = data waiting to be flushed. Healthy: ≤64 bytes.
@@ -363,7 +366,7 @@ extern volatile uint32_t dbg_cdc_stuck_timeout; /*!< IsBusy held > 10ms — stal
  * TX FIFO bracket (0xCCCC/0xDDDD):
  *  dbg_fifo_guard_pre  must always read 0xCCCCCCCC after CAT_Init.
  *  dbg_fifo_guard_post must always read 0xDDDDDDDD after CAT_Init.
- *  These bracket s_tx_fifo[512] in .bss — any OOB write into the FIFO's
+ *  These bracket s_tx_fifo[] in .bss — any OOB write into the FIFO's
  *  memory region that doesn't go through the FIFO API will show here.
  *
  * dbg_guard_status bit map (checked every CAT_FlushTX call, ≈1 ms):

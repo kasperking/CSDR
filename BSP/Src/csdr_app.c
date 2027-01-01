@@ -2232,7 +2232,7 @@ void CSDR_Loop(void)
 
   if (now - t_cat    >= 10U) {
     t_cat = now;
-    if (g_sdr.usb_mode != 0U) CAT_Process(&g_cat);
+    if (g_sdr.usb_mode != 0U) CAT_Process(&g_cat); else CAT_DropPending(&g_cat);
     /* Before the dirty-flag consumers, so a re-key queued in the same tick
      * lands on up-to-date hardware state. */
     csdr_tx_seq_poll(now);
@@ -2436,9 +2436,10 @@ void CSDR_SysTickCallback(void)
  * ══════════════════════════════════════════════════════════ */
 void CSDR_CDC_Receive(uint8_t *buf, uint32_t len)
 {
-  if (len > 0U && (buf[0] == FLASH_PROTO_MAGIC || FlashProto_IsActive())) {
+  bool fp = FlashProto_IsActive();   /* first: it also ends a stale frame */
+  if (len > 0U && (fp || buf[0] == FLASH_PROTO_MAGIC)) {
       FlashProto_Receive(buf, (uint16_t)len);
-  } else {
+  } else if (g_sdr.usb_mode != 0U) {   /* Off: an old TX; must not wait for On */
       CAT_Receive(&g_cat, buf, (uint16_t)len);
   }
 }
@@ -2459,9 +2460,12 @@ void CSDR_CDC_ResetCAT(void)
   __set_BASEPRI(0x20U);
   saved_cb     = g_cat.cb;
   g_cat.rx_len = 0U;
+  /* RIT and split belong to the radio, not to the USB connection. */
+  bool rit = g_cat.rit_on, split = g_cat.split_on;
   __set_BASEPRI(0U);
   CAT_Init(&g_cat, &saved_cb);
-  csdr_rit_sync();   /* CAT_Init cleared rit_on: a USB disconnect must not kill RIT */
+  g_cat.rit_on   = rit;
+  g_cat.split_on = split;
   /* If a freq change was pending (not yet flushed by debounce timer), save on next loop tick */
   if (s_freq_save_tick) s_save_on_disconnect = true;
   /* Open a 500ms window to suppress SAI stop/start volume apply during flrig init */
@@ -4142,6 +4146,8 @@ static void csdr_marker_clamp_span(void)
   g_sdr.display_dirty |= DIRTY_VFO;
 }
 
+static bool s_rit_on_other = false;   /* g_cat.rit_on of the inactive VFO */
+
 /* Swap active ↔ inactive VFO and apply new active state to hardware */
 static void csdr_vfo_swap(void)
 {
@@ -4175,6 +4181,7 @@ static void csdr_vfo_swap(void)
   g_sdr.active_vfo ^= 1U;
   /* Keep CAT routing state in sync so VS; query and AI IF-frame reflect reality */
   g_cat.active_vfo = g_sdr.active_vfo;
+  s_rit_on_other = g_cat.rit_on;
   csdr_rit_sync();   /* RIT on/off follows the swapped-in VFO's offset */
   SDR_Mode_t old_mode = g_sdr.vfo_b.mode;
 
@@ -4194,7 +4201,13 @@ static void csdr_vfo_swap(void)
  * These keep g_sdr.vfo_b and g_sdr.active_vfo in sync with CAT commands
  * so UI state and Hamlib/flrig/WSJT-X always agree.
  * ─────────────────────────────────────────────────────────────────────────*/
-static void     cat_set_vfo_b_freq(uint32_t hz) { g_sdr.vfo_b.freq_hz = hz; g_sdr.display_dirty |= DIRTY_VFO; }
+static void     cat_set_vfo_b_freq(uint32_t hz)
+{
+  uint8_t b = BPF_FreqToBand(hz);
+  g_sdr.vfo_b.freq_hz = hz;
+  if (b != 0xFFU) g_sdr.vfo_b.band_idx = b;
+  g_sdr.display_dirty |= DIRTY_VFO;
+}
 static void     cat_set_vfo_b_mode(uint8_t m)
 {
     g_sdr.vfo_b.mode  = (SDR_Mode_t)m;
@@ -4211,22 +4224,15 @@ static uint32_t cat_get_vfo_b_lo_cut(void)         { return g_sdr.vfo_b.sl_hz; }
 
 /* VS/FR/DC handler: real VFO swap with deferred hardware update.
  * Same logic as csdr_vfo_swap() but non-blocking (dirty flags, not direct I2C).
- * In split mode the LO must stay on the RX VFO, so only update the tracking
- * label — the user tunes VFO B via FB SET without retuning the receiver. */
+ * In split the receiver moves too and TX goes to the other VFO: a label change
+ * alone left A and B with each other's frequency. */
 static void cat_set_active_vfo(uint8_t vfo)
 {
   if (vfo == g_sdr.active_vfo) return;
-  if (g_sdr.tx_mode && !g_cat.split_on) {
+  if (g_sdr.tx_mode) {
     /* Full swap mid-over would move carrier + mode (F-02): refuse, and keep
      * the CAT view (set by the parser before this callback) truthful. */
     g_cat.active_vfo = g_sdr.active_vfo;
-    return;
-  }
-  if (g_cat.split_on) {
-    /* Split: don't retune — only update display label */
-    g_sdr.active_vfo  = vfo;
-    g_cat.active_vfo  = vfo;
-    g_sdr.display_dirty |= DIRTY_VFO;
     return;
   }
   /* Full swap: exchange active ↔ inactive VFO storage, then defer hardware */
@@ -4252,6 +4258,9 @@ static void cat_set_active_vfo(uint8_t vfo)
   g_sdr.vfo_b       = tmp;
   g_sdr.active_vfo ^= 1U;
   g_cat.active_vfo   = g_sdr.active_vfo;
+  bool rit = g_cat.rit_on;       /* RIT on/off goes with its VFO */
+  g_cat.rit_on  = s_rit_on_other;
+  s_rit_on_other = rit;
 
   g_sdr.marker_offset_hz = 0;    /* marker resets on VFO swap (live aid, not per-VFO) */
   SDR_UI_SetSpecMarker(0);

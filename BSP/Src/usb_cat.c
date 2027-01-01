@@ -62,9 +62,9 @@ static uint32_t cat_parse_u(const char *s, uint8_t n)
 {
     uint32_t v = 0U;
     for (uint8_t i = 0U; i < n; i++) {
-        if (s[i] >= '0' && s[i] <= '9') {
-            v = v * 10U + (uint32_t)(s[i] - '0');
-        }
+        /* Stop at the end of the command: behind it lie digits of an older one. */
+        if (s[i] < '0' || s[i] > '9') break;
+        v = v * 10U + (uint32_t)(s[i] - '0');
     }
     return v;
 }
@@ -132,7 +132,7 @@ uint8_t CAT_CatModeToSDR(uint8_t m)
  * dbg_fifo_guard_post changes from 0xDDDDDDDD, something has
  * written OOB into the region adjacent to s_tx_fifo in .bss.
  * ========================================================= */
-#define CAT_TX_FIFO_SIZE 512U
+#define CAT_TX_FIFO_SIZE 2048U
 volatile uint32_t dbg_fifo_guard_pre  = 0U;  /* set to 0xCCCCCCCC in CAT_Init */
 static char       s_tx_fifo[CAT_TX_FIFO_SIZE];
 volatile uint32_t dbg_fifo_guard_post = 0U;  /* set to 0xDDDDDDDD in CAT_Init */
@@ -148,12 +148,13 @@ volatile uint8_t  dbg_cat_in_process = 0U;
 /* CAT diagnostic counters — watch in Live Expressions.
  *  cat_rx_bytes:      total bytes accepted into rx_buf from USB ISR
  *  cat_tx_bytes:      total bytes written to CDC_Transmit_FS
- *  cat_tx_fifo_drop:  characters silently lost when s_tx_fifo was full
+ *  cat_tx_fifo_drop:  replies dropped because s_tx_fifo was full
  *  cat_parse_calls:   CAT_Process invocations (should tick every ~10ms) */
 volatile uint32_t dbg_cat_rx_bytes         = 0U;
 volatile uint32_t dbg_cat_tx_bytes         = 0U;
 volatile uint32_t dbg_cat_fifo_drop        = 0U;
 volatile uint32_t dbg_cat_parse_calls      = 0U;
+static volatile uint32_t dbg_cat_rx_overflow = 0U;  /* commands dropped, rx_buf full */
 /* Protocol-level diagnostics — watch in Live Expressions.
  *  dbg_cat_unknown_cmds:     ?; responses sent (unknown opcode or bad format)
  *  dbg_cat_partial_timeouts: partial commands discarded after 200ms idle
@@ -429,12 +430,15 @@ static void cat_tx_enqueue(const char *s)
     uint16_t head_before  = s_tx_head;
     uint16_t bytes_added  = 0U;
 
+    /* A reply goes in whole or not at all: half a frame would run into the next. */
+    uint16_t used = (uint16_t)((s_tx_head + CAT_TX_FIFO_SIZE - s_tx_tail) % CAT_TX_FIFO_SIZE);
+    if (strlen(s) > (size_t)(CAT_TX_FIFO_SIZE - 1U - used)) {
+        dbg_cat_fifo_drop++;
+        return;
+    }
+
     while (*s) {
         uint16_t next = (uint16_t)((s_tx_head + 1U) % CAT_TX_FIFO_SIZE);
-        if (next == s_tx_tail) {
-            dbg_cat_fifo_drop++;   /* FIFO full — character dropped */
-            break;
-        }
         s_tx_fifo[s_tx_head] = *s++;
         s_tx_head = next;
         bytes_added++;
@@ -706,10 +710,20 @@ void CAT_Receive(CAT_Handle_t *cat, const uint8_t *data, uint16_t len)
     }
 
     for (uint16_t i = 0U; i < len; i++) {
-        if (cat->rx_len < (CAT_BUF_SIZE - 1U)) {
-            cat->rx_buf[cat->rx_len++] = (char)data[i];
-            dbg_cat_rx_bytes++;
+        if (cat->rx_skip) {          /* rest of a command that did not fit */
+            if (data[i] == (uint8_t)';') cat->rx_skip = false;
+            continue;
         }
+        if (cat->rx_len >= CAT_RX_BUF_SIZE) {
+            /* Full: drop this command completely, its first part included.  Cut
+             * in the middle it could still be a valid, but different command. */
+            while (cat->rx_len > 0U && cat->rx_buf[cat->rx_len - 1U] != ';') cat->rx_len--;
+            cat->rx_skip = (data[i] != (uint8_t)';');
+            dbg_cat_rx_overflow++;
+            continue;
+        }
+        cat->rx_buf[cat->rx_len++] = (char)data[i];
+        dbg_cat_rx_bytes++;
     }
     /* Timestamp last byte for partial-command timeout in CAT_Process */
     if (len > 0U) cat->parser_last_rx_tick = cat_now_ms();
@@ -743,13 +757,13 @@ void CAT_Init(CAT_Handle_t *cat, const CAT_Callbacks_t *cb)
     cat->vfo_b_freq = 7100000UL;
     cat->vfo_b_mode = CAT_MODE_USB;
     cat->vfo_b_bw   = 3000U;
-    cat->active_vfo = 0U;
+    cat->active_vfo = cat->cb.get_active_vfo ? cat->cb.get_active_vfo() : 0U;
     cat->split_on   = false;
 
     /* Seed ag_raw from current volume so GET is consistent before first SET */
     {
         uint8_t vol = cat->cb.get_volume ? cat->cb.get_volume() : 50U;
-        cat->ag_raw = (uint8_t)((uint32_t)vol * 255U / 100U);
+        cat->ag_raw = (uint8_t)(((uint32_t)vol * 255U + 50U) / 100U);
     }
     /* Seed sq_raw from current squelch (internal 0-100 → wire 0-255) */
     {
@@ -806,9 +820,9 @@ void CAT_Init(CAT_Handle_t *cat, const CAT_Callbacks_t *cb)
  *  ────  ─────  ───────  ─────────────────────────────────────────────────
  *  0-1   "IF"   literal
  *  2-12  P1     REAL     get_freq() / get_vfo_b_freq() — active VFO Hz
- *  13-17 P2     FROZEN   "00000"  — tuning step not exposed in IF
- *  18    P3     REAL     get_rit_hz() sign (+/−)
- *  19-22 P4     REAL     get_rit_hz() magnitude (Hz); 0 when RIT off
+ *  13-16 P2     FROZEN   "0000"   — tuning step not exposed in IF
+ *  17    P3     REAL     get_rit_hz() sign (+/−); Hamlib reads 17-22 as one number
+ *  18-22 P4     REAL     get_rit_hz() magnitude (Hz), also while RIT is off
  *  23    P5     REAL     cat->rit_on ('0'/'1')
  *  24    P6     FROZEN   '0' — XIT not supported
  *  25-27 P7     FROZEN   "000" — no channel memory
@@ -829,7 +843,7 @@ void CAT_Init(CAT_Handle_t *cat, const CAT_Callbacks_t *cb)
  *
  * CAT_DBG_HARDCODE_IF — set to 1 to inject a fixed known-good TS-2000
  * reference packet and confirm flrig parses IF correctly before testing
- * dynamic values. Expected string: IF0000710000000000+000000000020000000;
+ * dynamic values. Expected string: IF000071000000000+0000000000020000000;
  * (7.100 MHz, USB, VFO A, RX, no split, 37 data chars)
  * ========================================================= */
 #define CAT_DBG_HARDCODE_IF  0   /* set 1 to inject static TS-2000 IF test packet */
@@ -838,8 +852,8 @@ void CAT_BuildIF(CAT_Handle_t *cat, char *buf)
 {
 #if CAT_DBG_HARDCODE_IF
     /* Fixed TS-2000 reference: 7.100 MHz, USB, VFO A, RX, no split — 37 data chars + ';'
-     * IF[00007100000][00000][+][0000][0][0][000][0][2][0][0][0][0][00][0]; */
-    const char *ref = "IF0000710000000000+000000000020000000;";
+     * IF[00007100000][0000][+][00000][0][0][000][0][2][0][0][0][0][00][0]; */
+    const char *ref = "IF000071000000000+0000000000020000000;";
     const char *s = ref;
     char *d = buf;
     while (*s) *d++ = *s++;
@@ -850,16 +864,10 @@ void CAT_BuildIF(CAT_Handle_t *cat, char *buf)
     char *p = buf;
 
     /* P1 REAL — active VFO frequency */
-    uint32_t f = (cat->active_vfo == 1U)
-               ? (cat->cb.get_vfo_b_freq ? cat->cb.get_vfo_b_freq() : cat->vfo_b_freq)
-               : (cat->cb.get_freq       ? cat->cb.get_freq()        : 7100000UL);
+    uint32_t f = cat->cb.get_freq ? cat->cb.get_freq() : 7100000UL;
 
     /* P9 REAL — active VFO mode */
-    uint8_t mode = (cat->active_vfo == 1U)
-                 ? (cat->cb.get_vfo_b_mode
-                    ? CAT_SDRModeToCat(cat->cb.get_vfo_b_mode())
-                    : cat->vfo_b_mode)
-                 : (cat->cb.get_mode ? CAT_SDRModeToCat(cat->cb.get_mode()) : CAT_MODE_USB);
+    uint8_t mode = cat->cb.get_mode ? CAT_SDRModeToCat(cat->cb.get_mode()) : CAT_MODE_USB;
 
     /* P8 REAL — TX state */
     bool tx = cat->cb.get_tx ? cat->cb.get_tx() : false;
@@ -867,13 +875,13 @@ void CAT_BuildIF(CAT_Handle_t *cat, char *buf)
     *p++ = 'I'; *p++ = 'F';
 
     p = cat_put_u32(p, f, 11U);                                  /* [2-12]  P1  REAL  freq Hz, 11 digits */
-    *p++ = '0'; *p++ = '0'; *p++ = '0'; *p++ = '0'; *p++ = '0'; /* [13-17] P2  FROZEN "00000" step */
+    *p++ = '0'; *p++ = '0'; *p++ = '0'; *p++ = '0';             /* [13-16] P2  FROZEN "0000" step */
     {
         int32_t  rv  = cat->cb.get_rit_hz ? cat->cb.get_rit_hz() : 0;
         bool     rp  = (rv >= 0);
         uint32_t rmg = (uint32_t)(rp ? rv : -rv);
-        *p++ = rp ? '+' : '-';                                   /* [18]    P3  REAL  RIT sign */
-        p = cat_put_u32(p, rmg, 4U);                            /* [19-22] P4  REAL  RIT Hz (0 when RIT off) */
+        *p++ = rp ? '+' : '-';                                   /* [17]    P3  REAL  RIT sign */
+        p = cat_put_u32(p, rmg, 5U);                            /* [18-22] P4  REAL  RIT Hz, set offset even when RIT is off */
         *p++ = cat->rit_on ? '1' : '0';                         /* [23]    P5  REAL  RIT on/off */
         *p++ = '0';                                              /* [24]    P6  FROZEN XIT off */
     }
@@ -909,7 +917,7 @@ static void cat_build_FA(CAT_Handle_t *cat, char *buf)
 static void cat_build_FB(CAT_Handle_t *cat, char *buf)
 {
     char *p = buf;
-    /* FA = active VFO (freq_hz), FB = inactive VFO (vfo_b.freq_hz) per storage model.
+    /* VFO B.  The active VFO is always freq_hz, the other one vfo_b.freq_hz.
      * When active_vfo==1, active slot IS VFO B, so FB returns freq (get_freq),
      * not vfo_b (which would be VFO A after a swap). */
     uint32_t f = (cat->active_vfo == 1U)
@@ -924,11 +932,7 @@ static void cat_build_FB(CAT_Handle_t *cat, char *buf)
 static void cat_build_MD(CAT_Handle_t *cat, char *buf)
 {
     char *p = buf;
-    uint8_t mode = (cat->active_vfo == 1U)
-                 ? (cat->cb.get_vfo_b_mode
-                    ? CAT_SDRModeToCat(cat->cb.get_vfo_b_mode())
-                    : cat->vfo_b_mode)
-                 : (cat->cb.get_mode ? CAT_SDRModeToCat(cat->cb.get_mode()) : CAT_MODE_USB);
+    uint8_t mode = cat->cb.get_mode ? CAT_SDRModeToCat(cat->cb.get_mode()) : CAT_MODE_USB;
 
     *p++ = 'M'; *p++ = 'D';
     *p++ = (char)('0' + mode);
@@ -1027,11 +1031,14 @@ static void cat_build_SL(CAT_Handle_t *cat, char *buf)
 static void cat_build_SM(CAT_Handle_t *cat, char *buf)
 {
     char *p = buf;
-    float db = cat->cb.get_signal_db ? cat->cb.get_signal_db() : -80.0f;
-    if (db != db || db < -120.0f || db > 60.0f) db = -80.0f; /* NaN/inf/out-of-range guard */
-    int32_t su = (int32_t)((db + 73.0f) / 2.0f);
-    if (su < 0) su = 0;
-    if (su > 30) su = 30;
+    float db = cat->cb.get_signal_db ? cat->cb.get_signal_db() : -127.0f;
+    if (!(db > -127.0f)) db = -127.0f;   /* also NaN */
+    if (db > -13.0f)     db = -13.0f;    /* S9+60 */
+    /* 0-30 with S9 (-73 dBm) at 15, as Hamlib's TS-2000 table: 4 dB per step,
+     * below S1 (-48 dB, step 3) 2 dB per step. */
+    float rel  = db + 73.0f;
+    float step = (rel >= -48.0f) ? 15.0f + rel * 0.25f : 3.0f + (rel + 48.0f) * 0.5f;
+    int32_t su = (step > 0.0f) ? (int32_t)(step + 0.5f) : 0;
 
     *p++ = 'S'; *p++ = 'M'; *p++ = '0';
     p = cat_put_u32(p, (uint32_t)su, 4U);
@@ -1090,12 +1097,38 @@ static bool cat_parse_freq(const char *s, uint32_t *f)
     return v >= CSDR_FREQ_MIN_HZ && v <= CSDR_FREQ_MAX_HZ;
 }
 
+/* PCnnn;  Before it reads or sets the power, Hamlib looks for the range with
+ * PC;PC000;PC;PC255;PC;PC000; and reads the three answers.  A value above the
+ * maximum therefore means maximum.  Hamlib 4.7.1 always ends with PC000 and, on
+ * a plain read, leaves the radio there (seen on the wire): the PC000 right after
+ * PC000, PC255 puts the old power back.  A PC000 on its own is obeyed. */
+#define CAT_PC_PROBE_MS  100U
+static void cat_set_power(CAT_Handle_t *cat, uint32_t val)
+{
+    static uint8_t  s_before_zero = 0U;     /* power when the last PC000 came */
+    static uint32_t s_zero_ms = 0U, s_probe_ms = 0U;
+    static bool     s_zero = false, s_probe = false;
+    uint32_t now = cat_now_ms();
+    bool probe_end = s_probe && val == 0U && (now - s_probe_ms) <= CAT_PC_PROBE_MS;
+
+    s_probe = val > 100U && s_zero && (now - s_zero_ms) <= CAT_PC_PROBE_MS;
+    if (s_probe) s_probe_ms = now;
+    s_zero = (val == 0U) && !probe_end;
+    if (s_zero) {
+        s_before_zero = cat->cb.get_tx_power ? cat->cb.get_tx_power() : 100U;
+        s_zero_ms     = now;
+    }
+    if (probe_end)       val = s_before_zero;
+    else if (val > 100U) val = 100U;
+    if (cat->cb.set_tx_power) cat->cb.set_tx_power((uint8_t)val);
+}
+
 static void cat_exec(CAT_Handle_t *cat, const char *cmd, char *resp)
 {
     resp[0]       = '\0';
     s_exec_status = CAT_PARSE_ERROR; /* default for any ?; path in a known handler */
 
-    /* FA — GET returns active VFO freq; SET is ACK-only, never touches active_vfo */
+    /* FA — always VFO A; SET never touches active_vfo */
     if (cmd[0] == 'F' && cmd[1] == 'A') {
         if (cmd[2] == '\0') {
             cat_build_FA(cat, resp);
@@ -1133,15 +1166,14 @@ static void cat_exec(CAT_Handle_t *cat, const char *cmd, char *resp)
         }
     }
 
-    /* MD — VFO-aware: routes to vfo_b_mode when active_vfo==1 */
+    /* MD — mode of the active VFO (1-7, 9) */
     else if (cmd[0] == 'M' && cmd[1] == 'D') {
         if (cmd[2] == '\0') {
             cat_build_MD(cat, resp);
         } else {
             uint8_t m = (uint8_t)(cmd[2] - '0');
-            if (cat->active_vfo == 1U) {
-                cat->vfo_b_mode = m;
-                if (cat->cb.set_vfo_b_mode) cat->cb.set_vfo_b_mode(CAT_CatModeToSDR(m));
+            if (m < 1U || m > 9U || m == 8U) {
+                cat_mark_malformed(cmd); cat_copy(resp, "?;");
             } else if (cat->cb.set_mode) {
                 cat->cb.set_mode(CAT_CatModeToSDR(m));
             }
@@ -1193,8 +1225,7 @@ static void cat_exec(CAT_Handle_t *cat, const char *cmd, char *resp)
      * P3=tuning start/stop.  No ATU relay is fitted, so P1/P2 are accepted and
      * ignored; P3 keys the dedicated TUNE carrier (fixed low-power drive,
      * PA_Protect SWR bypass — see csdr_tune_start/stop).
-     * Hamlib RIG_OP_TUNE sends AC111; with no readback → AC is in the
-     * auto-echo suppress list below.  GET answers AC00n; n = tuning active. */
+     * Hamlib RIG_OP_TUNE sends AC111; with no readback.  GET answers AC00n; n = tuning active. */
     else if (cmd[0] == 'A' && cmd[1] == 'C') {
         if (cmd[2] == '\0') {
             bool tuning = cat->cb.get_tune ? cat->cb.get_tune() : false;
@@ -1211,11 +1242,14 @@ static void cat_exec(CAT_Handle_t *cat, const char *cmd, char *resp)
 
     /* AG — volume control: GET returns AG0nnn; (0-255), SET applies via callback.
      * TS-2000 format: AG0P2; where P2 = 000-255 (channel 0 = main receiver).
-     * ag_raw caches the last raw 0-255 value so GET echoes exactly what SET sent
-     * — avoids the rounding error from round-tripping through the 0-100 internal scale. */
+     * ag_raw caches the last raw 0-255 value so GET echoes exactly what SET sent;
+     * once the knob or the menu has moved the volume, GET follows that. */
     else if (cmd[0] == 'A' && cmd[1] == 'G') {
         if (cmd[2] == '\0' || (cmd[2] == '0' && cmd[3] == '\0')) {
             /* GET: AG; or AG0; — return raw value losslessly */
+            uint8_t vol = cat->cb.get_volume ? cat->cb.get_volume() : 50U;
+            if (((uint32_t)cat->ag_raw * 100U + 127U) / 255U != vol)
+                cat->ag_raw = (uint8_t)(((uint32_t)vol * 255U + 50U) / 100U);
             char *p = resp;
             *p++ = 'A'; *p++ = 'G'; *p++ = '0';
             p = cat_put_u32(p, cat->ag_raw, 3U);
@@ -1227,7 +1261,7 @@ static void cat_exec(CAT_Handle_t *cat, const char *cmd, char *resp)
             cat->ag_raw  = (uint8_t)ag;
             uint8_t  vol = (uint8_t)((ag * 100U + 127U) / 255U);  /* round, not truncate */
             if (cat->cb.set_volume) cat->cb.set_volume(vol);
-            /* ACK-only: AG is in suppress list below */
+            /* ACK-only: AG is silent */
         }
     }
 
@@ -1280,7 +1314,7 @@ static void cat_exec(CAT_Handle_t *cat, const char *cmd, char *resp)
             }
             uint32_t sh = fw + sl;
             if (cat->cb.set_bw) cat->cb.set_bw(sh);
-            /* ACK-only: FW is in suppress list below — no echo */
+            /* ACK-only: FW is silent — no echo */
         }
     }
 
@@ -1306,7 +1340,7 @@ static void cat_exec(CAT_Handle_t *cat, const char *cmd, char *resp)
                 dbg_last_bw_cmd = ((uint32_t)'S' << 8) | (uint32_t)'H';
                 if (cat->cb.set_bw) cat->cb.set_bw(bw);
             }
-            /* ACK-only: SH SET suppress list prevents auto-echo (flrig no readback) */
+            /* ACK-only: flrig no readback */
         }
     }
 
@@ -1323,7 +1357,7 @@ static void cat_exec(CAT_Handle_t *cat, const char *cmd, char *resp)
                 uint32_t sl = s_sl_tbl[idx];
                 if (cat->cb.set_lo_cut) cat->cb.set_lo_cut(sl);
             }
-            /* ACK-only: SL SET suppress list prevents auto-echo */
+            /* ACK-only: no readback */
         }
     }
 
@@ -1353,7 +1387,7 @@ static void cat_exec(CAT_Handle_t *cat, const char *cmd, char *resp)
             cat->sq_raw = (uint8_t)raw;
             uint8_t sq = (uint8_t)((raw * 100U + 127U) / 255U);  /* round, not truncate */
             if (cat->cb.set_squelch) cat->cb.set_squelch(sq);
-            /* ACK-only: SQ is in suppress list — Hamlib/flrig send no readback */
+            /* ACK-only: Hamlib/flrig send no readback */
         }
     }
 
@@ -1389,7 +1423,7 @@ static void cat_exec(CAT_Handle_t *cat, const char *cmd, char *resp)
             *p++ = ';'; *p = '\0';
         } else if (cmd[2] >= '0' && cmd[2] <= '3') {
             s_rm_sel = (uint8_t)(cmd[2] - '0');
-            /* SET RMn; — ACK-only (suppress list: no readback) */
+            /* SET RMn; — ACK-only (no readback) */
         } else {
             cat_mark_malformed(cmd); cat_copy(resp, "?;");
         }
@@ -1410,8 +1444,8 @@ static void cat_exec(CAT_Handle_t *cat, const char *cmd, char *resp)
             resp[5] = '0';
             resp[6] = ';';
             resp[7] = '\0';
-        } else if (strlen(cmd) == 4U) {
-            uint8_t lv = (uint8_t)(cmd[2] - '0') * 10U + (uint8_t)(cmd[3] - '0');
+        } else if (strlen(cmd) == 4U && cmd[2] >= '0' && cmd[2] <= '9' && cmd[3] >= '0' && cmd[3] <= '9') {
+            uint8_t lv = (uint8_t)((cmd[2] - '0') * 10 + (cmd[3] - '0'));
             if (cat->cb.set_att) cat->cb.set_att(lv > 3U ? 3U : lv);
             /* ACK-only */
         } else {
@@ -1425,7 +1459,7 @@ static void cat_exec(CAT_Handle_t *cat, const char *cmd, char *resp)
      * TS-480 format and made every AGC query fail with RIG_EPROTO. */
     else if (cmd[0] == 'G' && cmd[1] == 'T') {
         if (cmd[2] == '\0') { cat_copy(resp, "GT005;"); }  /* 005 = fast AGC */
-        /* SET GTnnn; — ACK-only stub (suppress list: Hamlib sends no readback) */
+        /* SET GTnnn; — ACK-only stub (Hamlib sends no readback) */
     }
 
     /* PS */
@@ -1435,7 +1469,8 @@ static void cat_exec(CAT_Handle_t *cat, const char *cmd, char *resp)
 
     /* PC — TX output power (0-100%).  Scales DSP audio amplitude via cat_set_tx_power.
      *   GET  PC;      → PC0nn; (3-digit, 000-100)
-     *   SET  PCnnn;   → apply immediately; re-scales gain mid-TX if transmitting */
+     *   SET  PCnnn;   → apply immediately; re-scales gain mid-TX if transmitting.
+     * The SET is silent: see cat_set_power for what Hamlib expects. */
     else if (cmd[0] == 'P' && cmd[1] == 'C') {
         if (cmd[2] == '\0') {
             uint8_t pct = cat->cb.get_tx_power ? cat->cb.get_tx_power() : 100U;
@@ -1444,10 +1479,8 @@ static void cat_exec(CAT_Handle_t *cat, const char *cmd, char *resp)
             resp[3]=(char)('0' + (pct%100U)/10U);
             resp[4]=(char)('0' + pct%10U);
             resp[5]=';'; resp[6]='\0';
-        } else if (cmd[2] >= '0' && cmd[2] <= '1' && cmd[3] >= '0' && cmd[3] <= '9' && cmd[4] >= '0' && cmd[4] <= '9') {
-            uint8_t pct = (uint8_t)((cmd[2]-'0')*100 + (cmd[3]-'0')*10 + (cmd[4]-'0'));
-            if (pct > 100U) pct = 100U;
-            if (cat->cb.set_tx_power) cat->cb.set_tx_power(pct);
+        } else if (cmd[2] >= '0' && cmd[2] <= '9' && cmd[3] >= '0' && cmd[3] <= '9' && cmd[4] >= '0' && cmd[4] <= '9') {
+            cat_set_power(cat, cat_parse_u(&cmd[2], 3U));
         } else {
             cat_mark_malformed(cmd); cat_copy(resp, "?;");
         }
@@ -1463,7 +1496,7 @@ static void cat_exec(CAT_Handle_t *cat, const char *cmd, char *resp)
         } else {
             uint8_t m = (cmd[2] == '2') ? 2U : ((cmd[2] != '0') ? 1U : 0U);
             if (cat->cb.set_bc) { cat->cb.set_bc(m); }
-            /* ACK-only: BC SET is in suppress list — no readback from hosts */
+            /* ACK-only: no readback from hosts */
         }
     }
 
@@ -1477,7 +1510,7 @@ static void cat_exec(CAT_Handle_t *cat, const char *cmd, char *resp)
      * attenuator (RA) and its automatic control loop (XA).  Stub: always max. */
     else if (cmd[0] == 'R' && cmd[1] == 'G') {
         if (cmd[2] == '\0') { cat_copy(resp, "RG255;"); }
-        /* SET RGnnn; — ACK-only stub (suppress list: no readback) */
+        /* SET RGnnn; — ACK-only stub (no readback) */
     }
 
     /* VS — GET returns active VFO; SET selects active VFO (triggers hardware swap) */
@@ -1503,8 +1536,8 @@ static void cat_exec(CAT_Handle_t *cat, const char *cmd, char *resp)
 
     /* FR — GET returns current RX VFO; SET is ACK-only.
      * flrig sends FR0;FT0; or FR1;FT1; via sendCommand() without reading back.
-     * Echoing either pollutes the OS serial buffer and desynchronises all
-     * subsequent reads (every subsequent get_* reads the wrong response). */
+     * FR keeps the split state: simplex stays simplex, in split TX moves to the
+     * other VFO.  The FT that follows then says exactly where TX belongs. */
     else if (cmd[0] == 'F' && cmd[1] == 'R') {
         if (cmd[2] != '\0') {
             cat->active_vfo = cat_clamp_vfo((uint8_t)(cmd[2] - '0'));
@@ -1516,14 +1549,16 @@ static void cat_exec(CAT_Handle_t *cat, const char *cmd, char *resp)
         }
     }
 
-    /* FT — GET returns current TX VFO (split state); SET is ACK-only. */
+    /* FT — TX VFO (0=A 1=B).  Split is on when it is not the RX VFO: FR1;FT1; is
+     * simplex on B, FR1;FT0; is RX on B and TX on A. */
     else if (cmd[0] == 'F' && cmd[1] == 'T') {
         if (cmd[2] != '\0') {
-            cat->split_on = (cmd[2] == '1');
+            cat->split_on = (cat_clamp_vfo((uint8_t)(cmd[2] - '0')) != cat->active_vfo);
             /* ACK-only */
         } else {
             resp[0] = 'F'; resp[1] = 'T';
-            resp[2] = cat->split_on ? '1' : '0'; resp[3] = ';'; resp[4] = '\0';
+            resp[2] = cat_vfo_digit(cat->split_on ? (uint8_t)(cat->active_vfo ^ 1U) : cat->active_vfo);
+            resp[3] = ';'; resp[4] = '\0';
         }
     }
 
@@ -1594,7 +1629,7 @@ static void cat_exec(CAT_Handle_t *cat, const char *cmd, char *resp)
             if (sign == '-') hz = -hz;
             if (cat->cb.set_if_shift) cat->cb.set_if_shift(hz);
             cat->if_shift = (int16_t)hz;
-            /* ACK-only: IS is in suppress list — no echo */
+            /* ACK-only: no echo */
         }
     }
 
@@ -1615,7 +1650,13 @@ static void cat_exec(CAT_Handle_t *cat, const char *cmd, char *resp)
      * response that would desync any host sending TF-SET. */
     else if (cmd[0] == 'T' && cmd[1] == 'S') {
         if (cmd[2] == '\0') { cat_copy(resp, "TS0;"); }  /* TF-SET off */
-        /* SET TS0;/TS1; — TF-SET not supported, ACK-only (suppress list) */
+        /* SET TS0;/TS1; — TF-SET not supported, ACK-only */
+    }
+
+    /* SA — satellite mode, not fitted: always off.  Hamlib asks before every VFO
+     * selection on a TS-2000 and gives up on ?;. */
+    else if (cmd[0] == 'S' && cmd[1] == 'A') {
+        if (cmd[2] == '\0') { cat_copy(resp, "SA0000000;"); }
     }
 
     /* VV — ACK-only stub: VFO copy not triggered from CAT path */
@@ -1662,10 +1703,10 @@ static void cat_exec(CAT_Handle_t *cat, const char *cmd, char *resp)
         } else if (cmd[2] >= '0' && cmd[2] <= '9' &&
                    cmd[3] >= '0' && cmd[3] <= '9' &&
                    cmd[4] >= '0' && cmd[4] <= '9') {
-            uint8_t wpm = (uint8_t)((cmd[2]-'0')*100U + (cmd[3]-'0')*10U + (cmd[4]-'0'));
+            uint32_t wpm = cat_parse_u(&cmd[2], 3U);
             if (wpm < 5U)  wpm = 5U;
             if (wpm > 40U) wpm = 40U;
-            if (cat->cb.set_cw_wpm) cat->cb.set_cw_wpm(wpm);
+            if (cat->cb.set_cw_wpm) cat->cb.set_cw_wpm((uint8_t)wpm);
         } else {
             cat_mark_malformed(cmd); cat_copy(resp, "?;");
         }
@@ -1742,7 +1783,7 @@ static void cat_exec(CAT_Handle_t *cat, const char *cmd, char *resp)
             uint32_t idx = cat_parse_u(&cmd[2], 2U);
             if (idx > 9U) idx = 9U;
             if (cat->cb.set_nr_level) cat->cb.set_nr_level((uint8_t)((idx * 100U + 4U) / 9U));
-            /* ACK-only: RL SET is in suppress list — Hamlib/flrig send with no readback */
+            /* ACK-only: Hamlib/flrig send with no readback */
         }
     }
 
@@ -1798,7 +1839,8 @@ static void cat_exec(CAT_Handle_t *cat, const char *cmd, char *resp)
  * Drop unprocessed input
  * ========================================================= */
 /* Commands received while a full-screen page owned the main loop are stale:
- * the host has timed out on them, and an old TX; would key the radio.
+ * the host has timed out on them, and an old TX; would key the radio.  The same
+ * goes for everything that arrives while USB Mode is Off.
  * Same BASEPRI mask as CAT_Process: CAT_Receive runs in the USB ISR. */
 void CAT_DropPending(CAT_Handle_t *cat)
 {
@@ -1806,7 +1848,10 @@ void CAT_DropPending(CAT_Handle_t *cat)
     __set_BASEPRI(0x20U);
     dbg_cat_stale_bytes += cat->rx_len;
     cat->rx_len     = 0U;
+    cat->rx_skip    = false;
     cat->parser_len = 0U;
+    s_tx_tail       = s_tx_head;   /* answers nobody is waiting for any more */
+    dbg_cat_pending_bytes = 0U;
     __set_BASEPRI(0U);
 }
 
@@ -1832,7 +1877,7 @@ void CAT_Process(CAT_Handle_t *cat)
      * received byte, the in-flight assembly is stale (split-packet that never
      * completed, or line noise).  Discard it so it cannot prefix the next
      * command from the host. */
-    if (cat->parser_len > 0U && (now - cat->parser_last_rx_tick) > 200U) {
+    if (cat->parser_len > 0U && (int32_t)(now - cat->parser_last_rx_tick) > 200) {
         dbg_cat_partial_timeouts++;
         /* Capture partial frame before discarding */
         cat->parser_cmd[cat->parser_len] = '\0';
@@ -1852,7 +1897,7 @@ void CAT_Process(CAT_Handle_t *cat)
      * The memcpy must stay inside the masked window: after rx_len is zeroed
      * the ISR would write new bytes from rx_buf[0], corrupting our snapshot.
      * At 480 MHz, copying ≤512 B takes ~1 µs — audio is unaffected. */
-    char     work[CAT_BUF_SIZE];
+    static char work[CAT_RX_BUF_SIZE];   /* not re-entrant, see the guard above */
     uint16_t work_len;
     __set_BASEPRI(0x20U);
     work_len    = cat->rx_len;
@@ -1866,7 +1911,12 @@ void CAT_Process(CAT_Handle_t *cat)
 
         if (c == '\r' || c == '\n') continue;
         if (c == '\0') { dbg_cat_rx_null_bytes++; continue; }
-        if (cat->parser_len < (CAT_BUF_SIZE - 1U)) cat->parser_cmd[cat->parser_len++] = c;
+        if (cat->parser_len >= (CAT_BUF_SIZE - 1U)) {
+            /* No command is this long: ignore it up to its ';'. */
+            if (c == ';') cat->parser_len = 0U;
+            continue;
+        }
+        cat->parser_cmd[cat->parser_len++] = c;
 
         if (c == ';') {
             /* Strip terminator, NUL-terminate for cat_exec */
@@ -1905,61 +1955,16 @@ void CAT_Process(CAT_Handle_t *cat)
             memset(resp, 0, sizeof(resp));  /* zero-init: eliminates stale stack bytes if a handler writes partial data */
             cat_exec(cat, cat->parser_cmd, resp);
 
-            /* Auto-echo for SET commands that produced no response.
-             * Condition: handler left resp empty (ACK-only) AND command has a payload
-             * (cmd[2] != '\0', so it is a SET, not a bare GET opcode).
-             * flrig reads back SET acknowledgements; Hamlib kenwood_transaction(cmd,NULL,0)
-             * reads and discards the echo — safe for both hosts.
-             *
-             * EXCEPTIONS: commands where Hamlib uses kenwood_transaction(cmd,NULL,0) and
-             * does NOT read any response.  Sending an unsolicited echo leaves it in the
-             * host serial buffer and corrupts the next command's response read. */
-            if (resp[0] == '\0' && cat->parser_cmd[2] != '\0') {
-                const char *_c = cat->parser_cmd;
-                bool _suppress =
-                    (_c[0]=='A' && _c[1]=='I') ||  /* AI0; — explicit: corrupts next resp */
-                    (_c[0]=='T' && _c[1]=='X') ||  /* TX;/TX0;/TX1; — all silent         */
-                    (_c[0]=='U' && _c[1]=='P') ||  /* UP  — Hamlib no-read               */
-                    (_c[0]=='D' && _c[1]=='N') ||  /* DN  — Hamlib no-read               */
-                    (_c[0]=='B' && _c[1]=='U') ||  /* BU  — Hamlib no-read               */
-                    (_c[0]=='B' && _c[1]=='D') ||  /* BD  — Hamlib no-read               */
-                    (_c[0]=='M' && _c[1]=='W') ||  /* MW  — Hamlib no-read               */
-                    (_c[0]=='D' && _c[1]=='S') ||  /* DS  — Hamlib no-read               */
-                    (_c[0]=='N' && _c[1]=='R') ||  /* NR SET: kenwood_set_func() sendCommand(), no readback — echo desynchs */
-                    (_c[0]=='R' && _c[1]=='L') ||  /* RL SET: kenwood_set_level(NR)/flrig sendCommand(), no readback — echo desynchs */
-                    (_c[0]=='B' && _c[1]=='C') ||  /* BC SET: kenwood_set_func(BC)/flrig sendCommand(), no readback — echo desynchs */
-                    (_c[0]=='N' && _c[1]=='B') ||  /* NB SET: kenwood_set_func() sendCommand(), no readback — echo desynchs */
-                    (_c[0]=='T' && _c[1]=='C') ||  /* TC  — Hamlib no-read               */
-                    (_c[0]=='K' && _c[1]=='Y') ||  /* KY  — Hamlib no-read               */
-                    (_c[0]=='M' && _c[1]=='R') ||  /* MR  — Hamlib no-read               */
-                    (_c[0]=='E' && _c[1]=='X') ||  /* EX SET: flrig sendCommand(), no readback — echo corrupts next resp */
-                    (_c[0]=='M' && _c[1]=='D') ||  /* MD SET: flrig sendCommand() for set_modeA/B — no readback        */
-                    (_c[0]=='S' && _c[1]=='L') ||  /* SL SET: flrig sendCommand() for lo-cut — no readback            */
-                    (_c[0]=='S' && _c[1]=='H') ||  /* SH SET: flrig sendCommand() for hi-cut — no readback            */
-                    (_c[0]=='F' && _c[1]=='R') ||  /* FR SET: flrig sendCommand(), no readback — echo desynchs buffer  */
-                    (_c[0]=='F' && _c[1]=='T') ||  /* FT SET: flrig sendCommand(), no readback — echo desynchs buffer  */
-                    (_c[0]=='F' && _c[1]=='W') ||  /* FW SET: flrig sendCommand(), no readback — stale FWnnnn; desynchs */
-                    (_c[0]=='A' && _c[1]=='G') ||  /* AG SET: flrig sendCommand(), no readback — stale AG0nnn; desynchs */
-                    (_c[0]=='V' && _c[1]=='S') ||  /* VS SET: flrig init/VFO switch, sendCommand(), no readback        */
-                    (_c[0]=='S' && _c[1]=='P') ||  /* SP SET: flrig split, sendCommand(), no readback                  */
-                    (_c[0]=='R' && _c[1]=='T') ||  /* RT SET: flrig RIT toggle, sendCommand(), no readback             */
-                    (_c[0]=='D' && _c[1]=='C') ||  /* DC SET: flrig VFO routing, sendCommand(), no readback            */
-                    (_c[0]=='S' && _c[1]=='Q') ||  /* SQ SET: ts2000_set_level(SQL), no readback — echo desynchs       */
-                    (_c[0]=='R' && _c[1]=='G') ||  /* RG SET: ts2000_set_level(RF), no readback — echo desynchs        */
-                    (_c[0]=='G' && _c[1]=='T') ||  /* GT SET: ts2000_set_level(AGC), no readback                       */
-                    (_c[0]=='R' && _c[1]=='A') ||  /* RA SET: ts2000_set_level(ATT), no readback                       */
-                    (_c[0]=='P' && _c[1]=='A') ||  /* PA SET: ts2000_set_level(PREAMP), no readback                    */
-                    (_c[0]=='L' && _c[1]=='K') ||  /* LK SET: ts2000_set_func(LOCK), no readback                       */
-                    (_c[0]=='R' && _c[1]=='M') ||  /* RM SET: ts2000_set_level(METER), no readback                     */
-                    (_c[0]=='A' && _c[1]=='C') ||  /* AC SET: kenwood_vfo_op(TUNE) sends AC111 with no readback        */
-                    (_c[0]=='T' && _c[1]=='S');    /* TS SET: TF-SET, Kenwood set convention — no readback             */
-                if (!_suppress) {
-                    uint8_t clen = (uint8_t)strlen(cat->parser_cmd);
-                    if (clen < (uint8_t)(CAT_TX_BUF_SIZE - 1U)) {
-                        memcpy(resp, cat->parser_cmd, clen);
-                        resp[clen]      = ';';
-                        resp[clen + 1U] = '\0';
-                    }
+            /* A SET is silent, as on a TS-2000: Hamlib and flrig do not read anything
+             * back, and a reply they do not expect is taken for the answer to their
+             * next question.  FA and FB alone are echoed: both hosts cope with it. */
+            if (resp[0] == '\0' && cat->parser_cmd[0] == 'F' && cat->parser_cmd[2] != '\0'
+                && (cat->parser_cmd[1] == 'A' || cat->parser_cmd[1] == 'B')) {
+                uint8_t clen = (uint8_t)strlen(cat->parser_cmd);
+                if (clen < (uint8_t)(CAT_TX_BUF_SIZE - 1U)) {
+                    memcpy(resp, cat->parser_cmd, clen);
+                    resp[clen]      = ';';
+                    resp[clen + 1U] = '\0';
                 }
             }
 
@@ -2006,14 +2011,8 @@ void CAT_Process(CAT_Handle_t *cat)
      * leaves a stale IF frame in the OS serial buffer that desynchronizes flrig. */
     if (!dbg_cat_ai_push_disable && cat->ai_level > 0U && !skip_ai && (s_tx_head == s_tx_tail)) {
         /* Always read live data through callbacks so AI fires after UI VFO swaps too */
-        uint32_t cur_freq = (cat->active_vfo == 1U)
-                          ? (cat->cb.get_vfo_b_freq ? cat->cb.get_vfo_b_freq() : cat->vfo_b_freq)
-                          : (cat->cb.get_freq        ? cat->cb.get_freq()        : 0U);
-        uint8_t  cur_mode = (cat->active_vfo == 1U)
-                          ? (cat->cb.get_vfo_b_mode
-                             ? CAT_SDRModeToCat(cat->cb.get_vfo_b_mode())
-                             : cat->vfo_b_mode)
-                          : (cat->cb.get_mode ? CAT_SDRModeToCat(cat->cb.get_mode()) : CAT_MODE_USB);
+        uint32_t cur_freq = cat->cb.get_freq ? cat->cb.get_freq() : 0U;
+        uint8_t  cur_mode = cat->cb.get_mode ? CAT_SDRModeToCat(cat->cb.get_mode()) : CAT_MODE_USB;
         bool     cur_tx   = cat->cb.get_tx ? cat->cb.get_tx() : false;
         uint8_t  cur_vfo  = cat->cb.get_active_vfo ? cat->cb.get_active_vfo() : cat->active_vfo;
 
