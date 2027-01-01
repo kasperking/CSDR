@@ -40,7 +40,6 @@
 #include "usb_flash_proto.h"
 #include "selftest.h"
 #include "hw_fault.h"
-#include "spi_assets.h"
 #include "cw_decode.h"
 #include "cw_keyer.h"
 #include "rtc_clock.h"
@@ -471,6 +470,12 @@ static bool     s_codec_in_bad = false;   /* input write refused             */
 static uint32_t s_codec_tick   = 0U;
 static uint8_t  s_codec_fails  = 0U;
 static void csdr_codec_input(bool mic);
+static void csdr_clear_tune_flags(void);
+/* LO write refused by the Si5351 / the I2C bus (see csdr_lo_poll) */
+static bool     s_lo_bad       = false;   /* seen by the last poll           */
+static bool     s_lo_held_tx   = false;   /* RF held at zero because of it   */
+static uint32_t s_lo_bad_tick  = 0U;
+static uint32_t s_lo_try_tick  = 0U;
 static bool s_bias_cut = false;   /* gate bias held off by a protection trip */
 static void csdr_hp_det_poll(uint32_t now);
 static void csdr_spk_set_tx_mute(bool mute);
@@ -806,7 +811,6 @@ void CSDR_Init(void)
       g_sdr.vfo_b.if_shift_hz = fs.vfo_b_if_shift_hz;
       g_sdr.active_vfo        = fs.active_vfo;
     }
-    SPI_Assets_LoadAll(&g_flash);
     Flash_LoadBandCal(&g_flash, g_band_cal);  /* defaults kept on failure */
     Flash_LoadTxIqCal(&g_flash, g_tx_iq_cal); /* blank sector → identity */
     Flash_LoadSwrCal(&g_flash, g_swr_cal);    /* blank sector → no correction */
@@ -1643,10 +1647,10 @@ void CSDR_PrepareShutdown(void)
    * never runs Flash_SaveTick — force completion before power drops. */
   Flash_SaveFlush(&g_flash);
 
-  /* Flush the out-of-band TX audit log (captures oob_tx_count accrued this
-   * session).  After Flash_SaveFlush so the settings engine has released the
-   * SPI bus; power is about to drop, so the blocking erase is harmless here. */
+  /* The out-of-band TX audit log too, when oob_tx_count moved this session.
+   * It reads its flash sector first: no save may be running then. */
   TxUnlock_PersistCounters();
+  Flash_SaveFlush(&g_flash);
 
   LCD_Clear(0x0000U);
 
@@ -4539,6 +4543,48 @@ static void csdr_codec_poll(uint32_t now)
   }
 }
 
+/* The chip does not carry the LO we asked for: it still runs on the previous
+ * frequency, or its output is off. */
+static bool csdr_lo_bad(void)
+{
+  return g_sdr.si5351_ok && !SI5351_LoOk(&g_si5351);
+}
+
+/* Repeat a refused LO write until it gets through: one lost write used to leave
+ * the radio on the old frequency until the next retune.  During an over
+ * csdr_apply_tx holds RF at zero meanwhile (it would leave on the wrong
+ * frequency), and the over ends if the LO does not come back. */
+#define LO_RETRY_MS       20U
+#define LO_RETRY_SLOW_MS  200U
+#define LO_TX_GIVEUP_MS   500U
+
+static void csdr_lo_poll(uint32_t now)
+{
+  if (!csdr_lo_bad()) {
+    s_lo_bad = false;
+  } else if (!s_lo_bad) {
+    s_lo_bad      = true;
+    s_lo_bad_tick = now;
+    s_lo_try_tick = now;
+  } else if ((now - s_lo_try_tick) >= (((now - s_lo_bad_tick) < LO_TX_GIVEUP_MS)
+                                       ? LO_RETRY_MS : LO_RETRY_SLOW_MS)) {
+    s_lo_try_tick = now;
+    (void)SI5351_SetQSDFrequency(&g_si5351, g_si5351.want_hz);
+  }
+
+  if (!g_sdr.tx_mode || g_sdr.pa_watts == 0U) return;
+  bool bad = csdr_lo_bad();
+  if (bad && (now - s_lo_bad_tick) >= LO_TX_GIVEUP_MS) {
+    csdr_clear_tune_flags();
+    g_sdr.tx_mode        = false;
+    g_sdr.cat_tx_dirty   = true;
+    g_sdr.display_dirty |= DIRTY_ALL;
+    SDR_UI_ShowMessage("TX OFF: LO ERROR");
+  } else if (bad != s_lo_held_tx) {
+    g_sdr.cat_tx_dirty = true;   /* gain-only reapply closes / opens RF */
+  }
+}
+
 /* CW key-down: headphone level for the sidetone.  The keyed carrier is its own
  * monitor signal (same DAC), so its loudness is set here, on the headphone
  * output only; the line outputs to the QSE stay as they are.  Sidetone % is
@@ -4631,6 +4677,7 @@ static void csdr_finish_rx_hw(void)
 static void csdr_tx_seq_poll(uint32_t now)
 {
   csdr_codec_poll(now);
+  csdr_lo_poll(now);
   if (s_rf_gate_pending) {
     if (!g_sdr.tx_mode) {
       s_rf_gate_pending = false;   /* TX aborted before the gate expired */
@@ -5009,11 +5056,14 @@ static void csdr_apply_tx(void)
     if (g > 1.0f) g = 1.0f;
     /* Ext-PA keying gate active: relays still settling — hold RF at zero.
      * CSDR_Loop re-enters this block via cat_tx_dirty when the gate expires.
+     * Same while the LO is not on the TX frequency (csdr_lo_poll).
      * Idq auto-cal: TX keyed nhưng RF phải bằng 0 tuyệt đối suốt phiên cal. */
-    if ((s_rf_gate_pending || PA_BiasCal_Active() || PA_IdqView_HoldsTx())
+    s_lo_held_tx = pa_fitted && g_sdr.tx_mode && csdr_lo_bad();
+    bool gate = s_rf_gate_pending || s_lo_held_tx;
+    if ((gate || PA_BiasCal_Active() || PA_IdqView_HoldsTx())
         && g_sdr.tx_mode)
       { g = 0.0f; drive = 0.0f; }
-    g_dsp.tx.keyq.hold  = s_rf_gate_pending && g_sdr.tx_mode;  /* keying waits for RF */
+    g_dsp.tx.keyq.hold  = gate && g_sdr.tx_mode;  /* keying waits for RF */
     g_dsp.tx.audio_gain = g;
     g_dsp.tx.drive_gain = drive;
   }
@@ -5085,7 +5135,7 @@ void CSDR_SetTxFreqOverride(uint32_t hz)
 
 bool CSDR_RfGatePending(void)
 {
-  return s_rf_gate_pending;
+  return s_rf_gate_pending || s_lo_held_tx;
 }
 
 uint8_t CSDR_SwrBandIdx(void)

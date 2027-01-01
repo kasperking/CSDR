@@ -155,9 +155,11 @@ typedef struct {
                                          = xtal chạy nhanh); SetQSDFrequency
                                          bù bằng cách trừ vào tần số nạp  */
   uint32_t           vco_a_hz;      /*!< VCO_A frequency hiện tại        */
-  uint32_t           freq_hz;       /*!< Tần số output hiện tại          */
+  uint32_t           freq_hz;       /*!< Tần số output hiện tại; 0 = không
+                                         rõ (lần ghi cuối bị lỗi)        */
   SI5351_CLK_State_t clk[3];        /*!< Trạng thái CLK0..CLK2           */
   bool               initialized;
+  uint32_t           want_hz;       /*!< Tần số được yêu cầu lần cuối    */
 } SI5351_Handle_t;
 
 /* Exported functions prototypes ---------------------------------------------*/
@@ -171,6 +173,12 @@ HAL_StatusTypeDef SI5351_Init(SI5351_Handle_t *si,
 /** Set shared LO: programs CLK0 at freq_hz × 4 for 74LVC74 ÷4 quadrature.
  *  Used for both RX QSD and TX QSE — CLK1 and CLK2 remain powered down. */
 HAL_StatusTypeDef SI5351_SetQSDFrequency(SI5351_Handle_t *si, uint32_t freq_hz);
+
+/** True when the chip carries the LO that was last asked for. */
+static inline bool SI5351_LoOk(const SI5351_Handle_t *si)
+{
+  return si->freq_hz == si->want_hz;
+}
 
 /** Bật/tắt từng CLK output */
 HAL_StatusTypeDef SI5351_EnableOutput(SI5351_Handle_t *si, uint8_t clk_num, bool enable);

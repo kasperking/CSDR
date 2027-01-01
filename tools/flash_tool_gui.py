@@ -20,8 +20,6 @@ from flash_tool import (
     MAX_PAGE, SECTOR_SIZE, BLOCK64_SIZE,
     FLASH_ADDR_LOGO, FLASH_ADDR_LOGO_END, LOGO_W, LOGO_H,
     FLASH_ADDR_FREE, regions_touched,
-    FLASH_ADDR_FFT_TWIDDLE, FLASH_ADDR_FFT_BITREV,
-    FFT_TWIDDLE_SIZE, FFT_BITREV_SIZE, ASSETS_TOTAL_SIZE,
 )
 
 try:
@@ -37,7 +35,7 @@ try:
 except ImportError:
     HAS_PIL = False
 
-# Secret code required to unlock Flash Operations and Assets tabs.
+# Secret code required to unlock the Flash Operations tab.
 # To change: replace the bytes literal with sha256(b"your-new-code").hexdigest()
 _UNLOCK_HASH = hashlib.sha256(b"111").hexdigest()
 
@@ -82,81 +80,6 @@ class GUIFlashTool(FlashTool):
             offset += chunk
             self._prog(offset, total)
         self._log_cb(f"  Write done ({total} bytes @ 0x{addr:06X})")
-
-    def write_assets(self, source_dir: str, verbose: bool = True,
-                     log_fn=None):
-        """Override to route progress across all 3 assets cumulatively."""
-        # Patch progress to accumulate across all 3 erase+write cycles.
-        # We track bytes_done ourselves and scale against the total.
-        bytes_done = [0]
-
-        def _scoped_prog(done, total):
-            self._prog(bytes_done[0] + done, ASSETS_TOTAL_SIZE)
-
-        orig_prog  = self._prog
-        self._prog = _scoped_prog
-
-        def _asset_log(msg):
-            self._log_cb(msg)
-
-        try:
-            # Call parent with our log function; erase/write use self._prog
-            # which is now our scoped version.
-            # We need to intercept byte boundaries between assets.
-            # Simplest: call parent write_assets which calls our overridden
-            # erase_range/write_binary (already scoped), but progress resets
-            # per-asset.  Instead, do it manually here.
-            tables_path = os.path.join(
-                source_dir, "Middlewares", "ST", "ARM", "DSP",
-                "Src", "arm_common_tables.c")
-
-            if not os.path.isfile(tables_path):
-                raise FileNotFoundError(f"Source file not found: {tables_path}")
-
-            # Parse (fonts are compiled into the firmware — FFT tables only)
-            _asset_log("Parsing FFT tables ...")
-            with open(tables_path, encoding="utf-8") as fh:
-                tables_src = fh.read()
-            twiddle = self._parse_float_body(
-                self._extract_array_body(tables_src, "float32_t",
-                                         "twiddleCoef_512"))
-            bitrev  = self._parse_uint16_decimal_body(
-                self._extract_array_body(tables_src, "uint16_t",
-                                         "armBitRevIndexTable512"))
-            _asset_log(f"  Twiddle: {len(twiddle)} B  BitRev: {len(bitrev)} B")
-
-            # Program each asset, advancing the cumulative progress offset
-            for label, addr, data in [
-                ("FFT twiddle", FLASH_ADDR_FFT_TWIDDLE,  twiddle),
-                ("FFT bitrev",  FLASH_ADDR_FFT_BITREV,   bitrev),
-            ]:
-                _asset_log(f"Programming {label} @ 0x{addr:06X} ({len(data)} B) ...")
-                # Erase phase: progress up to ~10% of asset size
-                erase_end = ((addr + len(data) - 1) // SECTOR_SIZE + 1) * SECTOR_SIZE
-                erase_len = erase_end - (addr // SECTOR_SIZE) * SECTOR_SIZE
-
-                def _erase_prog(done, total, _base=bytes_done[0],
-                                _el=erase_len, _dl=len(data)):
-                    partial = done * _dl // total if total else 0
-                    orig_prog(_base + partial, ASSETS_TOTAL_SIZE)
-
-                self._prog = _erase_prog
-                self.erase_range(addr, len(data), verbose=False)
-
-                def _write_prog(done, total, _base=bytes_done[0],
-                                _dl=len(data)):
-                    orig_prog(_base + done, ASSETS_TOTAL_SIZE)
-
-                self._prog = _write_prog
-                self.write_binary(addr, data, verbose=False)
-                bytes_done[0] += len(data)
-                orig_prog(bytes_done[0], ASSETS_TOTAL_SIZE)
-                _asset_log(f"  {label}: done.")
-
-            _asset_log(f"write-assets complete — {bytes_done[0]} bytes programmed.")
-            _asset_log("Next: set FALLBACK=0 in BSP/Inc/spi_assets.h and rebuild.")
-        finally:
-            self._prog = orig_prog
 
 
 # ---------------------------------------------------------------------------
@@ -213,13 +136,11 @@ class App(tk.Tk):
 
         self._tab_flash  = ttk.Frame(self._nb, padding=6)
         tab_logo         = ttk.Frame(self._nb, padding=6)
-        self._tab_assets = ttk.Frame(self._nb, padding=6)
-        # Flash Operations and Assets tabs start hidden — unlock with 🔒
+        # Flash Operations tab starts hidden — unlock with 🔒
         self._nb.add(tab_logo, text="  Logo  ")
 
         self._build_flash_tab(self._tab_flash)
         self._build_logo_tab(tab_logo)
-        self._build_assets_tab(self._tab_assets)
 
         # ── Progress bar ────────────────────────────────────────────────────
         prog_frame = ttk.Frame(self, padding=(6, 2, 6, 2))
@@ -267,7 +188,6 @@ class App(tk.Tk):
             return
         if hashlib.sha256(code.encode()).hexdigest() == _UNLOCK_HASH:
             self._nb.insert(0, self._tab_flash, text="  Flash Operations  ")
-            self._nb.add(self._tab_assets, text="  Assets  ")
             self._nb.select(0)
             self._lock_btn.configure(text="🔓")
             self._flash_unlocked = True
@@ -346,7 +266,7 @@ class App(tk.Tk):
 
         ttk.Label(parent, foreground="#666666",
                   text=f"Firmware data lives in 0x000000–0x{FLASH_ADDR_FREE - 1:06X} "
-                       f"(settings, calibration, logo, assets, TX unlock, ATU, "
+                       f"(settings, calibration, logo, TX unlock, ATU, "
                        f"SWR cal). Free space starts at 0x{FLASH_ADDR_FREE:06X}."
                   ).pack(anchor="w", pady=(6, 0))
 
@@ -433,110 +353,6 @@ class App(tk.Tk):
         ttk.Button(xf, text="🗑  Erase Logo",
                    command=self._do_logo_erase).grid(row=0, column=1, padx=(8, 0))
 
-    def _build_assets_tab(self, parent):
-        parent.columnconfigure(0, weight=1)
-
-        # ── Source directory ───────────────────────────────────────────────
-        src_frame = ttk.LabelFrame(parent, text="Project source directory",
-                                   padding=8)
-        src_frame.pack(fill="x", pady=(0, 8))
-        src_frame.columnconfigure(1, weight=1)
-
-        ttk.Label(src_frame, text="Source dir:").grid(row=0, column=0,
-                                                        sticky="w")
-        self._asset_dir = ttk.Entry(src_frame)
-        # Default to the parent of the tools/ folder
-        default_dir = os.path.normpath(
-            os.path.join(os.path.dirname(__file__), ".."))
-        self._asset_dir.insert(0, default_dir)
-        self._asset_dir.grid(row=0, column=1, sticky="ew", padx=4)
-        ttk.Button(src_frame, text="Browse…",
-                   command=self._browse_asset_dir
-                   ).grid(row=0, column=2)
-
-        hint = "Reads Middlewares/ST/ARM/DSP/Src/arm_common_tables.c"
-        ttk.Label(src_frame, text=hint, foreground="#666666",
-                  font=("TkDefaultFont", 8)).grid(
-            row=1, column=0, columnspan=3, sticky="w", pady=(4, 0))
-
-        # ── Asset list ─────────────────────────────────────────────────────
-        info_frame = ttk.LabelFrame(parent, text="Assets to program",
-                                    padding=8)
-        info_frame.pack(fill="x", pady=(0, 8))
-
-        assets_info = [
-            ("FFT twiddle",
-             "twiddleCoef_512[1024] float32",
-             f"0x{FLASH_ADDR_FFT_TWIDDLE:06X}",
-             f"{FFT_TWIDDLE_SIZE} B"),
-            ("FFT bitrev",
-             "armBitRevIndexTable512[448] uint16",
-             f"0x{FLASH_ADDR_FFT_BITREV:06X}",
-             f"{FFT_BITREV_SIZE} B"),
-        ]
-
-        hdr_font = ("TkDefaultFont", 9, "bold")
-        for col, (hdr, w) in enumerate(
-                [("Asset", 16), ("Contents", 30), ("Address", 10), ("Size", 8)]):
-            ttk.Label(info_frame, text=hdr, font=hdr_font, width=w,
-                      anchor="w").grid(row=0, column=col, sticky="w",
-                                       padx=(0, 8))
-
-        ttk.Separator(info_frame, orient="horizontal").grid(
-            row=1, column=0, columnspan=4, sticky="ew", pady=4)
-
-        self._asset_status = {}
-        for i, (name, contents, addr, size) in enumerate(assets_info):
-            row = i + 2
-            ttk.Label(info_frame, text=name,     anchor="w", width=16
-                      ).grid(row=row, column=0, sticky="w", padx=(0, 8))
-            ttk.Label(info_frame, text=contents, anchor="w", width=30,
-                      foreground="#555555"
-                      ).grid(row=row, column=1, sticky="w", padx=(0, 8))
-            ttk.Label(info_frame, text=addr,     anchor="w", width=10,
-                      font=("Consolas", 9)
-                      ).grid(row=row, column=2, sticky="w", padx=(0, 8))
-            ttk.Label(info_frame, text=size,     anchor="e", width=8,
-                      font=("Consolas", 9)
-                      ).grid(row=row, column=3, sticky="w")
-            status_lbl = ttk.Label(info_frame, text="—", width=10,
-                                    anchor="center")
-            status_lbl.grid(row=row, column=4, sticky="w", padx=(12, 0))
-            self._asset_status[name] = status_lbl
-
-        total_row = len(assets_info) + 2
-        ttk.Separator(info_frame, orient="horizontal").grid(
-            row=total_row, column=0, columnspan=5, sticky="ew", pady=4)
-        ttk.Label(info_frame, text="Total:", font=hdr_font
-                  ).grid(row=total_row + 1, column=0, sticky="w")
-        ttk.Label(info_frame,
-                  text=f"{ASSETS_TOTAL_SIZE} B",
-                  font=("Consolas", 9, "bold")
-                  ).grid(row=total_row + 1, column=3, sticky="w")
-
-        # ── Disable-fallback checkbox ──────────────────────────────────────
-        self._disable_fallback_var = tk.BooleanVar(value=False)
-        cb_frame = ttk.Frame(parent)
-        cb_frame.pack(fill="x", pady=(0, 4))
-        ttk.Checkbutton(
-            cb_frame,
-            text="Disable fallback in BSP/Inc/spi_assets.h after programming",
-            variable=self._disable_fallback_var,
-        ).pack(side="left")
-        ttk.Label(
-            cb_frame,
-            text="(sets FALLBACK flags to 0 — requires rebuild)",
-            foreground="#888888", font=("TkDefaultFont", 8),
-        ).pack(side="left", padx=4)
-
-        # ── Action button ──────────────────────────────────────────────────
-        btn_frame = ttk.Frame(parent)
-        btn_frame.pack(pady=6)
-        self._assets_btn = ttk.Button(
-            btn_frame, text="⬆  Write Assets to Flash",
-            command=self._do_write_assets)
-        self._assets_btn.pack(ipadx=12, ipady=4)
-
     # -----------------------------------------------------------------------
     # Helper: preview
     # -----------------------------------------------------------------------
@@ -584,12 +400,6 @@ class App(tk.Tk):
         if path:
             entry.delete(0, "end")
             entry.insert(0, path)
-
-    def _browse_asset_dir(self):
-        d = filedialog.askdirectory(initialdir=self._asset_dir.get())
-        if d:
-            self._asset_dir.delete(0, "end")
-            self._asset_dir.insert(0, d)
 
     # -----------------------------------------------------------------------
     # Port management
@@ -674,17 +484,6 @@ class App(tk.Tk):
                     elif key == "dl_preview":
                         self._show_preview(self._dl_preview,
                                            "_dl_tk_img", value)
-                    elif key == "asset_status":
-                        name, status, color = value
-                        if name in self._asset_status:
-                            self._asset_status[name].configure(
-                                text=status, foreground=color)
-                    elif key == "fallback_patched":
-                        # Uncheck the checkbox — already done, no need to run again
-                        self._disable_fallback_var.set(False)
-                        self._append_log(
-                            "spi_assets.h patched — rebuild firmware "
-                            "to reclaim ~6.7 KB of internal flash.")
         except queue.Empty:
             pass
         self.after(50, self._poll_queue)
@@ -933,58 +732,6 @@ class App(tk.Tk):
                 self._queue_done("Logo erased — built-in splash on next power-up.")
             except Exception as e:
                 self._queue_error(str(e))
-        self._run(_task)
-
-    def _do_write_assets(self):
-        source_dir        = self._asset_dir.get().strip()
-        disable_fallback  = self._disable_fallback_var.get()
-
-        if not source_dir or not os.path.isdir(source_dir):
-            messagebox.showerror("Input error",
-                                 "Select a valid project source directory")
-            return
-
-        # Reset status indicators
-        for lbl in self._asset_status.values():
-            lbl.configure(text="—", foreground="black")
-
-        asset_names = list(self._asset_status.keys())
-
-        def _task():
-            try:
-                tool = self._get_tool()
-                self._queue_log(f"write-assets from {source_dir} ...")
-
-                def _patched_log(msg):
-                    self._queue_log(msg)
-                    for name in asset_names:
-                        key = name.lower().split()[0]
-                        if key in msg.lower() and "done" in msg.lower():
-                            self._queue_result(
-                                "asset_status", (name, "✓ done", "#007700"))
-
-                tool.write_assets(source_dir, verbose=True,
-                                  log_fn=_patched_log)
-                tool.close()
-
-                for name in asset_names:
-                    self._queue_result(
-                        "asset_status", (name, "✓ done", "#007700"))
-
-                if disable_fallback:
-                    self._queue_log("Patching spi_assets.h ...")
-                    patched = FlashTool.patch_fallback(
-                        source_dir, log_fn=self._queue_log)
-                    if patched:
-                        self._queue_result("fallback_patched", True)
-
-                self._queue_done("write-assets complete.")
-            except Exception as e:
-                for name in asset_names:
-                    self._queue_result(
-                        "asset_status", (name, "error", "#cc0000"))
-                self._queue_error(str(e))
-
         self._run(_task)
 
 

@@ -70,6 +70,7 @@ typedef enum {
   FSAVE_JOB_TX_IQ_CAL,
   FSAVE_JOB_SWR_CAL,
   FSAVE_JOB_ATU_MEM,
+  FSAVE_JOB_TX_UNLOCK,
   FSAVE_JOB_COUNT
 } FSave_Job_t;
 static HAL_StatusTypeDef fsave_submit(W25Q_Handle_t *dev, FSave_Job_t job,
@@ -137,9 +138,10 @@ HAL_StatusTypeDef W25Q_WaitBusy(W25Q_Handle_t *dev, uint32_t timeout_ms)
   uint8_t cmd = W25Q_CMD_READ_STATUS1, sr = 0U;
   while (1) {
     _CS_L(dev);
-    spi_tx(dev, &cmd, 1U);
-    spi_rx(dev, &sr,  1U);
+    HAL_StatusTypeDef r = spi_tx(dev, &cmd, 1U);
+    if (r == HAL_OK) r = spi_rx(dev, &sr, 1U);
     _CS_H(dev);
+    if (r != HAL_OK) return r;    /* no answer is not "ready" */
     if (!(sr & W25Q_SR1_BUSY)) return HAL_OK;
     if ((HAL_GetTick() - t0) > timeout_ms) return HAL_TIMEOUT;
     RuntimeDiag_WatchdogKick();   /* bounded by timeout_ms; a 64K erase takes up to 2 s */
@@ -180,9 +182,10 @@ HAL_StatusTypeDef W25Q_PageProgram(W25Q_Handle_t *dev, uint32_t addr,
                      (uint8_t)(addr >> 8U),
                      (uint8_t)(addr) };
   _CS_L(dev);
-  spi_tx(dev, hdr, 4U);
-  spi_tx(dev, buf, len);
+  r = spi_tx(dev, hdr, 4U);
+  if (r == HAL_OK) r = spi_tx(dev, buf, len);
   _CS_H(dev);
+  if (r != HAL_OK) return r;
   return W25Q_WaitBusy(dev, W25Q_TIMEOUT_WRITE_MS);
   /* USER CODE END W25Q_PageProgram_0 */
 }
@@ -196,7 +199,8 @@ HAL_StatusTypeDef W25Q_SectorErase(W25Q_Handle_t *dev, uint32_t addr)
   if (r != HAL_OK) return r;
   uint8_t b[4] = { W25Q_CMD_SECTOR_ERASE,
                    (uint8_t)(addr>>16),(uint8_t)(addr>>8),(uint8_t)addr };
-  _CS_L(dev); spi_tx(dev,b,4); _CS_H(dev);
+  _CS_L(dev); r = spi_tx(dev,b,4); _CS_H(dev);
+  if (r != HAL_OK) return r;
   return W25Q_WaitBusy(dev, W25Q_TIMEOUT_SECTOR_MS);
   /* USER CODE END W25Q_SectorErase_0 */
 }
@@ -210,7 +214,8 @@ HAL_StatusTypeDef W25Q_BlockErase64K(W25Q_Handle_t *dev, uint32_t addr)
   if (r != HAL_OK) return r;
   uint8_t b[4] = { W25Q_CMD_BLOCK_ERASE_64K,
                    (uint8_t)(addr>>16),(uint8_t)(addr>>8),(uint8_t)addr };
-  _CS_L(dev); spi_tx(dev,b,4); _CS_H(dev);
+  _CS_L(dev); r = spi_tx(dev,b,4); _CS_H(dev);
+  if (r != HAL_OK) return r;
   return W25Q_WaitBusy(dev, W25Q_TIMEOUT_BLOCK_MS);
   /* USER CODE END W25Q_BlockErase64K_0 */
 }
@@ -220,7 +225,8 @@ HAL_StatusTypeDef W25Q_ChipErase(W25Q_Handle_t *dev)
   /* USER CODE BEGIN W25Q_ChipErase_0 */
   HAL_StatusTypeDef r = w25q_write_enable(dev);
   if (r != HAL_OK) return r;
-  w25q_cmd(dev, W25Q_CMD_CHIP_ERASE);
+  r = w25q_cmd(dev, W25Q_CMD_CHIP_ERASE);
+  if (r != HAL_OK) return r;
   return W25Q_WaitBusy(dev, W25Q_TIMEOUT_CHIP_MS);
   /* USER CODE END W25Q_ChipErase_0 */
 }
@@ -324,7 +330,8 @@ HAL_StatusTypeDef W25Q_WriteSR1(W25Q_Handle_t *dev, uint8_t new_sr)
   r = w25q_write_enable(dev);
   if (r != HAL_OK) return r;
   uint8_t cmd[2] = { W25Q_CMD_WRITE_STATUS, new_sr };
-  _CS_L(dev); spi_tx(dev, cmd, 2U); _CS_H(dev);
+  _CS_L(dev); r = spi_tx(dev, cmd, 2U); _CS_H(dev);
+  if (r != HAL_OK) return r;
   return W25Q_WaitBusy(dev, 50U);
 }
 
@@ -500,6 +507,11 @@ HAL_StatusTypeDef Flash_SaveAtuMem(W25Q_Handle_t *dev,
   return fsave_submit(dev, FSAVE_JOB_ATU_MEM, &blk, sizeof(blk));
 }
 
+HAL_StatusTypeDef Flash_SaveTxUnlock(W25Q_Handle_t *dev, const void *rec, uint32_t size)
+{
+  return fsave_submit(dev, FSAVE_JOB_TX_UNLOCK, rec, size);
+}
+
 /* ── Async saves ──────────────────────────────────────────────────────────
  * State machine driven by Flash_SaveTick() from the main loop.  Each tick
  * costs one SR1 read (2-byte SPI transaction) while the flash is BUSY; the
@@ -507,8 +519,8 @@ HAL_StatusTypeDef Flash_SaveAtuMem(W25Q_Handle_t *dev,
  * WaitBusy of the synchronous API, so the main loop never blocks on tERASE
  * (45–400 ms) or tPP (0.7–3 ms).
  *
- * One job per flash block (settings, band cal, TX IQ cal, SWR cal, ATU memory),
- * each in its own sector.  A job keeps only its latest snapshot; the one being
+ * One job per flash block (settings, band cal, TX IQ cal, SWR cal, ATU memory,
+ * TX unlock record), each in its own sector.  A job keeps only its latest snapshot; the one being
  * written is a private copy, so a new request never changes it half way.
  *
  * Interleaving with the synchronous erase/program API is safe: those begin with
@@ -529,6 +541,7 @@ typedef union {     /* large enough for any block */
   TxIqCalBlock_t   tx_iq;
   SwrCalBlock_t    swr;
   AtuMemBlock_t    atu;
+  uint8_t          tx_unlock[FLASH_TX_UNLOCK_SIZE];
 } FSave_Blob_t;
 
 /* latest snapshot per job (settings: s_fsave_settings above) */
@@ -536,6 +549,7 @@ static BandCalBlock_t   s_fsave_band_cal;
 static TxIqCalBlock_t   s_fsave_tx_iq;
 static SwrCalBlock_t    s_fsave_swr;
 static AtuMemBlock_t    s_fsave_atu;
+static uint8_t          s_fsave_tx_unlock[FLASH_TX_UNLOCK_SIZE];
 
 static const struct { uint32_t addr; void *snap; uint32_t size; }
 s_fsave_job[FSAVE_JOB_COUNT] = {
@@ -545,6 +559,7 @@ s_fsave_job[FSAVE_JOB_COUNT] = {
   [FSAVE_JOB_TX_IQ_CAL] = { FLASH_ADDR_TX_IQ_CAL, &s_fsave_tx_iq,    sizeof(s_fsave_tx_iq)    },
   [FSAVE_JOB_SWR_CAL]   = { FLASH_ADDR_SWR_CAL,   &s_fsave_swr,      sizeof(s_fsave_swr)      },
   [FSAVE_JOB_ATU_MEM]   = { FLASH_ADDR_ATU_MEM,   &s_fsave_atu,      sizeof(s_fsave_atu)      },
+  [FSAVE_JOB_TX_UNLOCK] = { FLASH_ADDR_TX_UNLOCK, s_fsave_tx_unlock, sizeof(s_fsave_tx_unlock) },
 };
 
 static FSave_State_t s_fsave_state = FSAVE_IDLE;

@@ -634,7 +634,7 @@ Editable via Menu → Calibration:
 | `BSP/Src/ft8_*.c`, `kiss_fft*.c` | FT8 receiver (ft8_lib port) and its full-screen page |
 | `BSP/Src/pa_protect.c`, `pa_overcurrent.c`, `pa_bias.c` | PA protection, INA226 current trip, bias |
 | `BSP/Src/si5351.c`, `bpf_lpf.c`, `atu.c` | LO, band filters, antenna tuner |
-| `BSP/Src/w25q.c`, `spi_assets.c`, `usb_flash_proto.c` | SPI flash, settings, flashing over CAT |
+| `BSP/Src/w25q.c`, `usb_flash_proto.c` | SPI flash, settings, flashing over CAT |
 | `BSP/Src/runtime_diag.c` | Audio deadline counters, watchdog, crash record |
 | `BSP/Inc/mem_sections.h` | `CACHED_RAM` and the rule for DMA buffers |
 | `BSP/Src/usb_cat.c` | CAT protocol handler |

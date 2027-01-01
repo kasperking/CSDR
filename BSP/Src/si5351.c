@@ -25,6 +25,7 @@
 
 /* Includes ------------------------------------------------------------------*/
 #include "si5351.h"
+#include "i2c_guard.h"
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
@@ -76,6 +77,7 @@ static void si5351_wait_1ms(void)
 static HAL_StatusTypeDef SI5351_WriteReg(SI5351_Handle_t *si, uint8_t reg, uint8_t val)
 {
   uint8_t buf[2] = { reg, val };
+  if (!I2C_BusFree(si->hi2c)) { return HAL_BUSY; }   /* bus held: no 25 ms wait */
   return HAL_I2C_Master_Transmit(si->hi2c, si->i2c_addr, buf, 2U, SI5351_TIMEOUT_MS);
 }
 
@@ -85,8 +87,10 @@ static HAL_StatusTypeDef SI5351_WriteReg(SI5351_Handle_t *si, uint8_t reg, uint8
 static HAL_StatusTypeDef SI5351_ReadReg(SI5351_Handle_t *si, uint8_t reg, uint8_t *val)
 {
   HAL_StatusTypeDef st;
+  if (!I2C_BusFree(si->hi2c)) { return HAL_BUSY; }
   st = HAL_I2C_Master_Transmit(si->hi2c, si->i2c_addr, &reg, 1U, SI5351_TIMEOUT_MS);
   if (st != HAL_OK) { return st; }
+  if (!I2C_BusFree(si->hi2c)) { return HAL_BUSY; }
   return HAL_I2C_Master_Receive(si->hi2c, si->i2c_addr, val, 1U, SI5351_TIMEOUT_MS);
 }
 
@@ -100,6 +104,7 @@ static HAL_StatusTypeDef SI5351_WriteBurst(SI5351_Handle_t *si, uint8_t reg,
   if (len > 15U) { return HAL_ERROR; }
   buf[0] = reg;
   for (uint8_t i = 0U; i < len; i++) { buf[i + 1U] = data[i]; }
+  if (!I2C_BusFree(si->hi2c)) { return HAL_BUSY; }
   return HAL_I2C_Master_Transmit(si->hi2c, si->i2c_addr, buf, (uint16_t)(len + 1U),
                                   SI5351_TIMEOUT_MS);
 }
@@ -294,6 +299,7 @@ HAL_StatusTypeDef SI5351_Init(SI5351_Handle_t *si,
   si->freq_corr_ppb = 0;
   si->vco_a_hz     = 0U;
   si->freq_hz      = 0U;
+  si->want_hz      = 0U;
   si->initialized  = false;
 
   for (uint8_t i = 0U; i < 3U; i++) {
@@ -341,6 +347,8 @@ HAL_StatusTypeDef SI5351_Init(SI5351_Handle_t *si,
   *  Programs CLK0 at freq_hz × 4 on PLL_A.
   *  CLK1 is not used (74LVC74 external hardware generates 90° phase).
   *  No phase-offset register is written.
+  *  If a write is refused the output is unknown (off, or still the old one):
+  *  freq_hz stays 0 and SI5351_LoOk() false until a later call succeeds.
   *
   * @param  si       Handle
   * @param  freq_hz  RF LO frequency (Hz) – function multiplies by 4 internally
@@ -351,6 +359,8 @@ HAL_StatusTypeDef SI5351_SetQSDFrequency(SI5351_Handle_t *si, uint32_t freq_hz)
   if (!si->initialized) { return HAL_ERROR; }
 
   HAL_StatusTypeDef ret;
+  si->want_hz = freq_hz;
+  si->freq_hz = 0U;      /* unknown until every write below has gone through */
 
   /* ── 1. CLK output frequency = RF LO × 4 ─────────────── */
   uint32_t clk_freq = freq_hz * 4U;

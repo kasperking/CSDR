@@ -5,6 +5,7 @@
 #define RTC_CLOCK_MAGIC  0x52544300UL  /* "RTC\0" */
 
 #define RTC_DAY_MS       86400000
+#define LSE_START_MS     3000U
 
 /* Track whether init succeeded (LSE started, RTC running) */
 static bool s_rtc_ok = false;
@@ -86,18 +87,17 @@ static bool rtc_write_ms(int32_t ms)
 
 /* LSE drive.  The reset value (lowest) is too weak for the crystal on this
  * board: it ran 4300 ppm slow (15 s an hour); at the highest drive it is within
- * 50 ppm.  The drive may only change while the LSE is stopped, so this runs
- * once; VBAT keeps the setting. */
-static void rtc_lse_drive_high(void)
+ * 50 ppm.  The drive may only change while the LSE is stopped, so this does
+ * something once; VBAT keeps the setting. */
+void RTC_Clock_StartLse(void)
 {
-  if ((RCC->BDCR & RCC_BDCR_LSEDRV) == RCC_BDCR_LSEDRV) return;
-  CLEAR_BIT(RCC->BDCR, RCC_BDCR_LSEON);
-  uint32_t t0 = HAL_GetTick();
-  while (READ_BIT(RCC->BDCR, RCC_BDCR_LSERDY) && (HAL_GetTick() - t0) < 100U) {}
-  SET_BIT(RCC->BDCR, RCC_BDCR_LSEDRV);
+  if ((RCC->BDCR & RCC_BDCR_LSEDRV) != RCC_BDCR_LSEDRV) {
+    CLEAR_BIT(RCC->BDCR, RCC_BDCR_LSEON);
+    uint32_t t0 = HAL_GetTick();
+    while (READ_BIT(RCC->BDCR, RCC_BDCR_LSERDY) && (HAL_GetTick() - t0) < 100U) {}
+    SET_BIT(RCC->BDCR, RCC_BDCR_LSEDRV);
+  }
   SET_BIT(RCC->BDCR, RCC_BDCR_LSEON);
-  t0 = HAL_GetTick();
-  while (!READ_BIT(RCC->BDCR, RCC_BDCR_LSERDY) && (HAL_GetTick() - t0) < 5000U) {}
 }
 
 /* ── RTC_Clock_Init ──────────────────────────────────────────────────────── */
@@ -107,15 +107,30 @@ void RTC_Clock_Init(void)
   SET_BIT(PWR->CR1, PWR_CR1_DBP);
   SET_BIT(RCC->APB4ENR, RCC_APB4ENR_RTCAPBEN);
   __DSB();
-  rtc_lse_drive_high();
+
+  /* RTCSEL is write-once only after it has been written: reset value 00 means
+   * it can still be set directly.  Only force a backup-domain reset when it
+   * already holds a wrong non-zero source — that reset also stops LSE. */
+  uint32_t sel = RCC->BDCR & RCC_BDCR_RTCSEL;
+  if ((sel != 0U) && (sel != RCC_BDCR_RTCSEL_0)) {
+    SET_BIT(RCC->BDCR, RCC_BDCR_BDRST);
+    __DSB();
+    CLEAR_BIT(RCC->BDCR, RCC_BDCR_BDRST);
+    __DSB();
+  }
+
+  /* The LSE runs from VBAT, or was started at the top of main().  0.3-0.6 s here,
+   * the datasheet says 2 s.  A dead crystal costs the clock only, not the radio:
+   * SystemClock_Config must not wait for it. */
+  RTC_Clock_StartLse();
+  uint32_t t0 = HAL_GetTick();
+  while (!READ_BIT(RCC->BDCR, RCC_BDCR_LSERDY)) {
+    if ((HAL_GetTick() - t0) > LSE_START_MS) return;   /* s_rtc_ok stays false */
+  }
 
   /* Check if RTC is already correctly configured (LSE selected + running) */
-  uint32_t bdcr    = RCC->BDCR;
-  bool     lse_rdy = ((bdcr & RCC_BDCR_LSERDY) != 0U);
-  bool     rtc_en  = ((bdcr & RCC_BDCR_RTCEN)  != 0U);
-  uint32_t rtc_sel = (bdcr & RCC_BDCR_RTCSEL);
-
-  if (lse_rdy && rtc_en && (rtc_sel == RCC_BDCR_RTCSEL_0)) {
+  uint32_t bdcr = RCC->BDCR;
+  if ((bdcr & RCC_BDCR_RTCEN) != 0U && (bdcr & RCC_BDCR_RTCSEL) == RCC_BDCR_RTCSEL_0) {
     /* RTC already running — just enable bypass shadow for direct reads */
     rtc_unlock();
     SET_BIT(RTC->CR, RTC_CR_BYPSHAD);
@@ -125,28 +140,6 @@ void RTC_Clock_Init(void)
   }
 
   /* ── First-time configuration ── */
-
-  /* RTCSEL is write-once only after it has been written: reset value 00 means
-   * it can still be set directly.  Only force a backup-domain reset when it
-   * already holds a wrong non-zero source — that reset also stops LSE. */
-  if ((rtc_sel != 0U) && (rtc_sel != RCC_BDCR_RTCSEL_0)) {
-    SET_BIT(RCC->BDCR, RCC_BDCR_BDRST);
-    __DSB();
-    CLEAR_BIT(RCC->BDCR, RCC_BDCR_BDRST);
-    __DSB();
-  }
-
-  /* LSE normally still runs from SystemClock_Config; it only needs a restart
-   * after the backup-domain reset above.  LSE crystals take hundreds of ms
-   * (up to seconds) to start, so wait on the HAL tick, not a spin count. */
-  if (!READ_BIT(RCC->BDCR, RCC_BDCR_LSERDY)) {
-    SET_BIT(RCC->BDCR, RCC_BDCR_LSEON);
-    uint32_t t0 = HAL_GetTick();
-    while (!READ_BIT(RCC->BDCR, RCC_BDCR_LSERDY)) {
-      if ((HAL_GetTick() - t0) > 5000U)
-        return;  /* LSE failed to start — leave s_rtc_ok = false */
-    }
-  }
 
   /* Select LSE as RTC clock source */
   MODIFY_REG(RCC->BDCR, RCC_BDCR_RTCSEL, RCC_BDCR_RTCSEL_0);

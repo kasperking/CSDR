@@ -22,6 +22,7 @@
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
+#include "rtc_clock.h"   /* RTC_Clock_StartLse */
 #include "csdr_app.h"
 #include "runtime_diag.h"
 #include "lcd_bus_fmc.h"
@@ -128,6 +129,15 @@ static void MX_TIM17_Init(void);
  *                                 (Strongly-Ordered, 0x60000000) is active
  *     CubeMX may reorder these. If USB appears before FMC in generated code,
  *     move MX_FMC_Init() above MX_USB_DEVICE_Init() manually.
+ *
+ *   LSE (SystemClock_Config, generated)
+ *     CubeMX adds RCC_OSCILLATORTYPE_LSE and LSEState = RCC_LSE_ON.  Take both
+ *     out again: HAL_RCC_OscConfig waits 5 s for the crystal and then fails, so a
+ *     dead 32 kHz crystal would stop the whole radio (Error_Handler, reboot)
+ *     instead of costing only the clock.  RTC_Clock_StartLse() starts it.
+ *
+ *   FLASH_CS (MX_GPIO_Init, generated)
+ *     Must come up HIGH, or the SPI flash stays selected until W25Q_Init.
  *
  *   After ANY CubeMX regeneration:
  *     1. git diff -- review every changed line
@@ -238,6 +248,10 @@ int main(void)
       while(1) {}
     }
   }
+  /* 32 kHz crystal for the clock: start it here and do not wait, it needs
+   * 0.3-2 s; RTC_Clock_Init picks it up.  Not in SystemClock_Config, see the
+   * hazard list above. */
+  RTC_Clock_StartLse();
   /* USER CODE END Init */
 
   /* Configure the system clock */
@@ -374,9 +388,8 @@ void SystemClock_Config(void)
   /** Initializes the RCC Oscillators according to the specified parameters
   * in the RCC_OscInitTypeDef structure.
   */
-  RCC_OscInitStruct.OscillatorType = RCC_OSCILLATORTYPE_HSI48|RCC_OSCILLATORTYPE_HSE|RCC_OSCILLATORTYPE_LSE;
+  RCC_OscInitStruct.OscillatorType = RCC_OSCILLATORTYPE_HSI48|RCC_OSCILLATORTYPE_HSE;
   RCC_OscInitStruct.HSEState = RCC_HSE_ON;
-  RCC_OscInitStruct.LSEState = RCC_LSE_ON;
   RCC_OscInitStruct.HSI48State = RCC_HSI48_ON;
   RCC_OscInitStruct.PLL.PLLState = RCC_PLL_ON;
   RCC_OscInitStruct.PLL.PLLSource = RCC_PLLSOURCE_HSE;
@@ -1121,7 +1134,10 @@ static void MX_GPIO_Init(void)
 
   /*Configure GPIO pin Output Level — shared control bus idles LOW (595 SRCLK,
     PE4312 CLK and MCP4822 SCK all shift on the rising edge), BPF RCLK LOW. */
-  HAL_GPIO_WritePin(GPIOA, CTL_SCK_Pin|CTL_SDO_Pin|PA_BIAS_EN_Pin|FLASH_CS_Pin, GPIO_PIN_RESET);
+  HAL_GPIO_WritePin(GPIOA, CTL_SCK_Pin|CTL_SDO_Pin|PA_BIAS_EN_Pin, GPIO_PIN_RESET);
+
+  /*Configure GPIO pin Output Level — SPI flash deselected until it is used */
+  HAL_GPIO_WritePin(FLASH_CS_GPIO_Port, FLASH_CS_Pin, GPIO_PIN_SET);
 
   /*Configure GPIO pin Output Level — 74AHC595 OE is active-LOW and tri-states
     Q0-Q7 when HIGH: park HIGH at boot so the 3253 OE pull-ups hold every mux

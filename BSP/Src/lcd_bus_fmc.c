@@ -536,6 +536,28 @@ bool LCD_HealthPoll(uint32_t now)
     return false;
 }
 
+/* After an init: does the panel answer as programmed?  Takes what it gives for
+ * 0Dh as the normal state.  A single read can fail (long wires), so go on until
+ * two readings in a row are right and agree. */
+#define LCD_LEARN_READS  10U
+static bool lcd_health_learn(void)
+{
+    bool    ok = false, have = false;
+    uint8_t prev = 0U;
+    lcd_read_begin();
+    for (uint8_t n = 0U; n < LCD_LEARN_READS && !ok; n++) {
+        bool    good = lcd_read_reg(0x0AU) == LCD_POWER_OK &&
+                       lcd_read_reg(0x0BU) == HW_LCD_MADCTL;
+        uint8_t img  = lcd_read_reg(0x0DU);
+        ok   = good && have && img == prev;
+        have = good;
+        prev = img;
+    }
+    lcd_read_end();
+    if (ok) s_image_ok = prev;
+    return ok;
+}
+
 /* ── Public init ─────────────────────────────────────────────────────────── */
 
 /*
@@ -576,16 +598,15 @@ void LCD_Bus_Init(void)
     HAL_Delay(120U);
 #endif
 
-    /* begins with SWRESET + 120 ms, then full register prog */
-    uint16_t wait;
-    for (uint8_t step = 0U; (wait = lcd_init_step(step)) != LCD_INIT_DONE; step++)
-        HAL_Delay(wait);
-
-    /* Watch the panel only if it can be read at all: a board without LCD_RD
+    /* Begins with SWRESET + 120 ms, then full register prog.  A panel that does
+     * not answer as programmed may have missed a command: once more.  If it still
+     * does not, it cannot be read (board without LCD_RD) and is not watched: that
      * must not restart a healthy panel. */
-    lcd_read_begin();
-    s_health_on = lcd_read_reg(0x0BU) == HW_LCD_MADCTL &&
-                  lcd_read_reg(0x0BU) == HW_LCD_MADCTL;
-    s_image_ok  = lcd_read_reg(0x0DU);
-    lcd_read_end();
+    s_health_on = false;
+    for (uint8_t n = 0U; n < 2U && !s_health_on; n++) {
+        uint16_t wait;
+        for (uint8_t step = 0U; (wait = lcd_init_step(step)) != LCD_INIT_DONE; step++)
+            HAL_Delay(wait);
+        s_health_on = lcd_health_learn();
+    }
 }

@@ -32,7 +32,6 @@
 #include <math.h>
 #include <string.h>
 #include "runtime_diag.h"
-#include "spi_assets.h"
 #include "nr_spec.h"
 #include "ft8_mode.h"
 #include "rtty_decode.h"
@@ -67,8 +66,6 @@ volatile uint32_t dbg_agc_nan_resets = 0U;
 #endif
 #include "arm_math.h"
 #include "arm_const_structs.h"
-static const arm_cfft_instance_f32 *s_cfft_inst;
-static arm_cfft_instance_f32        s_cfft_ram_inst; /* filled from SPI flash tables */
 #endif /* SDR_USE_CMSIS_FFT */
 
 /* Runs in every audio block or frame: speed over size (rest of the build: -Os). */
@@ -198,7 +195,7 @@ static void FFT_Precomp(Complex_f *buf, uint16_t n)
    * standard DFT X[k]=Σx[n]·e^{−j2πkn/N}.  Power |X[k]|² is unchanged by
    * conjugation, so mag_db[] is unaffected except the mirror is corrected. */
   for (uint16_t i = 0U; i < (uint16_t)n; i++) buf[i].im = -buf[i].im;
-  arm_cfft_f32(s_cfft_inst, (float32_t *)buf, 0U /*forward*/, 1U /*bitReverse*/);
+  arm_cfft_f32(&arm_cfft_sR_f32_len512, (float32_t *)buf, 0U /*forward*/, 1U /*bitReverse*/);
 #else
   bit_reverse(buf, n);
   for (uint16_t len = 2U; len <= n; len <<= 1U) {
@@ -1067,24 +1064,6 @@ void DSP_Init(DSP_State_t *dsp, uint32_t sample_rate)
       s_fft_tw_sin[k] = sinf(ang);
     }
     s_fft_tw_init = 1U;
-  }
-#endif
-
-#ifdef SDR_USE_CMSIS_FFT
-  /* Use twiddle/bitrev tables loaded from SPI flash into RAM when available.
-   * This makes arm_cfft_sR_f32_len512 (and its ~5 KB of rodata) unreferenced
-   * once SPI_ASSETS_FFT_FALLBACK is set to 0 in spi_assets.h. */
-  if (SPI_Assets_IsLoaded(SPI_ASSET_FFT_TWIDDLE) &&
-      SPI_Assets_IsLoaded(SPI_ASSET_FFT_BITREV)) {
-    s_cfft_ram_inst.fftLen       = DSP_FFT_SIZE;
-    s_cfft_ram_inst.pTwiddle     = (const float32_t *)SPI_Assets_GetBuf(SPI_ASSET_FFT_TWIDDLE);
-    s_cfft_ram_inst.pBitRevTable = (const uint16_t  *)SPI_Assets_GetBuf(SPI_ASSET_FFT_BITREV);
-    s_cfft_ram_inst.bitRevLength  = SPI_FFT_BITREV_LEN;
-    s_cfft_inst = &s_cfft_ram_inst;
-  } else {
-#if SPI_ASSETS_FFT_FALLBACK
-    s_cfft_inst = &arm_cfft_sR_f32_len512;
-#endif
   }
 #endif
 

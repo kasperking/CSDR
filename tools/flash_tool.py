@@ -12,11 +12,8 @@ Usage examples:
   python flash_tool.py COM5 logo-erase                        (back to built-in splash)
   python flash_tool.py COM5 logo-erase --backup logo_old.png
 
-  python flash_tool.py COM5 write-assets
-  python flash_tool.py COM5 write-assets --source-dir C:/path/to/CSDR
-
   Raw write/erase refuse to touch a region the firmware uses (settings,
-  calibration, logo, assets, TX unlock, ATU, SWR cal, license — FLASH_REGIONS
+  calibration, logo, TX unlock, ATU, SWR cal, license — FLASH_REGIONS
   below, mirrors w25q.h) unless --force is given.
 
 Dependencies:
@@ -24,8 +21,6 @@ Dependencies:
 """
 
 import argparse
-import os
-import re
 import struct
 import sys
 import time
@@ -77,8 +72,6 @@ FLASH_ADDR_LOGO_END    = 0x053000   # first byte AFTER the logo area
 LOGO_W, LOGO_H         = 480, 320   # firmware reads the logo as LCD_W×LCD_H scanlines
 FLASH_ADDR_FONT_DATA   = 0x058000   # 32KB zone (0x058000-0x05FFFF), unused since fonts
                                     # are compiled in (AA fonts); kept as logo upper bound
-FLASH_ADDR_FFT_TWIDDLE = 0x060000   # 16KB zone (0x060000-0x063FFF)
-FLASH_ADDR_FFT_BITREV  = 0x064000   # 16KB zone (0x064000-0x067FFF)
 FLASH_ADDR_FREE        = 0x06C000   # first byte not used by firmware
 
 # Regions in use (start, end-exclusive, name) — keep in step with w25q.h
@@ -86,8 +79,8 @@ FLASH_REGIONS = [
     (0x000000, 0x004000, "Settings"),
     (0x004000, 0x008000, "Band cal + TX IQ cal"),
     (0x008000, 0x053000, "Boot logo"),
-    (0x060000, 0x064000, "FFT twiddle"),
-    (0x064000, 0x068000, "FFT bitrev"),
+    # unused now, but firmware before 2027-01 runs its FFT from here
+    (0x060000, 0x068000, "FFT tables of older firmware"),
     (0x068000, 0x069000, "TX unlock audit log"),
     (0x069000, 0x06A000, "ATU memory"),
     (0x06A000, 0x06B000, "SWR cal"),
@@ -105,13 +98,6 @@ def regions_touched(addr: int, length: int, erase: bool = True):
         start = (addr // SECTOR_SIZE) * SECTOR_SIZE
         end   = ((addr + length - 1) // SECTOR_SIZE + 1) * SECTOR_SIZE
     return [name for (r0, r1, name) in FLASH_REGIONS if start < r1 and end > r0]
-
-# Asset geometry (mirrors spi_assets.h)
-FFT_TWIDDLE_LEN   = 1024        # float32 entries
-FFT_BITREV_LEN    = 448         # uint16_t entries
-FFT_TWIDDLE_SIZE  = FFT_TWIDDLE_LEN * 4   # 4096 bytes
-FFT_BITREV_SIZE   = FFT_BITREV_LEN  * 2   #  896 bytes
-ASSETS_TOTAL_SIZE = FFT_TWIDDLE_SIZE + FFT_BITREV_SIZE  # 4992 bytes
 
 # Timeouts
 RESP_TIMEOUT_NORMAL = 2.0    # seconds — read / write / chip-id
@@ -323,7 +309,7 @@ class FlashTool:
         if logo_end > FLASH_ADDR_FONT_DATA:
             raise ValueError(
                 f"Logo {width}×{height} = {total_bytes} B would end at "
-                f"0x{logo_end:06X}, overlapping asset data at "
+                f"0x{logo_end:06X}, past the logo area limit "
                 f"0x{FLASH_ADDR_FONT_DATA:06X}. "
                 f"Max logo size for this layout: "
                 f"{FLASH_ADDR_FONT_DATA - FLASH_ADDR_LOGO} B "
@@ -374,207 +360,10 @@ class FlashTool:
         if verbose:
             print("Logo erased — built-in splash on next power-up.")
 
-    # -----------------------------------------------------------------------
-    # Asset source parsers (read directly from .c files — no build required)
-    # -----------------------------------------------------------------------
-    @staticmethod
-    def _strip_c_comments(text: str) -> str:
-        """Remove /* ... */ and // ... C comments."""
-        text = re.sub(r'/\*.*?\*/', ' ', text, flags=re.DOTALL)
-        text = re.sub(r'//[^\n]*',  ' ', text)
-        return text
-
-    @staticmethod
-    def _extract_array_body(source: str, type_kw: str, name: str) -> str:
-        """
-        Locate  `[static] const <type_kw> <name>[...] = { ... };`  and return
-        the text between the braces.  Works even when the array is inside
-        a #if / #if 0 block (search is text-only, no preprocessor).
-        """
-        pat = re.compile(
-            r'(?:static\s+)?const\s+' + re.escape(type_kw) + r'\s+'
-            + re.escape(name) + r'\s*\[[^\]]*\]\s*=\s*\{',
-            re.DOTALL)
-        m = pat.search(source)
-        if not m:
-            raise ValueError(
-                f"Array 'const {type_kw} {name}[]' not found in source")
-
-        start = m.end()          # position just after opening '{'
-        depth = 1
-        i     = start
-        while i < len(source) and depth:
-            if source[i] == '{':
-                depth += 1
-            elif source[i] == '}':
-                depth -= 1
-            i += 1
-        if depth:
-            raise ValueError(f"Unmatched braces for array '{name}'")
-        return source[start:i - 1]   # body, without enclosing braces
-
-    @staticmethod
-    def _parse_uint8_body(body: str) -> bytes:
-        """Parse `0xHH, ...` hex byte literals from an array body."""
-        clean = re.sub(r'/\*.*?\*/', ' ', body, flags=re.DOTALL)
-        clean = re.sub(r'//[^\n]*',   ' ', clean)
-        values = [int(v, 16) for v in re.findall(r'0[xX]([0-9a-fA-F]{1,2})\b', clean)]
-        return bytes(values)
-
-    @staticmethod
-    def _parse_uint16_body(body: str) -> bytes:
-        """Parse `0xHHHH, ...` hex uint16 literals from an array body."""
-        clean = re.sub(r'/\*.*?\*/', ' ', body, flags=re.DOTALL)
-        clean = re.sub(r'//[^\n]*',   ' ', clean)
-        values = [int(v, 16) for v in re.findall(r'0[xX]([0-9a-fA-F]{3,4})\b', clean)]
-        return struct.pack(f'<{len(values)}H', *values)
-
-    @staticmethod
-    def _parse_float_body(body: str) -> bytes:
-        """
-        Parse C float literals (e.g. `1.000000000f`, `-0.012271538f`) from
-        an array body and return as little-endian IEEE-754 float32 bytes.
-        Handles both plain decimal and scientific-notation formats.
-        """
-        # Strip comments before scanning numbers
-        clean = re.sub(r'/\*.*?\*/', ' ', body, flags=re.DOTALL)
-        clean = re.sub(r'//[^\n]*',   ' ', clean)
-
-        # Match: optional sign, integer part, optional decimal, optional exponent, optional f/F
-        pat = re.compile(r'[+-]?\d+(?:\.\d*)?(?:[eE][+-]?\d+)?[fF]?')
-        floats = []
-        for tok in pat.findall(clean):
-            tok = tok.rstrip('fF')
-            if tok in ('', '+', '-'):
-                continue
-            floats.append(float(tok))
-        return struct.pack(f'<{len(floats)}f', *floats)
-
-    @staticmethod
-    def _parse_uint16_decimal_body(body: str) -> bytes:
-        """
-        Parse plain decimal uint16 literals from an array body.
-        Used for armBitRevIndexTable512 which stores decimal values, not hex.
-        Strips C comments before scanning.
-        """
-        clean = re.sub(r'/\*.*?\*/', ' ', body, flags=re.DOTALL)
-        clean = re.sub(r'//[^\n]*',   ' ', clean)
-        values = [int(v) for v in re.findall(r'\b\d+\b', clean)]
-        return struct.pack(f'<{len(values)}H', *values)
-
-    # -----------------------------------------------------------------------
-    # write-assets: extract from source + program to SPI flash
-    # -----------------------------------------------------------------------
-    def write_assets(self, source_dir: str, verbose: bool = True,
-                     log_fn=None):
-        """
-        Extract the FFT tables from the CMSIS-DSP source, then program the two
-        asset sectors to SPI flash.  (Fonts are compiled into the firmware.)
-
-        Source file read:
-          Middlewares/ST/ARM/DSP/Src/arm_common_tables.c (FFT tables)
-
-        log_fn: callable(str) used for status messages.  Defaults to print().
-        """
-        if log_fn is None:
-            log_fn = print
-
-        tables_path = os.path.join(
-            source_dir, "Middlewares", "ST", "ARM", "DSP",
-            "Src", "arm_common_tables.c")
-
-        if not os.path.isfile(tables_path):
-            raise FileNotFoundError(f"Source file not found: {tables_path}")
-
-        # ── FFT tables ─────────────────────────────────────────────────────
-        if verbose:
-            log_fn(f"Parsing FFT tables from {tables_path} ...")
-        with open(tables_path, encoding="utf-8") as fh:
-            tables_src = fh.read()
-
-        twiddle = self._parse_float_body(
-            self._extract_array_body(tables_src, "float32_t", "twiddleCoef_512"))
-        bitrev  = self._parse_uint16_decimal_body(
-            self._extract_array_body(tables_src, "uint16_t",
-                                     "armBitRevIndexTable512"))
-
-        _check("twiddleCoef_512",        len(twiddle), FFT_TWIDDLE_SIZE)
-        _check("armBitRevIndexTable512",  len(bitrev),  FFT_BITREV_SIZE)
-
-        if verbose:
-            log_fn(f"  Twiddle: {len(twiddle)} bytes "
-                   f"({len(twiddle)//4} float32)")
-            log_fn(f"  BitRev:  {len(bitrev)} bytes "
-                   f"({len(bitrev)//2} uint16)")
-
-        # ── Program to SPI flash ───────────────────────────────────────────
-        assets = [
-            ("FFT twiddle", FLASH_ADDR_FFT_TWIDDLE,  twiddle),
-            ("FFT bitrev",  FLASH_ADDR_FFT_BITREV,   bitrev),
-        ]
-        for label, addr, data in assets:
-            if verbose:
-                log_fn(f"Programming {label} @ 0x{addr:06X} ({len(data)} B) ...")
-            self.erase_range(addr, len(data), verbose=False)
-            self.write_binary(addr, data, verbose=False)
-            if verbose:
-                log_fn(f"  {label}: done.")
-
-        if verbose:
-            total = sum(len(d) for _, _, d in assets)
-            log_fn(f"write-assets complete — {total} bytes programmed.")
-
-    @staticmethod
-    def patch_fallback(source_dir: str, log_fn=None) -> bool:
-        """
-        Set SPI_ASSETS_FFT_FALLBACK to 0 in BSP/Inc/spi_assets.h so the
-        compiler drops the embedded fallback tables and reclaims ~5 KB of
-        internal flash.
-
-        Returns True if the file was modified, False if already at 0.
-        Raises FileNotFoundError if spi_assets.h is not found.
-        """
-        if log_fn is None:
-            log_fn = print
-
-        header = os.path.join(source_dir, "BSP", "Inc", "spi_assets.h")
-        if not os.path.isfile(header):
-            raise FileNotFoundError(f"Not found: {header}")
-
-        with open(header, encoding="utf-8") as fh:
-            text = fh.read()
-
-        new_text = re.sub(
-            r'(#\s*define\s+SPI_ASSETS_(?:FONT|FFT)_FALLBACK\s+)1\b',
-            r'\g<1>0',
-            text)
-
-        if new_text == text:
-            log_fn("spi_assets.h: fallback flags already 0, no change.")
-            return False
-
-        with open(header, "w", encoding="utf-8") as fh:
-            fh.write(new_text)
-
-        changed = re.findall(
-            r'#\s*define\s+(SPI_ASSETS_\w+_FALLBACK)\s+0', new_text)
-        for name in changed:
-            log_fn(f"  {name} = 0  (was 1)")
-        log_fn("spi_assets.h patched — rebuild firmware to reclaim "
-               "~5 KB of internal flash.")
-        return True
-
 
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
-def _check(name: str, got: int, expected: int):
-    if got != expected:
-        raise ValueError(
-            f"{name}: expected {expected} bytes, got {got} — "
-            f"check source file format")
-
-
 def parse_addr(s: str) -> int:
     return int(s, 0)
 
@@ -676,12 +465,6 @@ def cmd_logo_erase(tool: FlashTool, args):
     tool.logo_erase()
 
 
-def cmd_write_assets(tool: FlashTool, args):
-    tool.write_assets(args.source_dir)
-    if args.disable_fallback:
-        FlashTool.patch_fallback(args.source_dir)
-
-
 # ---------------------------------------------------------------------------
 # Entry point
 # ---------------------------------------------------------------------------
@@ -736,16 +519,6 @@ def main():
     p_wsr = sub.add_parser("write-sr", help="Write STATUS1 register (e.g. 0x00 to clear protection)")
     p_wsr.add_argument("value", help="New SR1 value (e.g. 0x00)")
 
-    p_wa = sub.add_parser(
-        "write-assets",
-        help="Extract font + FFT tables from C sources and program to SPI flash")
-    p_wa.add_argument(
-        "--source-dir", default=".",
-        help="Root of CSDR project tree (default: current directory)")
-    p_wa.add_argument(
-        "--disable-fallback", action="store_true",
-        help="After programming, set FALLBACK flags to 0 in spi_assets.h")
-
     args = parser.parse_args()
 
     dispatch = {
@@ -758,7 +531,6 @@ def main():
         "logo-upload":   cmd_logo_upload,
         "logo-download": cmd_logo_download,
         "logo-erase":    cmd_logo_erase,
-        "write-assets":  cmd_write_assets,
     }
 
     try:

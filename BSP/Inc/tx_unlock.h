@@ -103,8 +103,9 @@ void TxUnlock_NoteOobTx(void);
 /* Read-only access to the live audit record (UI / diagnostics). */
 const TxUnlockLog_t *TxUnlock_GetLog(void);
 
-/* Flush the RAM audit record (incl. oob_tx_count) to flash. Blocking flash
- * erase+program — call only from shutdown or a full-screen config context. */
+/* Queue the RAM audit record (incl. oob_tx_count) for writing if it differs from
+ * the one in flash.  Shutdown path: call with no flash save running, and
+ * Flash_SaveFlush() afterwards. */
 void TxUnlock_PersistCounters(void);
 
 /* Full-screen blocking unlock/status screen (hidden entry).

@@ -66,16 +66,23 @@ static uint32_t ul_crc_v2(const TxUnlockLog_t *r)
   return ~ul_crc32_upd(c, (const uint8_t *)r, sizeof(*r) - sizeof(r->crc32));
 }
 
-/* ── Flash persistence (blocking erase+program; rare, one-shot events) ─────── */
-static void txul_flash_write(void)
+/* ── Flash persistence ─────────────────────────────────────────────────────
+ * Background write (w25q.c save engine): the sector erase takes 45-400 ms and
+ * would stop the audio. */
+_Static_assert(sizeof(TxUnlockLog_t) == FLASH_TX_UNLOCK_SIZE, "record size = w25q.h");
+
+static void txul_seal(void)
 {
-  if (s_dev == NULL || !s_dev->present) return;
   g_txul.magic = TX_UNLOCK_MAGIC;
   g_txul.pad[0] = g_txul.pad[1] = 0U;
   g_txul.crc32 = ul_crc_v2(&g_txul);
-  if (W25Q_SectorErase(s_dev, FLASH_ADDR_TX_UNLOCK) != HAL_OK) return;
-  (void)W25Q_Write(s_dev, FLASH_ADDR_TX_UNLOCK,
-                   (const uint8_t *)&g_txul, sizeof(g_txul));
+}
+
+static void txul_flash_write(void)
+{
+  if (s_dev == NULL || !s_dev->present) return;
+  txul_seal();
+  (void)Flash_SaveTxUnlock(s_dev, &g_txul, sizeof(g_txul));
 }
 
 /* ── License check (defined with the UI code below) ─────────────────────── */
@@ -142,7 +149,17 @@ void TxUnlock_NoteOobTx(void)
 
 const TxUnlockLog_t *TxUnlock_GetLog(void) { return &g_txul; }
 
-void TxUnlock_PersistCounters(void) { txul_flash_write(); }
+void TxUnlock_PersistCounters(void)
+{
+  TxUnlockLog_t rec;
+  if (s_dev == NULL || !s_dev->present) return;
+  if (g_txul.unlocked == 0U && g_txul.unlock_count == 0U && g_txul.fail_count == 0U
+      && g_txul.oob_tx_count == 0U && g_txul.tamper_count == 0U) return;   /* no history */
+  txul_seal();
+  if (W25Q_Read(s_dev, FLASH_ADDR_TX_UNLOCK, (uint8_t *)&rec, sizeof(rec)) == HAL_OK
+      && memcmp(&rec, &g_txul, sizeof(rec)) == 0) return;   /* stored already */
+  txul_flash_write();
+}
 
 /* ════ Full-screen unlock/status UI ════════════════════════════════════════ */
 

@@ -302,7 +302,7 @@ Firmware usage pattern:
 0x000000 .. 0x003FFF   16 KB   Settings (Flash_Settings_t + CRC32)
 0x004000 .. 0x007FFF   16 KB   Band cal (0x004000) + TX IQ cal (0x005000)
 0x008000 .. 0x052FFF  300 KB   Boot logo (480×320 RGB565; blank = built-in splash)
-0x058000 .. 0x067FFF   64 KB   Font data, FFT twiddle, FFT bitrev (write-assets)
+0x058000 .. 0x067FFF   64 KB   Unused (fonts and FFT tables are compiled in)
 0x068000 .. 0x06BFFF   16 KB   TX unlock log, ATU memory, SWR cal, TX license
 0x06C000 onwards               Free
 (authoritative map: BSP/Inc/w25q.h)

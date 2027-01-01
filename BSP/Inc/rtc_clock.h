@@ -11,7 +11,7 @@ extern "C" {
 /*
  * rtc_clock.h — bare-metal STM32H7 RTC driver (LSE, 24-hour BCD)
  *
- *  Clock source : LSE 32.768 kHz (already enabled in CubeMX SystemClock_Config)
+ *  Clock source : LSE 32.768 kHz (started at the top of main(), not waited for)
  *  Prescalers   : PREDIV_A=127, PREDIV_S=255 → (128×256)=32768 → 1 Hz tick
  *  Persistence  : RTC keeps time across soft-reset and power-off when VBAT
  *                 is connected; BKP1R magic tracks whether time has been set.
@@ -22,6 +22,9 @@ extern "C" {
  *  Call RTC_Clock_IsSet() to check if a user-set time is available.
  */
 
+/* Start the 32 kHz crystal without waiting for it.  Needs backup-domain write
+ * access (PWR_CR1_DBP). */
+void RTC_Clock_StartLse(void);
 void RTC_Clock_Init(void);
 void RTC_Clock_SetTime(uint8_t h, uint8_t m, uint8_t s);
 void RTC_Clock_GetTime(uint8_t *h, uint8_t *m, uint8_t *s);

@@ -88,8 +88,7 @@ extern "C" {
  *  0x008000–0x052FFF  Logo       300KB max (480×320×2 = 307200 B)
  *  0x053000–0x057FFF  [gap 20KB]
  *  0x058000–0x05FFFF  Font data  32KB  zone
- *  0x060000–0x063FFF  FFT twiddle 16KB zone
- *  0x064000–0x067FFF  FFT bitrev  16KB zone
+ *  0x060000–0x067FFF  unused (FFT tables until 2027-01, now compiled in only)
  *  0x068000–0x06BFFF  TX unlock log / ATU mem / SWR cal / TX license (4KB each)
  *  0x06C000–0xFFFFFF  free (15.6 MB on W25Q128)
  *  Keep tools/flash_tool.py FLASH_REGIONS in step with this map.     */
@@ -101,8 +100,7 @@ extern "C" {
 #define FLASH_ADDR_LOGO          0x008000UL   /* 300KB max: boot logo up to 480×320 RGB565 */
 #define FLASH_ADDR_LOGO_END      0x053000UL   /* first byte AFTER max logo area */
 #define FLASH_ADDR_FONT_DATA     0x058000UL   /* 32KB zone (0x058000–0x05FFFF): unused (fonts now compiled in) */
-#define FLASH_ADDR_FFT_TWIDDLE   0x060000UL   /* 16KB zone (0x060000–0x063FFF): twiddle tables */
-#define FLASH_ADDR_FFT_BITREV    0x064000UL   /* 16KB zone (0x064000–0x067FFF): bitrev tables  */
+/* 0x060000–0x067FFF: unused.  Older firmware took its FFT tables from here. */
 #define FLASH_ADDR_TX_UNLOCK     0x068000UL   /* 4KB: out-of-band TX unlock audit log
                                                * (tx_unlock.c). Separate from Settings so a
                                                * Factory Reset cannot wipe the trace.        */
@@ -454,6 +452,9 @@ void Flash_SettingsForget(void);
  *     other W25Q users that must not interleave (usb_flash_proto) check this. */
 HAL_StatusTypeDef Flash_SaveSettingsAsync(W25Q_Handle_t *dev,
                                            const Flash_Settings_t *s);
+/* TX unlock record (tx_unlock.c), written in the background like the others. */
+#define FLASH_TX_UNLOCK_SIZE  36U
+HAL_StatusTypeDef Flash_SaveTxUnlock(W25Q_Handle_t *dev, const void *rec, uint32_t size);
 void Flash_SaveTick(W25Q_Handle_t *dev);
 void Flash_SaveFlush(W25Q_Handle_t *dev);
 bool Flash_SaveBusy(void);
