@@ -110,6 +110,10 @@ typedef struct
 
 void ftx_message_init(ftx_message_t* msg);
 
+/// 22-bit hash of a callsign; its upper 12 and 10 bits are the shorter hashes.
+/// false = the callsign has a character FT8 does not know
+bool ftx_callsign_hash22(const char* callsign, uint32_t* n22);
+
 uint8_t ftx_message_get_i3(const ftx_message_t* msg);
 uint8_t ftx_message_get_n3(const ftx_message_t* msg);
 ftx_message_type_t ftx_message_get_type(const ftx_message_t* msg);

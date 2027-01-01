@@ -111,6 +111,11 @@ int32_t FT8_GetCycleMs(void);
  * → CSDR_RequestTX(false); FT8_TxStop().  FT8_TxSample() is called by
  * DSP_ProcessTX at 48 kHz while g_ft8_tx_tone is set; the tone is injected
  * pre-gain so digi drive / tx_power / PA protection apply unchanged. */
+/* A callsign that can be called: 3..11 of A-Z 0-9 /, with a letter and a digit,
+ * and not a grid.  Refuses "..." (call not known), "CQ 290", free text words. */
+bool  FT8_CallsignOk(const char *call);
+bool  FT8_GridOk(const char *grid);        /* AA00..RR99                      */
+
 bool  FT8_TxSetMessage(const char *text);  /* pack77+LDPC; false = bad text */
 void  FT8_TxStart(int32_t cycle_ms_now);   /* arm synth; silent until +0.5 s */
 void  FT8_TxStop(void);

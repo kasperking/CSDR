@@ -299,11 +299,18 @@ static uint8_t app_split(const char *text, char tok[3][14])
   return n;
 }
 
-static bool app_has_digit(const char *s)
+/* Our own callsign and grid, checked before anything is sent */
+static bool app_station_ok(void)
 {
-  for (; *s != '\0'; s++)
-    if (*s >= '0' && *s <= '9') return true;
-  return false;
+  if (g_sdr.ft8_call[0] == '\0' || g_sdr.ft8_grid[0] == '\0') {
+    app_notice("SET CALL+GRID FIRST (F1)");
+    return false;
+  }
+  if (!FT8_CallsignOk(g_sdr.ft8_call) || !FT8_GridOk(g_sdr.ft8_grid)) {
+    app_notice("BAD CALL/GRID - CHECK F1");
+    return false;
+  }
+  return true;
 }
 
 /* Build our response to the peer's field x ("" = none yet → we call with
@@ -336,13 +343,19 @@ static bool app_qso_respond(const char *x)
 /* Start a QSO from a decoded line (list selection or auto-answer to our CQ) */
 static void app_qso_start(const FT8_Decode_t *d)
 {
-  if (strlen(g_sdr.ft8_call) < 3U || strlen(g_sdr.ft8_grid) != 4U) {
-    app_notice("SET CALL+GRID FIRST (F1)");
-    return;
-  }
+  if (!app_station_ok()) return;
   char tok[3][14];
   uint8_t n = app_split(d->text, tok);
   if (n < 2U) { app_notice("CANT PARSE MSG"); return; }
+  const char *peer = tok[1];
+  /* "CQ CALL GRID", "CQ DX CALL GRID" or "CQ 290 CALL GRID" */
+  if (strcmp(tok[0], "CQ") == 0 && !FT8_CallsignOk(peer)) peer = tok[2];
+  if (!FT8_CallsignOk(peer)) {
+    bool unknown = strcmp(tok[1], "...") == 0 || strcmp(tok[2], "...") == 0;
+    app_notice(unknown ? "CALLSIGN NOT KNOWN YET" : "NO CALLSIGN IN MSG");
+    return;
+  }
+  if (strcmp(peer, g_sdr.ft8_call) == 0) { app_notice("THAT IS YOUR CALL"); return; }
 
   s_qso_done_after_tx = false;
   s_qso_retries       = 0U;
@@ -352,21 +365,19 @@ static void app_qso_start(const FT8_Decode_t *d)
 
   bool tx_due;
   if (strcmp(tok[0], "CQ") == 0) {
-    /* "CQ CALL GRID" or "CQ DX CALL GRID" — the callsign has a digit */
-    const char *peer = (n >= 3U && !app_has_digit(tok[1])) ? tok[2] : tok[1];
     snprintf(s_qso_peer, sizeof(s_qso_peer), "%s", peer);
     snprintf(s_qso_msg, sizeof(s_qso_msg), "%s %s %s",
              s_qso_peer, g_sdr.ft8_call, g_sdr.ft8_grid);
     tx_due = true;
   } else if (strcmp(tok[0], g_sdr.ft8_call) == 0) {
     /* they are calling us — answer according to their third field */
-    snprintf(s_qso_peer, sizeof(s_qso_peer), "%s", tok[1]);
+    snprintf(s_qso_peer, sizeof(s_qso_peer), "%s", peer);
     s_qso_active = true;               /* respond may clear it on "73" */
     tx_due = app_qso_respond((n >= 3U) ? tok[2] : "");
     if (!tx_due) return;               /* was a lone 73 — nothing to send */
   } else {
     /* message between two other stations — cold-call the sender */
-    snprintf(s_qso_peer, sizeof(s_qso_peer), "%s", tok[1]);
+    snprintf(s_qso_peer, sizeof(s_qso_peer), "%s", peer);
     snprintf(s_qso_msg, sizeof(s_qso_msg), "%s %s %s",
              s_qso_peer, g_sdr.ft8_call, g_sdr.ft8_grid);
     tx_due = true;
@@ -415,6 +426,8 @@ static void app_qso_on_slot(const FT8_Status_t *st)
       if (app_split(d->text, tok) < 2U) continue;
       if (strcmp(tok[0], g_sdr.ft8_call) != 0) continue;
       if (strcmp(tok[1], g_sdr.ft8_call) == 0) continue;
+      if (!FT8_CallsignOk(tok[1])) continue;   /* "<...>": keep calling CQ */
+      if (strcmp(tok[2], "73") == 0) continue; /* end of the last QSO    */
       app_qso_start(d);          /* answers with the right message type */
       break;
     }
@@ -481,10 +494,7 @@ static void app_beacon_toggle(void)
     s_beacon_arm = false;
     return;
   }
-  if (strlen(g_sdr.ft8_call) < 3U || strlen(g_sdr.ft8_grid) != 4U) {
-    app_notice("SET CALL+GRID FIRST (F1)");
-    return;
-  }
+  if (!app_station_ok()) return;
   snprintf(s_cq_msg, sizeof(s_cq_msg), "CQ %s %s", g_sdr.ft8_call, g_sdr.ft8_grid);
   if (!FT8_TxSetMessage(s_cq_msg)) {
     app_notice("BAD CALL/GRID - CHECK F1");
@@ -718,7 +728,7 @@ void FT8_App_Run(void)
         app_edit_save();
         s_view = APP_VIEW_LIST;
         app_draw_list();
-        app_notice("STATION SAVED");
+        if (app_station_ok()) app_notice("STATION SAVED");
       }
       if (Key_Press(&k_f4)) {
         s_view = APP_VIEW_LIST;

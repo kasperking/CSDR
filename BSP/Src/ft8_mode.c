@@ -72,6 +72,16 @@ static float s_sb_ring[FT8M_SB_RING][FT8M_SUBBLOCK] FT8M_D2;
 
 static bp_state_t s_bp FT8M_D2;      /* LDPC decode of the candidate in work */
 
+/* Callsigns read so far.  A compound or special event call (PJ4/K1ABC) is sent
+ * in full only now and then, in between as a hash: without this table it shows
+ * as "<...>" and a QSO with it cannot go on.  Oldest entry is replaced. */
+#define FT8M_MAX_CALLS 128U
+typedef struct { uint32_t n22; uint32_t used; char call[12]; } ft8_call_t;
+static ft8_call_t s_calls[FT8M_MAX_CALLS] FT8M_D2;
+static uint32_t   s_calls_used;      /* 0 = table empty; also the newest stamp */
+static char       s_own_call[12];    /* our call and its hash, never replaced  */
+static uint32_t   s_own_n22;
+
 /* ── Small state (DTCM .bss) ─────────────────────────────────────────────── */
 bool g_ft8_tap_enable = false;
 
@@ -221,6 +231,9 @@ void FT8_Init(void)
   __HAL_RCC_D2SRAM1_CLK_ENABLE();
   __HAL_RCC_D2SRAM2_CLK_ENABLE();
   __HAL_RCC_D2SRAM3_CLK_ENABLE();
+
+  memset(s_calls, 0, sizeof(s_calls));   /* NOLOAD section */
+  s_calls_used = 0U;
 
   size_t fft_len = sizeof(s_fft_work);
   s_fft_cfg = kiss_fftr_alloc((int)FT8M_NFFT, 0, s_fft_work, &fft_len);
@@ -378,6 +391,50 @@ static int8_t ft8_snr_estimate(const ftx_candidate_t *c)
   return (int8_t)snr;
 }
 
+/* Hash → callsign, for the message library.  Our own call goes first. */
+static bool ft8_call_lookup(ftx_callsign_hash_type_t type, uint32_t hash, char *call)
+{
+  uint32_t shift = (type == FTX_CALLSIGN_HASH_22_BITS) ? 0U
+                 : (type == FTX_CALLSIGN_HASH_12_BITS) ? 10U : 12U;
+  if (s_own_call[0] != '\0' && (s_own_n22 >> shift) == hash) {
+    strcpy(call, s_own_call);
+    return true;
+  }
+  const ft8_call_t *best = NULL;
+  for (uint32_t i = 0U; i < FT8M_MAX_CALLS; i++) {
+    const ft8_call_t *e = &s_calls[i];
+    if (e->used != 0U && (e->n22 >> shift) == hash
+        && (best == NULL || e->used > best->used)) best = e;
+  }
+  if (best == NULL) return false;
+  strcpy(call, best->call);
+  return true;
+}
+
+static void ft8_call_save(const char *call, uint32_t n22)
+{
+  size_t len = strlen(call);
+  if (len < 3U || len >= sizeof(s_calls[0].call)) return;
+  ft8_call_t *e = &s_calls[0];
+  for (uint32_t i = 0U; i < FT8M_MAX_CALLS; i++) {
+    if (s_calls[i].used != 0U && strcmp(s_calls[i].call, call) == 0) { e = &s_calls[i]; break; }
+    if (s_calls[i].used < e->used) e = &s_calls[i];
+  }
+  memcpy(e->call, call, len + 1U);
+  e->n22  = n22;
+  e->used = ++s_calls_used;
+}
+
+static ftx_callsign_hash_interface_t s_call_if = { ft8_call_lookup, ft8_call_save };
+
+static void ft8_own_call_refresh(void)
+{
+  if (strcmp(s_own_call, g_sdr.ft8_call) == 0) return;
+  s_own_call[0] = '\0';
+  if (ftx_callsign_hash22(g_sdr.ft8_call, &s_own_n22))
+    snprintf(s_own_call, sizeof(s_own_call), "%s", g_sdr.ft8_call);
+}
+
 static void ft8_store_decode(const ftx_candidate_t *c, const ftx_message_t *msg)
 {
   /* Dedup: the same transmission decodes from several nearby candidates */
@@ -391,7 +448,8 @@ static void ft8_store_decode(const ftx_candidate_t *c, const ftx_message_t *msg)
   memcpy(d->payload, msg->payload, FTX_PAYLOAD_LENGTH_BYTES);
 
   ftx_message_offsets_t offs;
-  if (ftx_message_decode(msg, NULL, d->pub.text, &offs) != FTX_MESSAGE_RC_OK)
+  ft8_own_call_refresh();
+  if (ftx_message_decode(msg, &s_call_if, d->pub.text, &offs) != FTX_MESSAGE_RC_OK)
     snprintf(d->pub.text, sizeof(d->pub.text), "<i3.n3 %u.%u>",
              (unsigned)ftx_message_get_i3(msg), (unsigned)ftx_message_get_n3(msg));
 
@@ -746,14 +804,35 @@ static void ft8_tx_pulse_init(void)
   s_tx_pulse_ready = true;
 }
 
+bool FT8_GridOk(const char *g)
+{
+  return strlen(g) == 4U && g[0] >= 'A' && g[0] <= 'R' && g[1] >= 'A' && g[1] <= 'R'
+      && g[2] >= '0' && g[2] <= '9' && g[3] >= '0' && g[3] <= '9';
+}
+
+bool FT8_CallsignOk(const char *call)
+{
+  size_t len = strlen(call);
+  bool   let = false, dig = false;
+  if (len < 3U || len > 11U || FT8_GridOk(call)) return false;
+  for (const char *p = call; *p != '\0'; p++) {
+    if (*p >= 'A' && *p <= 'Z')      let = true;
+    else if (*p >= '0' && *p <= '9') dig = true;
+    else if (*p != '/')              return false;
+  }
+  return let && dig;
+}
+
 bool FT8_TxSetMessage(const char *text)
 {
   ftx_message_t msg;
   ftx_message_init(&msg);
-  if (ftx_message_encode(&msg, NULL, text) != FTX_MESSAGE_RC_OK) {
-    s_tx_msg_ok = false;
-    return false;
-  }
+  s_tx_msg_ok = false;
+  if (ftx_message_encode(&msg, &s_call_if, text) != FTX_MESSAGE_RC_OK) return false;
+  /* What does not pack as a QSO message comes back as free text, if it is short
+   * enough.  The radio only has QSO messages to send: that is an error here. */
+  ftx_message_type_t type = ftx_message_get_type(&msg);
+  if (type != FTX_MESSAGE_TYPE_STANDARD && type != FTX_MESSAGE_TYPE_NONSTD_CALL) return false;
   ft8_encode(msg.payload, s_tx_tones);
   if (!s_tx_pulse_ready) ft8_tx_pulse_init();
   s_tx_msg_ok = true;

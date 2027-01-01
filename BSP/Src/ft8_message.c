@@ -42,7 +42,7 @@ static bool pack58(const ftx_callsign_hash_interface_t* hash_if, const char* cal
 /// Unpack a non-standard base call from a 58-bit integer.
 static bool unpack58(uint64_t n58, const ftx_callsign_hash_interface_t* hash_if, char* callsign);
 
-static uint16_t packgrid(const char* grid4);
+static int32_t packgrid(const char* grid4);
 static int unpackgrid(uint16_t igrid4, uint8_t ir, char* extra, ftx_field_t* extra_field_type);
 
 /////////////////////////////////////////////////////////// Exported functions /////////////////////////////////////////////////////////////////
@@ -114,8 +114,9 @@ ftx_message_type_t ftx_message_get_type(const ftx_message_t* msg)
 
 ftx_message_rc_t ftx_message_encode(ftx_message_t* msg, ftx_callsign_hash_interface_t* hash_if, const char* message_text)
 {
-    char call_to[12];
-    char call_de[12];
+    // one spare character: a 12-character token is refused, not cut to 11
+    char call_to[13];
+    char call_de[13];
     char extra[20];
 
     const char* parse_position = message_text;
@@ -125,7 +126,7 @@ ftx_message_rc_t ftx_message_encode(ftx_message_t* msg, ftx_callsign_hash_interf
         memset(call_to, 0, sizeof(call_to));
 
         // copy the next token temporarily (for the debug message)
-        copy_token(call_de, 12, parse_position);
+        copy_token(call_de, sizeof(call_de), parse_position);
         LOG(LOG_DEBUG, "next token after CQ: '%s' in '%s'\n", call_de, message_text);
 
         // see if the word after CQ matches the a[bcd] or nnn pattern, and append to call_to
@@ -151,12 +152,12 @@ ftx_message_rc_t ftx_message_encode(ftx_message_t* msg, ftx_callsign_hash_interf
 
     LOG(LOG_DEBUG, "ftx_message_encode: parsed '%s' '%s' '%s'; remaining chars '%s'\n", call_to, call_de, extra, parse_position);
 
-    if (call_to[sizeof(call_to) - 1] != '\0')
+    if (call_to[11] != '\0')
     {
         // token too long
         return FTX_MESSAGE_RC_ERROR_CALLSIGN1;
     }
-    if (call_de[sizeof(call_de) - 1] != '\0')
+    if (call_de[11] != '\0')
     {
         // token too long
         return FTX_MESSAGE_RC_ERROR_CALLSIGN2;
@@ -212,15 +213,19 @@ ftx_message_rc_t ftx_message_encode_std(ftx_message_t* msg, ftx_callsign_hash_in
         }
     }
 
-    char* slash_de = strchr(call_de, '/');
-    uint8_t icq = (uint8_t)equals(call_to, "CQ") || starts_with(call_to, "CQ ");
-    if (slash_de && (slash_de - call_de >= 2) && icq && !(equals(slash_de, "/P") || equals(slash_de, "/R")))
+    int32_t igrid4 = packgrid(extra);
+    LOG(LOG_DEBUG, "igrid4 = %d\n", igrid4);
+    if (igrid4 < 0)
+        return FTX_MESSAGE_RC_ERROR_GRID;
+
+    // A nonstandard sender (slash or special event call) would go out as a bare
+    // hash here, which means nothing to a station that has not read the call
+    // before.  Type 4 carries it in full; only a report does not fit in there.
+    bool is_report = (extra[0] == '+') || (extra[0] == '-') || (extra[0] == 'R' && (extra[1] == '+' || extra[1] == '-'));
+    if (((uint32_t)n28b >= NTOKENS) && ((uint32_t)n28b < NTOKENS + MAX22) && !is_report)
     {
         return FTX_MESSAGE_RC_ERROR_CALLSIGN2; // nonstandard call: need a type 4 message
     }
-
-    uint16_t igrid4 = packgrid(extra);
-    LOG(LOG_DEBUG, "igrid4 = %d\n", igrid4);
 
     // Shift in ipa and ipb bits into n28a and n28b
     uint32_t n29a = ((uint32_t)n28a << 1) | ipa;
@@ -265,6 +270,11 @@ ftx_message_rc_t ftx_message_encode_nonstd(ftx_message_t* msg, ftx_callsign_hash
     if ((len_call_de < 3))
         return FTX_MESSAGE_RC_ERROR_CALLSIGN2;
 
+    // Nothing, RRR, RR73, 73 or a grid, which does not fit in and is left out
+    int32_t igrid4 = packgrid(extra);
+    if (igrid4 < 0 || igrid4 > (int32_t)MAXGRID4 + 4)
+        return FTX_MESSAGE_RC_ERROR_GRID;
+
     uint8_t iflip;
     uint16_t n12;
     uint64_t n58;
@@ -276,7 +286,7 @@ ftx_message_rc_t ftx_message_encode_nonstd(ftx_message_t* msg, ftx_callsign_hash
     {
         // choose which of the callsigns to encode as plain-text (58 bits) or hash (12 bits)
         iflip = 0; // call_de will be sent plain-text
-        if (call_de[0] == '<' && call_de[len_call_to - 1] == '>')
+        if (call_de[0] == '<' && call_de[len_call_de - 1] == '>')
         {
             iflip = 1;
         }
@@ -716,6 +726,11 @@ static bool lookup_callsign(const ftx_callsign_hash_interface_t* hash_if, ftx_ca
     return found;
 }
 
+bool ftx_callsign_hash22(const char* callsign, uint32_t* n22)
+{
+    return save_callsign(NULL, callsign, n22, NULL, NULL);
+}
+
 int32_t pack_basecall(const char* callsign, int length)
 {
     if (length > 2)
@@ -1000,7 +1015,7 @@ static bool pack58(const ftx_callsign_hash_interface_t* hash_if, const char* cal
     int length = 0;
     uint64_t result = 0;
     char c11[12];
-    while (*src != '\0' && *src != '<' && (length < 11))
+    while (*src != '\0' && *src != '>' && (length < 11))
     {
         c11[length] = *src;
         int j = nchar(*src, FT8_CHAR_TABLE_ALPHANUM_SPACE_SLASH);
@@ -1046,7 +1061,8 @@ static bool unpack58(uint64_t n58, const ftx_callsign_hash_interface_t* hash_if,
     return false;
 }
 
-static uint16_t packgrid(const char* grid4)
+// Returns the 16-bit field (R flag + 15 bits), or -1 if it is none of the known forms
+static int32_t packgrid(const char* grid4)
 {
     if (grid4 == 0 || grid4[0] == '\0')
     {
@@ -1074,22 +1090,21 @@ static uint16_t packgrid(const char* grid4)
         return igrid4;
     }
 
-    // Parse report: +dd / -dd / R+dd / R-dd
-    // TODO: check the range of dd
+    // Parse report: +dd / -dd / R+dd / R-dd, -50..+49 as in WSJT-X
+    int32_t ir = 0;
     if (grid4[0] == 'R')
     {
-        int dd = dd_to_int(grid4 + 1, 3);
-        uint16_t irpt = 35 + dd;
-        return (MAXGRID4 + irpt) | 0x8000; // ir = 1
+        ir = 0x8000;
+        ++grid4;
     }
-    else
-    {
-        int dd = dd_to_int(grid4, 3);
-        uint16_t irpt = 35 + dd;
-        return (MAXGRID4 + irpt); // ir = 0
-    }
-
-    return MAXGRID4 + 1;
+    if ((grid4[0] != '+' && grid4[0] != '-') || !is_digit(grid4[1]) || !is_digit(grid4[2]) || grid4[3] != '\0')
+        return -1;
+    int dd = dd_to_int(grid4, 3);
+    if (dd < -50 || dd > 49)
+        return -1;
+    if (dd < -30)
+        dd += 101; // the codes below -30 are the special cases above
+    return (int32_t)(MAXGRID4 + 35 + dd) | ir;
 }
 
 static int unpackgrid(uint16_t igrid4, uint8_t ir, char* extra, ftx_field_t* extra_field_type)
@@ -1142,12 +1157,19 @@ static int unpackgrid(uint16_t igrid4, uint8_t ir, char* extra, ftx_field_t* ext
             *extra_field_type = FTX_FIELD_TOKEN;
             break;
         default:
+        {
             // Extract signal report as a two digit number with a + or - sign
+            int dd = irpt - 35;
+            if (dd > 50)
+                dd -= 101; // -50..-31
+            if (dd > 50)
+                return -1;
             if (ir > 0)
                 *dst++ = 'R'; // Add "R" before report
-            int_to_dd(dst, irpt - 35, 2, true);
+            int_to_dd(dst, dd, 2, true);
             *extra_field_type = FTX_FIELD_RST;
             break;
+        }
         }
         // if (irpt >= 2 && strncmp(call_to, "CQ", 2) == 0) return -1;
     }
