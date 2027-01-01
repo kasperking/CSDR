@@ -20,7 +20,7 @@
   *  │ FB   │ VFO-B frequency              │ REAL   │ FB00014200000;        │
   *  │ IF   │ Status frame (37 chars)      │ REAL*  │ *P1/P5/P8/P9/P10/P12 │
   *  │ MD   │ Mode (LSB/USB/CW/FM/AM)      │ REAL   │ MD2;                  │
-  *  │ TX   │ PTT on (TX1/TX0 variants)    │ REAL   │ ACK-only              │
+  *  │ TX   │ PTT on (TX; TX0; TX1; TX2;)  │ REAL   │ ACK-only              │
   *  │ RX   │ PTT off                      │ REAL   │ ACK-only              │
   *  │ TQ   │ TX state query               │ REAL   │ TQ0; / TQ1;           │
   *  │ RA   │ RX attenuator (PE4302)       │ REAL   │ RA0000;..RA0300;      │

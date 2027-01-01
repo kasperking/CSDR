@@ -1134,11 +1134,11 @@ static void cat_exec(CAT_Handle_t *cat, const char *cmd, char *resp)
         }
     }
 
-    /* TX variants — all silent, no response:
-     *   TX;  / TX1; / TX2; → PTT on   (cmd[2] != '0')
-     *   TX0;              → PTT off  (alias for RX;) */
+    /* TX; / TX0; / TX1; / TX2; = PTT on, silent.  The digit never means off:
+     * Hamlib sends TX0; to transmit from the mic, TX1; for data.  Only RX;
+     * ends the over.  The audio source is the "Mic In" setting, not the digit. */
     else if (cmd[0] == 'T' && cmd[1] == 'X') {
-        if (cat->cb.set_tx) cat->cb.set_tx(cmd[2] != '0');
+        if (cat->cb.set_tx) cat->cb.set_tx(true);
     }
 
     /* RX; = PTT off, silent */

@@ -133,7 +133,6 @@ Nằm bên trong hàm `MX_FMC_Init()`, sau `HAL_SRAM_Init`:
     HAL_SRAM_Init(&hsram1, &hw_tim, NULL);
   }
   LCD_Bus_Init();
-  LCD_DMA_Init();
   /* USER CODE END FMC_Init 2 */
 ```
 
@@ -173,7 +172,6 @@ Nằm bên trong `HAL_FMC_MspInit()`, sau khi GPIO được khởi tạo:
 ```c
 /* USER CODE BEGIN Includes */
 #include "csdr_app.h"
-#include "lcd_dma.h"
 /* USER CODE END Includes */
 ```
 
@@ -194,17 +192,6 @@ extern PCD_HandleTypeDef  hpcd_USB_OTG_FS;
   /* USER CODE BEGIN SysTick_IRQn 1 */
   CSDR_SysTickCallback();
   /* USER CODE END SysTick_IRQn 1 */
-```
-
-#### LCD async DMA IRQ (USER CODE BEGIN 1 — cuối file)
-
-```c
-/* USER CODE BEGIN 1 */
-void DMA2_Stream0_IRQHandler(void)
-{
-  LCD_DMA_IRQHandler();
-}
-/* USER CODE END 1 */
 ```
 
 ---
@@ -293,7 +280,7 @@ Sau mỗi lần regenerate từ .ioc, kiểm tra thủ công:
 
 - [ ] `USER CODE BEGIN SysInit` — MPU SRAM1 override block còn nguyên
 - [ ] Init order: `MX_FMC_Init()` trước `MX_USB_DEVICE_Init()`
-- [ ] `USER CODE BEGIN FMC_Init 2` — FMC timing + `LCD_Bus_Init()` + `LCD_DMA_Init()` còn nguyên
+- [ ] `USER CODE BEGIN FMC_Init 2` — FMC timing + `LCD_Bus_Init()` còn nguyên
 - [ ] `USER CODE BEGIN FMC_MspInit 1` — GPIO speed override còn nguyên
 - [ ] USB composite descriptor còn đủ 5 interface (AC + AS_OUT + AS_IN + CDC_CTRL + CDC_DATA)
 - [ ] CubeMX không restore `USBD_CDC_SetRxBuffer` / `USBD_CDC_ReceivePacket` vào `CDC_Receive_FS`
@@ -314,15 +301,12 @@ CSDR/
 │   │   ├── sdr_ui.h            ← Zone layout defines (cả 2 panel)
 │   │   ├── sdr_scan.h          ← SWR scan
 │   │   ├── lcd_bus_fmc.h       ← FMC 8080 LCD bus + MPU setup
-│   │   ├── lcd_dma.h           ← DMA2 Stream0 async pixel push
 │   │   ├── lcd_render.h        ← Primitive drawing helpers
 │   │   ├── lcd_panel_config.h  ← Controller ID (ST7796/ILI9488)
-│   │   ├── lcd_test_fmc.h      ← FMC bus test (dev only)
 │   │   ├── hw_config_active.h  ← AUTO-GENERATED bởi hw_config.py
 │   │   ├── bpf_lpf.h           ← BPF SN74CBT3253 + LPF 74HC238
 │   │   ├── boot_dfu.h          ← DFU bootloader entry
 │   │   ├── cal.h               ← Calibration parameters
-│   │   ├── diag.h              ← Debug/diagnostic vars
 │   │   ├── encoder.h           ← Encoder quadrature (TIM4)
 │   │   ├── fsdr_analog.h       ← Power/SWR/ALC/Voltage/Fan/NTC
 │   │   ├── input_scan.h        ← Keys via PCA9555 I2C expander
@@ -341,13 +325,10 @@ CSDR/
 │       ├── sdr_ui.c            ← Display rendering, S-meter, menu
 │       ├── sdr_scan.c          ← SWR sweep
 │       ├── lcd_bus_fmc.c       ← FMC init, MPU Region 1, LCD_Bus_Init
-│       ├── lcd_dma.c           ← DMA2 async push, ISR handler
 │       ├── lcd_render.c        ← Pixel/rect/text primitives
-│       ├── lcd_test_fmc.c      ← FMC test patterns
 │       ├── bpf_lpf.c
 │       ├── boot_dfu.c
 │       ├── cal.c
-│       ├── diag.c
 │       ├── encoder.c
 │       ├── fsdr_analog.c
 │       ├── input_scan.c
