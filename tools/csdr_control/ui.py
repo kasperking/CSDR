@@ -19,6 +19,7 @@ from PySide6.QtWidgets import (
 import backup
 import flash_tool as ft
 import toolproto as tp
+from demod import Demod
 from diag import DiagPage
 from firmware import ServicePage
 from link import Link, radio_ports
@@ -296,7 +297,8 @@ class Window(QMainWindow):
         self.centres = deque([(0.0, 14_200_000)], maxlen=200)
         self.balance = Balance()
         self.rec = Recorder()
-        self.spk = Speaker()
+        self.spk, self.demod = Speaker(), Demod()
+        self.raw = {}                   # as the radio reports, without the user's pending changes
         self.spk_retry, self.spk_rescan, self.spk_err = 0.0, True, ""
         self.cap.sink = self._audio
         self.was_connected = False      # before a firmware update
@@ -495,7 +497,8 @@ class Window(QMainWindow):
         self.nb = self._ctl("nb", self._combo(["Off", "On"]), lambda v: f"NB{v};", "NB;")
         self.bc = self._ctl("bc", self._combo(["Off", "BC1", "BC2"]), lambda v: f"BC{v};", "BC;")
         self.btn_spk = QPushButton("PC speaker", checkable=True, checked=self.cfg.value("speaker", "0") == "1")
-        self.btn_spk.setToolTip("Play the receiver audio on this PC (USB audio: Demod)")
+        self.btn_spk.setToolTip("Play the receiver on this PC.  With IQ this program demodulates: "
+                                "the radio's NR, NB, notch, beat cancel and tone do not act on it")
         self.btn_spk.toggled.connect(self._spk_toggle)
         self.spk_vol = self._slider(0, 100, int(self.cfg.value("speaker_vol", 50)))
         self.spk_vol.installEventFilter(self._no_wheel)
@@ -652,7 +655,26 @@ class Window(QMainWindow):
     def _audio(self, data):
         """From the capture thread."""
         self.rec.feed(data)
-        self.spk.feed(data)
+        if self.r.get("xs") != IQ:
+            self.spk.feed(data)
+        elif self.spk.mute:
+            self.demod.reset()
+        elif self.spk.wanted:
+            self.spk.feed(self.demod.process(data)[:, None])
+
+    def _demod_set(self):
+        """Dial, LO and width of one and the same report: the window may be ahead of the radio."""
+        q = self.raw
+        if q.get("xs") != IQ or "freq" not in q:
+            return
+        mode = q.get("mode", USB)
+        lo = q.get("lo") or q["freq"] + (AM_LOW_IF if mode == AM else 0)
+        a, b = passband(mode, q.get("fw", 3000), q.get("sl_hz", SL_HZ[min(q.get("sl", 0), 11)]),
+                        q.get("pitch", CW_PITCH), q.get("cw_rev", False))
+        shift = q.get("shift", 0)
+        self.demod.set(mode, q["freq"] + (q.get("rit", 0) if q.get("rit_on") else 0) - lo,
+                       a + shift, b + shift, LAG_S)
+        self.demod.squelch = q.get("sq", 0)
 
     def _spk_gain(self, *_):
         self.spk.gain = (self.spk_vol.value() / 50) ** 2        # middle: as received, end: +12 dB
@@ -677,7 +699,8 @@ class Window(QMainWindow):
 
     def _spk_tick(self, now):
         """Keep the loudspeaker running while it is wanted."""
-        self.spk.mute = self.r.get("xs") != DEMOD or bool(self.r.get("tx"))
+        self.spk.mute = "xs" not in self.r or bool(self.r.get("tx"))
+        self.demod.iq_fix = self.balance.fix
         if not (self.btn_spk.isChecked() and self.online and self.cap.active):
             if self.spk.active:
                 self.spk.stop()
@@ -886,6 +909,7 @@ class Window(QMainWindow):
         self.streams.button(IQ if iq else DEMOD).setChecked(True)
         self.cap.flush(skip=RATE // 5)          # samples of the old kind still on the way
         self.spk.hold(0.25)
+        self.demod.reset()
         self.balance.reset()
         self.scope.clear()
         self.scope.axis.absolute = iq
@@ -941,6 +965,8 @@ class Window(QMainWindow):
         r, old_xs, old_tx = self.r, self.r.get("xs"), self.r.get("tx")
         old_tune = r.get("freq"), r.get("mode"), self.freq.hz
         new = dict(new)
+        self.raw.update(new)
+        self._demod_set()
         for k, hold in (("freq", "freq"), ("mode", "mode"), ("xs", "xs")):
             if self._mine(hold):
                 new.pop(k, None)
@@ -1013,6 +1039,7 @@ class Window(QMainWindow):
             self.decoded.hide()
             for k in ("xs", "lo", "pitch", "sl_hz", "cw_rev"):      # may be another firmware next
                 self.r.pop(k, None)
+            self.raw.clear()
 
     def _on_menu(self, items):
         if items:
@@ -1100,8 +1127,6 @@ class Window(QMainWindow):
             x = self.cap.last(self.fft.currentData())
             if x is not None:
                 note = self._draw(x, now)
-        if self.btn_spk.isChecked() and self.online and self.r.get("xs") == IQ:
-            note = "PC speaker is silent: the USB audio is I/Q, choose Demod" + (f".  {note}" if note else "")
         self.lbl_note.setText(note or " ")
         self.lbl_cap.setText(self.cap_err or self.spk_err
                              or (f"capture losses: {self.cap.lost}" if self.cap.lost else ""))

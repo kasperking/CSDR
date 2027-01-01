@@ -1,4 +1,4 @@
-"""Plays the receiver audio of the USB stream on a PC loudspeaker.
+"""Plays the receiver audio on a PC loudspeaker.
 
 The radio and the sound card run on their own clocks, so the samples go through
 an interpolator whose rate follows the buffer level: nothing is ever dropped or
@@ -35,7 +35,7 @@ class Speaker:
         self._lock = threading.Lock()
         self._s = None
         self._hold = 0.0
-        self.mute = True        # transmitting, or the stream is I/Q
+        self.mute = True        # transmitting
         self.gain = 1.0
         self.ran_empty = self.overflow = self.late = 0
         self._clear()
@@ -75,8 +75,12 @@ class Speaker:
         """Silence for a while: samples of the old stream are still on the way."""
         self._hold = time.monotonic() + sec
 
+    @property
+    def wanted(self):
+        return self._s is not None
+
     def feed(self, data):
-        """From the capture thread: the demodulated audio, the same in both channels."""
+        """From the capture thread: demodulated audio, the first channel is used."""
         if self._s is None:
             return
         with self._lock:

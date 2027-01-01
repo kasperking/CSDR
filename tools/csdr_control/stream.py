@@ -87,6 +87,7 @@ class Balance:
 
     def reset(self):
         self._m = None
+        self.fix = (1.0, 0.0)   # gain of R and correlation in use
         self.same = False       # both channels carry one signal: no quadrature
 
     def __call__(self, x, correct=True):
@@ -98,7 +99,9 @@ class Balance:
         self.same = bool(abs(rho) > 0.9)
         l, r = x[:, 0], x[:, 1]
         # a real mixer is a few percent off; anything larger is the signal itself
-        if correct and abs(rho) < 0.2 and 0.8 < gain < 1.25:
+        ok = correct and abs(rho) < 0.2 and 0.8 < gain < 1.25
+        self.fix = (float(gain), float(rho)) if ok else (1.0, 0.0)
+        if ok:
             r = (r / gain - rho * l) / np.sqrt(1 - rho * rho)
         return l + 1j * r
 
