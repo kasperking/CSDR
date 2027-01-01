@@ -4,8 +4,11 @@
 /* BKP1R magic — indicates that SetTime has been called at least once */
 #define RTC_CLOCK_MAGIC  0x52544300UL  /* "RTC\0" */
 
+#define RTC_DAY_MS       86400000
+
 /* Track whether init succeeded (LSE started, RTC running) */
 static bool s_rtc_ok = false;
+static uint32_t s_epoch;      /* times the clock was set, see RTC_Clock_Epoch */
 
 /* ── helpers ─────────────────────────────────────────────────────────────── */
 
@@ -34,6 +37,69 @@ static void rtc_exit_init(void)
   CLEAR_BIT(RTC->ISR, RTC_ISR_INIT);
 }
 
+/* Time of day in ms (SSR = 256 Hz down-counter).  After a SHIFTR operation SSR
+ * can read above PREDIV_S for up to a second; the time is then one second less
+ * than TR says, which the signed fraction below gives. */
+static int32_t rtc_read_ms(void)
+{
+  uint32_t ss, tr;
+  do {                         /* BYPSHAD: re-read until SSR/TR are coherent */
+    ss = RTC->SSR;
+    tr = RTC->TR;
+  } while (ss != RTC->SSR || tr != RTC->TR);
+  (void)RTC->DR;
+  int32_t h = (int32_t)((((tr >> 20) & 0x3U) * 10U) + ((tr >> 16) & 0xFU));
+  int32_t m = (int32_t)((((tr >> 12) & 0x7U) * 10U) + ((tr >>  8) & 0xFU));
+  int32_t s = (int32_t)((((tr >>  4) & 0x7U) * 10U) + ( tr        & 0xFU));
+  int32_t ms = (h * 3600 + m * 60 + s) * 1000
+             + ((255 - (int32_t)(ss & 0xFFFFU)) * 1000) / 256;
+  return (ms < 0) ? (ms + RTC_DAY_MS) : ms;
+}
+
+/* Write the time of day, ms = 0..86399999, to 1/256 s.  The calendar restarts
+ * on the whole second when it leaves init mode; the fraction is added with the
+ * shift register (one second more, minus SUBFS/256 s). */
+static bool rtc_write_ms(int32_t ms)
+{
+  uint32_t sod  = (uint32_t)ms / 1000U;
+  uint32_t frac = (((uint32_t)ms % 1000U) * 256U) / 1000U;      /* 0..255 */
+  uint32_t h = sod / 3600U, m = (sod % 3600U) / 60U, s = sod % 60U;
+
+  /* Pack BCD time register:
+   *   [22:20] HT  [19:16] HU  [14:12] MNT  [11:8] MNU  [6:4] ST  [3:0] SU */
+  uint32_t tr = ((h / 10U) << 20U) | ((h % 10U) << 16U)
+              | ((m / 10U) << 12U) | ((m % 10U) <<  8U)
+              | ((s / 10U) <<  4U) |  (s % 10U);
+
+  rtc_unlock();
+  if (!rtc_enter_init()) { rtc_lock(); return false; }
+  RTC->TR = tr;
+  rtc_exit_init();
+  if (frac != 0U) {
+    uint32_t t = 200000U;
+    while (READ_BIT(RTC->ISR, RTC_ISR_SHPF) && --t) {}
+    RTC->SHIFTR = RTC_SHIFTR_ADD1S | (256U - frac);
+  }
+  rtc_lock();
+  return true;
+}
+
+/* LSE drive.  The reset value (lowest) is too weak for the crystal on this
+ * board: it ran 4300 ppm slow (15 s an hour); at the highest drive it is within
+ * 50 ppm.  The drive may only change while the LSE is stopped, so this runs
+ * once; VBAT keeps the setting. */
+static void rtc_lse_drive_high(void)
+{
+  if ((RCC->BDCR & RCC_BDCR_LSEDRV) == RCC_BDCR_LSEDRV) return;
+  CLEAR_BIT(RCC->BDCR, RCC_BDCR_LSEON);
+  uint32_t t0 = HAL_GetTick();
+  while (READ_BIT(RCC->BDCR, RCC_BDCR_LSERDY) && (HAL_GetTick() - t0) < 100U) {}
+  SET_BIT(RCC->BDCR, RCC_BDCR_LSEDRV);
+  SET_BIT(RCC->BDCR, RCC_BDCR_LSEON);
+  t0 = HAL_GetTick();
+  while (!READ_BIT(RCC->BDCR, RCC_BDCR_LSERDY) && (HAL_GetTick() - t0) < 5000U) {}
+}
+
 /* ── RTC_Clock_Init ──────────────────────────────────────────────────────── */
 void RTC_Clock_Init(void)
 {
@@ -41,6 +107,7 @@ void RTC_Clock_Init(void)
   SET_BIT(PWR->CR1, PWR_CR1_DBP);
   SET_BIT(RCC->APB4ENR, RCC_APB4ENR_RTCAPBEN);
   __DSB();
+  rtc_lse_drive_high();
 
   /* Check if RTC is already correctly configured (LSE selected + running) */
   uint32_t bdcr    = RCC->BDCR;
@@ -118,68 +185,38 @@ bool RTC_Clock_IsSet(void)
   return s_rtc_ok && (RTC->BKP1R == RTC_CLOCK_MAGIC);
 }
 
-/* ── RTC_Clock_SetTime ───────────────────────────────────────────────────── */
-void RTC_Clock_SetTime(uint8_t h, uint8_t m, uint8_t s)
+/* ── Set / shift ─────────────────────────────────────────────────────────── */
+void RTC_Clock_SetMsOfDay(int32_t ms)
 {
-  if (!s_rtc_ok) return;
-
-  /* Pack BCD time register:
-   *   [22:20] HT  [19:16] HU  [14:12] MNT  [11:8] MNU  [6:4] ST  [3:0] SU */
-  uint32_t tr = (((uint32_t)(h / 10U)) << 20U) | (((uint32_t)(h % 10U)) << 16U)
-              | (((uint32_t)(m / 10U)) << 12U) | (((uint32_t)(m % 10U)) <<  8U)
-              | (((uint32_t)(s / 10U)) <<  4U) | ((uint32_t)(s % 10U));
-
-  rtc_unlock();
-  if (!rtc_enter_init()) { rtc_lock(); return; }
-  RTC->TR = tr;
-  rtc_exit_init();
-  rtc_lock();
-
+  ms %= RTC_DAY_MS;
+  if (ms < 0) ms += RTC_DAY_MS;
+  if (!s_rtc_ok || !rtc_write_ms(ms)) return;
+  s_epoch++;
   /* Mark as user-set (survives soft reset; cleared by backup domain reset) */
   RTC->BKP1R = RTC_CLOCK_MAGIC;
 }
 
-/* ── RTC_Clock_ShiftMs ───────────────────────────────────────────────────── */
+void RTC_Clock_SetTime(uint8_t h, uint8_t m, uint8_t s)
+{
+  RTC_Clock_SetMsOfDay(((int32_t)h * 3600 + (int32_t)m * 60 + (int32_t)s) * 1000);
+}
+
 int32_t RTC_Clock_ShiftMs(int32_t shift_ms)
 {
   if (!s_rtc_ok || shift_ms == 0) return 0;
+  int32_t ms = (rtc_read_ms() + shift_ms % RTC_DAY_MS) % RTC_DAY_MS;
+  if (ms < 0) ms += RTC_DAY_MS;
+  return rtc_write_ms(ms) ? shift_ms : 0;
+}
 
-  /* Snapshot current time-of-day in ms (BYPSHAD: direct, re-read for
-   * SSR/TR coherency; SSR is a 256 Hz down-counter, PREDIV_S=255) */
-  uint32_t ss, tr;
-  do {
-    ss = RTC->SSR;
-    tr = RTC->TR;
-  } while (ss != RTC->SSR);
-  (void)RTC->DR;
-  uint32_t h = (((tr >> 20) & 0x3U) * 10U) + ((tr >> 16) & 0xFU);
-  uint32_t m = (((tr >> 12) & 0x7U) * 10U) + ((tr >>  8) & 0xFU);
-  uint32_t s = (((tr >>  4) & 0x7U) * 10U) + ( tr        & 0xFU);
-  int64_t old_ms = ((int64_t)(h * 3600U + m * 60U + s) * 1000)
-                 + (int64_t)(((255U - (ss & 0xFFU)) * 1000U) >> 8U);
+int32_t RTC_Clock_GetMsOfDay(void)
+{
+  return s_rtc_ok ? rtc_read_ms() : -1;
+}
 
-  /* Target rounded to the nearest whole second (sub-seconds restart at 0
-   * when leaving init mode, so only whole seconds can be written exactly) */
-  int64_t target = old_ms + shift_ms;
-  int64_t sec    = (target + 500) / 1000;          /* rounded             */
-  int64_t new_ms = sec * 1000;
-  int64_t sod    = ((sec % 86400) + 86400) % 86400; /* seconds-of-day     */
-
-  uint32_t nh = (uint32_t)(sod / 3600);
-  uint32_t nm = (uint32_t)((sod % 3600) / 60);
-  uint32_t ns = (uint32_t)(sod % 60);
-  uint32_t ntr = ((nh / 10U) << 20U) | ((nh % 10U) << 16U)
-               | ((nm / 10U) << 12U) | ((nm % 10U) <<  8U)
-               | ((ns / 10U) <<  4U) |  (ns % 10U);
-
-  rtc_unlock();
-  if (!rtc_enter_init()) { rtc_lock(); return 0; }
-  RTC->TR = ntr;
-  rtc_exit_init();
-  rtc_lock();
-
-  /* Applied shift = new − old (may differ from request by ±500 ms rounding) */
-  return (int32_t)(new_ms - old_ms);
+uint32_t RTC_Clock_Epoch(void)
+{
+  return s_epoch;
 }
 
 /* ── RTC_Clock_GetTime ───────────────────────────────────────────────────── */
@@ -187,16 +224,8 @@ void RTC_Clock_GetTime(uint8_t *h, uint8_t *m, uint8_t *s)
 {
   if (!s_rtc_ok) { *h = 0U; *m = 0U; *s = 0U; return; }
 
-  /* With BYPSHAD set, RTC->TR reads directly from the counters.  RM0433
-   * requires reading the calendar twice and comparing: an APB read can
-   * capture mid-update and return a torn value (wrong second/hour digit).
-   * Loop until two consecutive reads agree, then read DR to keep the
-   * TR→DR unlock convention. */
-  uint32_t tr = RTC->TR;
-  for (uint32_t tr2 = RTC->TR; tr != tr2; tr2 = RTC->TR) { tr = tr2; }
-  (void)RTC->DR;
-
-  *h = (uint8_t)(((tr >> 20U) & 0x3U) * 10U + ((tr >> 16U) & 0xFU));
-  *m = (uint8_t)(((tr >> 12U) & 0x7U) * 10U + ((tr >>  8U) & 0xFU));
-  *s = (uint8_t)(((tr >>  4U) & 0x7U) * 10U + ( tr         & 0xFU));
+  uint32_t sod = (uint32_t)rtc_read_ms() / 1000U;
+  *h = (uint8_t)(sod / 3600U);
+  *m = (uint8_t)((sod % 3600U) / 60U);
+  *s = (uint8_t)(sod % 60U);
 }

@@ -21,8 +21,9 @@ static int ldpc_check(uint8_t codeword[]);
 static float fast_tanh(float x);
 static float fast_atanh(float x);
 
-// ldpc_decode() of ft8_lib (sum-product, 120 kB of stack) is left out; the
-// radio uses bp_decode() below.
+// ldpc_decode() of ft8_lib (sum-product, 120 kB of stack) is left out.  The
+// radio runs bp_decode() one iteration at a time: a full decode takes 5 ms, more
+// than the audio loop can spare.
 
 //
 // does a 174-bit codeword pass the FT8's LDPC parity checks?
@@ -48,89 +49,98 @@ static int ldpc_check(uint8_t codeword[])
     return errors;
 }
 
-void bp_decode(float codeword[], int max_iters, uint8_t plain[], int* ok)
+void bp_decode_begin(bp_state_t* st)
 {
-    float tov[FTX_LDPC_N][3];
-    float toc[FTX_LDPC_M][7];
-
-    int min_errors = FTX_LDPC_M;
+    st->iter = 0;
+    st->errors = FTX_LDPC_M;
 
     // initialize message data
     for (int n = 0; n < FTX_LDPC_N; ++n)
     {
-        tov[n][0] = tov[n][1] = tov[n][2] = 0;
+        st->tov[n][0] = st->tov[n][1] = st->tov[n][2] = 0;
+    }
+}
+
+bool bp_decode_step(bp_state_t* st, int max_iters)
+{
+    const float* codeword = st->log174;
+    uint8_t* plain = st->plain;
+    float (*tov)[3] = st->tov;
+    float (*toc)[7] = st->toc;
+
+    if (st->iter >= max_iters)
+    {
+        return true;
+    }
+    ++st->iter;
+
+    // Do a hard decision guess (tov=0 in iter 0)
+    int plain_sum = 0;
+    for (int n = 0; n < FTX_LDPC_N; ++n)
+    {
+        plain[n] = ((codeword[n] + tov[n][0] + tov[n][1] + tov[n][2]) > 0) ? 1 : 0;
+        plain_sum += plain[n];
     }
 
-    for (int iter = 0; iter < max_iters; ++iter)
+    if (plain_sum == 0)
     {
-        // Do a hard decision guess (tov=0 in iter 0)
-        int plain_sum = 0;
-        for (int n = 0; n < FTX_LDPC_N; ++n)
+        // message converged to all-zeros, which is prohibited
+        return true;
+    }
+
+    // Check to see if we have a codeword (check before we do any iter)
+    int errors = ldpc_check(plain);
+
+    if (errors < st->errors)
+    {
+        // we have a better guess - update the result
+        st->errors = errors;
+
+        if (errors == 0)
         {
-            plain[n] = ((codeword[n] + tov[n][0] + tov[n][1] + tov[n][2]) > 0) ? 1 : 0;
-            plain_sum += plain[n];
+            return true; // Found a perfect answer
         }
+    }
 
-        if (plain_sum == 0)
+    // Send messages from bits to check nodes
+    for (int m = 0; m < FTX_LDPC_M; ++m)
+    {
+        for (int n_idx = 0; n_idx < kFTX_LDPC_Num_rows[m]; ++n_idx)
         {
-            // message converged to all-zeros, which is prohibited
-            break;
-        }
-
-        // Check to see if we have a codeword (check before we do any iter)
-        int errors = ldpc_check(plain);
-
-        if (errors < min_errors)
-        {
-            // we have a better guess - update the result
-            min_errors = errors;
-
-            if (errors == 0)
-            {
-                break; // Found a perfect answer
-            }
-        }
-
-        // Send messages from bits to check nodes
-        for (int m = 0; m < FTX_LDPC_M; ++m)
-        {
-            for (int n_idx = 0; n_idx < kFTX_LDPC_Num_rows[m]; ++n_idx)
-            {
-                int n = kFTX_LDPC_Nm[m][n_idx] - 1;
-                // for each (n, m)
-                float Tnm = codeword[n];
-                for (int m_idx = 0; m_idx < 3; ++m_idx)
-                {
-                    if ((kFTX_LDPC_Mn[n][m_idx] - 1) != m)
-                    {
-                        Tnm += tov[n][m_idx];
-                    }
-                }
-                toc[m][n_idx] = fast_tanh(-Tnm / 2);
-            }
-        }
-
-        // send messages from check nodes to variable nodes
-        for (int n = 0; n < FTX_LDPC_N; ++n)
-        {
+            int n = kFTX_LDPC_Nm[m][n_idx] - 1;
+            // for each (n, m)
+            float Tnm = codeword[n];
             for (int m_idx = 0; m_idx < 3; ++m_idx)
             {
-                int m = kFTX_LDPC_Mn[n][m_idx] - 1;
-                // for each (n, m)
-                float Tmn = 1.0f;
-                for (int n_idx = 0; n_idx < kFTX_LDPC_Num_rows[m]; ++n_idx)
+                if ((kFTX_LDPC_Mn[n][m_idx] - 1) != m)
                 {
-                    if ((kFTX_LDPC_Nm[m][n_idx] - 1) != n)
-                    {
-                        Tmn *= toc[m][n_idx];
-                    }
+                    Tnm += tov[n][m_idx];
                 }
-                tov[n][m_idx] = -2 * fast_atanh(Tmn);
             }
+            toc[m][n_idx] = fast_tanh(-Tnm / 2);
         }
     }
 
-    *ok = min_errors;
+    // send messages from check nodes to variable nodes
+    for (int n = 0; n < FTX_LDPC_N; ++n)
+    {
+        for (int m_idx = 0; m_idx < 3; ++m_idx)
+        {
+            int m = kFTX_LDPC_Mn[n][m_idx] - 1;
+            // for each (n, m)
+            float Tmn = 1.0f;
+            for (int n_idx = 0; n_idx < kFTX_LDPC_Num_rows[m]; ++n_idx)
+            {
+                if ((kFTX_LDPC_Nm[m][n_idx] - 1) != n)
+                {
+                    Tmn *= toc[m][n_idx];
+                }
+            }
+            tov[n][m_idx] = -2 * fast_atanh(Tmn);
+        }
+    }
+
+    return st->iter >= max_iters;
 }
 
 // Ideas for approximating tanh/atanh:

@@ -303,7 +303,7 @@ static void atu_mem_recall(uint32_t freq_hz)
 
 /* ── SWR measurement ─────────────────────────────────────────────────────
  * Two raw ADC pairs averaged, then the same per-band swr_scale correction
- * CSDR_Loop applies to g_analog.swr_x100, so the tuner minimises exactly the
+ * Analog_Update applies to g_analog.swr_x100, so the tuner minimises exactly the
  * figure the operator sees on the meter.
  *
  * The forward-level guard matters: Analog_Calc_SWR_x100() returns 100 (a

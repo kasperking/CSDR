@@ -5,9 +5,10 @@
 /* ── Morse code lookup table ────────────────────────────────────────────────
  * Index = sentinel bit (1) followed by element bits: dit=0, dah=1.
  * Example: 'A' = .-  →  bits 01  →  index = 0b101 = 5
- * Valid range: indices 2..63 (1- to 5-element codes).
+ * Indices 2..63 here (1- to 5-element codes), 64..127 below (6 elements).
  * 0 = unknown/unused code.
  */
+#define CW_TOO_LONG 255U    /* more than 6 elements */
 static const char cw_table[64] = {
     /*  0      1  */
     0,    0,
@@ -23,9 +24,24 @@ static const char cw_table[64] = {
     /* 32-element (5 bits) */
     '5',  '4',   0,   '3',   0,    0,    0,   '2',
      0,    0,   '+',   0,    0,    0,    0,   '1',
-    '6',  '=',  '/',   0,    0,    0,    0,    0,
+    '6',  '=',  '/',   0,    0,    0,   '(',   0,
     '7',   0,    0,    0,   '8',   0,   '9',  '0',
 };
+
+/* 6-element codes, same index.  1 = SK (...-.-), written out. */
+static const struct { uint8_t idx; char c; } cw_table6[] = {
+    {  69U, 1    }, {  76U, '?'  }, {  82U, '"'  }, {  85U, '.'  },
+    {  90U, '@'  }, {  94U, '\'' }, {  97U, '-'  }, { 106U, ';'  },
+    { 109U, ')'  }, { 115U, ','  }, { 120U, ':'  },
+};
+
+static char cw_lookup(uint8_t code)
+{
+    if (code < 64U) return cw_table[code];
+    for (uint32_t i = 0U; i < sizeof(cw_table6) / sizeof(cw_table6[0]); i++)
+        if (cw_table6[i].idx == code) return cw_table6[i].c;
+    return 0;
+}
 
 /* Coefficients: α = exp(-1 / (τ_samples)) ≈ exp(-1 / (τ_ms * Fs / 1000)) */
 void CWEnv_Init(CWEnv_t *env, uint32_t sample_rate)
@@ -35,7 +51,9 @@ void CWEnv_Init(CWEnv_t *env, uint32_t sample_rate)
     env->alpha_f  = expf(-1.0f / (0.005f  * sr));  /* 5 ms   release */
     env->alpha_nd = expf(-1.0f / (0.020f  * sr));  /* 20 ms  floor fall */
     env->alpha_nu = expf(-1.0f / (0.400f  * sr));  /* 400 ms floor rise (key up) */
-    env->alpha_nk = expf(-1.0f / (2.000f  * sr));  /* 2 s    floor rise (key down) */
+    /* Key down: 6 s, so that slow dahs (450 ms at 8 WPM) do not lift the floor
+     * towards a weak signal and lose it. */
+    env->alpha_nk = expf(-1.0f / (6.000f  * sr));
     env->env_sq   = 0.0f;
     /* Start HIGH and settle downward (20 ms fall): keyed stays 0 while the
      * floor converges onto the true band noise, so mode entry is silent
@@ -67,6 +85,8 @@ void CWDec_Reset(CWDec_t *cw, CWEnv_t *env)
     cw->mbits        = 1U;
     cw->char_decoded = false;
     cw->word_done    = false;
+    cw->dur_n        = 0U;
+    cw->dur_wr       = 0U;
     /* dit_ms deliberately preserved: callers re-seed from menu WPM where
      * appropriate, and a mid-session toggle keeps the adapted estimate. */
 }
@@ -81,51 +101,74 @@ static void cwdec_emit(CWDec_t *cw, char c)
     if (cw->count < (uint8_t)CWDEC_TEXT_LEN) cw->count++;
 }
 
-/* Decode mbits and emit decoded char (or '?' for unknown) */
+/* Decode mbits and emit decoded char ('*' for unknown: '?' is a real code) */
 static void cwdec_emit_char(CWDec_t *cw)
 {
     if (cw->mbits < 2U) return;   /* only sentinel, no elements */
-    char c = 0;
-    if (cw->mbits < 64U) c = cw_table[cw->mbits];
-    if (c) {
+    char c = cw_lookup(cw->mbits);
+    if (c == 1) {
+        cwdec_emit(cw, 'S');
+        cwdec_emit(cw, 'K');
+        cw->n_chars += 2U;
+    } else if (c) {
         cwdec_emit(cw, c);
         cw->n_chars++;
     } else {
-        cwdec_emit(cw, '?');
+        cwdec_emit(cw, '*');
         cw->n_unknown++;
     }
     cw->mbits = 1U;   /* reset to sentinel */
 }
 
 /* Add one element (dit or dah) to the accumulator.
- * Classify at 2× dit (midpoint of the 1:3 dit/dah ratio).  The adaptive dit
- * estimate learns from BOTH element kinds (dah contributes dur/3) with an
- * asymmetric rate: fast follow-down (1/2), slow follow-up (1/8).  Real
- * elements are never shorter than the true dit, so the estimate converges
- * onto the fastest sender within a few elements, while a misclassified dah
- * can only nudge it up slowly — the old 2.5× + dit-only update ran away
- * upward for anything ≳1.2× faster than the seeded WPM.
+ * While the last few elements hold both kinds (longest 1.75 to 5 times the
+ * shortest) their own lengths tell them apart, whatever the estimate was: a
+ * station at half the expected speed would otherwise look like all dahs.  A
+ * dah is two dits longer than a dit, so half the difference is the dit length
+ * even when a strong signal rings on and makes both longer by the same amount.
+ * Otherwise classify at 2× dit (midpoint of the 1:3 dit/dah ratio).  The adaptive
+ * dit estimate then learns from BOTH element kinds (dah contributes dur/3) with an
+ * asymmetric rate: fast follow-down (1/2), slow follow-up (1/8), so a
+ * misclassified dah can only nudge it up slowly.
  */
 static void cwdec_add_element(CWDec_t *cw, uint32_t dur_ms)
 {
-    uint8_t  is_dah = (dur_ms > (cw->dit_ms * 2U)) ? 1U : 0U;
-    uint32_t est    = is_dah ? (dur_ms / 3U) : dur_ms;
+    cw->dur[cw->dur_wr] = (uint16_t)((dur_ms > 0xFFFFU) ? 0xFFFFU : dur_ms);
+    cw->dur_wr = (uint8_t)((cw->dur_wr + 1U) % CWDEC_DUR_HIST);
+    if (cw->dur_n < CWDEC_DUR_HIST) cw->dur_n++;
+    uint32_t mn = 0xFFFFU, mx = 0U;
+    for (uint8_t i = 0U; i < cw->dur_n; i++) {
+        if (cw->dur[i] < mn) mn = cw->dur[i];
+        if (cw->dur[i] > mx) mx = cw->dur[i];
+    }
 
-    if (est < cw->dit_ms) {
-        cw->dit_ms = (cw->dit_ms + est) / 2U;          /* fast follow-down */
+    uint8_t is_dah;
+    if (mx * 4U >= mn * 7U && mx <= mn * 5U) {
+        uint32_t mid = (mn + mx) / 2U, s_dit = 0U, s_dah = 0U, n_dit = 0U;
+        for (uint8_t i = 0U; i < cw->dur_n; i++) {
+            if (cw->dur[i] <= mid) { s_dit += cw->dur[i]; n_dit++; }
+            else                     s_dah += cw->dur[i];
+        }                                                  /* mn and mx: both n ≥ 1 */
+        uint32_t est = (s_dah / (cw->dur_n - n_dit) - s_dit / n_dit) / 2U;
+        is_dah     = (dur_ms > mid) ? 1U : 0U;
+        cw->dit_ms = (cw->dit_ms + est) / 2U;
     } else {
-        cw->dit_ms = (cw->dit_ms * 7U + est) / 8U;     /* slow follow-up  */
+        is_dah = (dur_ms > (cw->dit_ms * 2U)) ? 1U : 0U;
+        uint32_t est = is_dah ? (dur_ms / 3U) : dur_ms;
+        if (est < cw->dit_ms)
+            cw->dit_ms = (cw->dit_ms + est) / 2U;          /* fast follow-down */
+        else
+            cw->dit_ms = (cw->dit_ms * 7U + est) / 8U;     /* slow follow-up  */
     }
     /* Clamp to 5..80 WPM */
     if (cw->dit_ms < 15U)  cw->dit_ms = 15U;
     if (cw->dit_ms > 240U) cw->dit_ms = 240U;
 
     /* Accumulate into morse bit tree */
-    if (cw->mbits < 32U) {   /* max 5 elements (index < 64) */
+    if (cw->mbits < 64U) {   /* max 6 elements (index < 128) */
         cw->mbits = (uint8_t)((cw->mbits << 1U) | is_dah);
     } else {
-        /* Overflow: too many elements — reset */
-        cw->mbits = 1U;
+        cw->mbits = CW_TOO_LONG;   /* shown as one unknown character */
     }
 }
 
@@ -158,7 +201,10 @@ static bool cwdec_check_space(CWDec_t *cw, uint32_t space_ms)
 }
 
 /* Commit the deferred element once the gap after it has proven real.
- * Applies the noise-blip (< dit/4) and steady-carrier (> 8× dit) filters. */
+ * Applies the noise-blip (< dit/4) and steady-carrier (> 8× dit) filters.  A dah
+ * at 5 WPM lasts 720 ms: shorter than CWDEC_CARRIER_MS is never a carrier, or a
+ * slow station after a fast one would lose all its dahs. */
+#define CWDEC_CARRIER_MS  800U
 static void cwdec_commit_pending(CWDec_t *cw, uint32_t spms)
 {
     uint32_t dur_ms = (cw->pend_fall - cw->pend_rise) / spms;
@@ -167,7 +213,7 @@ static void cwdec_commit_pending(CWDec_t *cw, uint32_t spms)
     if (dur_ms < (cw->dit_ms / 4U)) {
         /* Noise blip: ignore entirely — the current inter-element space
          * keeps running from the last real element. */
-    } else if (dur_ms > (cw->dit_ms * 8U)) {
+    } else if (dur_ms > (cw->dit_ms * 8U) && dur_ms > CWDEC_CARRIER_MS) {
         /* Steady carrier (tune-up): discard accumulated elements and
          * suppress the char/word timeouts for this space. */
         cw->mbits        = 1U;

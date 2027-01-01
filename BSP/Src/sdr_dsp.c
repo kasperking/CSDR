@@ -1735,7 +1735,7 @@ void DSP_Process(DSP_State_t *dsp,
      *        Keying uses a hysteresis comparator (ON above 10 dB over the
      *        floor, OFF below 6 dB) plus a 3 ms debounce so envelope ripple
      *        near the threshold cannot spray edges.  The floor rises only
-     *        slowly (~2 s) while keyed — it must track the band noise, not
+     *        slowly (~6 s) while keyed — it must track the band noise, not
      *        learn the signal and erode the detection margin mid-dah.
      *        Accepted transitions are back-dated by the debounce length and
      *        queued in cw_env's edge ring, so CWDec_Update gets exact
@@ -2009,6 +2009,33 @@ static inline int16_t tx_ring_sample(uint32_t base, uint32_t k)
                    | g_usb_audio.tx_ring[p]);
 }
 
+/* Key state for the next CW sample.  The first event after a pause is played
+ * CW_KEY_DELAY_MS from now and ties the ms clock to the sample clock; the others
+ * keep their distance to it.  An event that comes too late moves the tie, so the
+ * lengths stay right from there on. */
+static bool cw_keyq_next(CWKeyQ_t *q)
+{
+  uint32_t n = q->smp++;
+  if (q->hold) return false;
+  while (q->rd != q->wr) {
+    uint32_t t = q->t_ms[q->rd];
+    if (!q->anchored) {
+      q->anchored = true;
+      q->a_ms     = t;
+      q->a_smp    = n + CW_KEY_DELAY_MS * 48U;
+    }
+    int32_t due = (int32_t)(q->a_smp + (t - q->a_ms) * 48U - n);
+    if (due > 0) return q->key;
+    q->a_smp   += (uint32_t)(-due);
+    q->key      = q->down[q->rd];
+    q->last_smp = n;
+    q->rd       = (uint8_t)((q->rd + 1U) & (CW_KEYQ_LEN - 1U));
+  }
+  if (q->anchored && !q->key && (n - q->last_smp) > CW_KEY_IDLE_MS * 48U)
+    q->anchored = false;
+  return q->key;
+}
+
 void DSP_ProcessTX(DSP_State_t *dsp, int32_t *iq_out, uint32_t len)
 {
   /* USER CODE BEGIN DSP_ProcessTX_0 */
@@ -2185,9 +2212,10 @@ void DSP_ProcessTX(DSP_State_t *dsp, int32_t *iq_out, uint32_t len)
         break;
       case MODE_CW: {
         /* Keyed CW carrier at LO+pitch Hz (USB sideband) with click-free envelope.
-         * cw_key_out is written by the main-loop keyer; volatile for ISR safety.
+         * TUNE holds the key itself; the keyer's events come on the sample clock.
          * PA_Protect foldback/trip and tx_power act via drive at step 5b. */
-        float pos = dsp->tx.cw_env_pos + (dsp->cw_key_out ? CW_EDGE_STEP : -CW_EDGE_STEP);
+        bool  key = dsp->tx.tune_active ? dsp->cw_key_out : cw_keyq_next(&dsp->tx.keyq);
+        float pos = dsp->tx.cw_env_pos + (key ? CW_EDGE_STEP : -CW_EDGE_STEP);
         if (pos > 1.0f) pos = 1.0f;
         if (pos < 0.0f) pos = 0.0f;
         dsp->tx.cw_env_pos = pos;
@@ -2340,8 +2368,33 @@ void DSP_ProcessTX(DSP_State_t *dsp, int32_t *iq_out, uint32_t len)
   /* USER CODE END DSP_ProcessTX_0 */
 }
 
+void DSP_CwKeyPush(DSP_State_t *dsp, uint32_t t_ms, bool down)
+{
+  CWKeyQ_t *q = &dsp->tx.keyq;
+  uint8_t nxt = (uint8_t)((q->wr + 1U) & (CW_KEYQ_LEN - 1U));
+  if (nxt == q->rd) { DSP_CwKeyFlush(dsp); return; }   /* never leave the key down */
+  q->t_ms[q->wr] = t_ms;
+  q->down[q->wr] = down;
+  q->wr = nxt;
+}
+
+bool DSP_CwKeyBusy(const DSP_State_t *dsp)
+{
+  const CWKeyQ_t *q = &dsp->tx.keyq;
+  return q->wr != q->rd || q->key || dsp->tx.cw_env_pos > 0.0f;
+}
+
+void DSP_CwKeyFlush(DSP_State_t *dsp)
+{
+  CWKeyQ_t *q = &dsp->tx.keyq;
+  q->rd       = q->wr;
+  q->key      = false;
+  q->anchored = false;
+}
+
 void DSP_TxResetForKeyDown(DSP_State_t *dsp)
 {
+  dsp->tx.keyq.anchored = false;
   dsp->tx.drive_smooth = 0.0f;   /* 2 ms soft start from silence */
   dsp->tx.alc_gain     = 1.0f;   /* no stale ALC from the previous over */
   dsp->tx.alc_gr_min   = 1.0f;

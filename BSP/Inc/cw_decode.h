@@ -15,6 +15,8 @@ extern "C" {
  * stall: ~100 ms EEPROM save at 40 WPM ≈ 4 edges; 16 leaves 4× margin. */
 #define CWDEC_EDGE_RING 16U
 
+#define CWDEC_DUR_HIST  6U      /* element lengths compared with each other */
+
 /* ── CWEnv_t – per-sample envelope state (lives in DSP_State_t) ─────────────
  * Updated inside DSP_Process; consumed by CWDec_Update.  Both run in
  * main-loop context (csdr_process_audio_pending / CSDR_Loop) — no ISR is
@@ -34,7 +36,7 @@ typedef struct {
     float    alpha_f;       /* Release coeff (~5 ms)                          */
     float    alpha_nd;      /* Floor fall coeff (~20 ms)                      */
     float    alpha_nu;      /* Floor rise coeff (~400 ms, key up)             */
-    float    alpha_nk;      /* Floor rise coeff (~2 s, key DOWN — the floor
+    float    alpha_nk;      /* Floor rise coeff (~6 s, key DOWN — the floor
                              * must track noise, not learn the signal)        */
     uint8_t  keyed;         /* Current debounced keying state 0/1             */
 
@@ -55,8 +57,8 @@ typedef struct {
 
 /* Producer side: record a keying transition at sample time t.  Call from
  * the DSP sample loop once a debounced transition is accepted.  When the
- * ring is full the event is dropped; CWDec_Update resynchronises from
- * env->keyed. */
+ * ring is full the event is dropped: CWDec_Update then sees the same state
+ * twice and only takes over the new time. */
 static inline void CWEnv_PushEdge(CWEnv_t *env, uint8_t new_state, uint32_t t)
 {
     uint8_t nxt = (uint8_t)((env->edge_wr + 1U) & (CWDEC_EDGE_RING - 1U));
@@ -76,6 +78,9 @@ typedef struct {
     uint32_t fall_samp;     /* sample_clock at end of last accepted element  */
     uint32_t dit_ms;        /* Adaptive dit estimate (ms); init = 60 = 20WPM */
 
+    uint16_t dur[CWDEC_DUR_HIST];  /* last element lengths (ms)              */
+    uint8_t  dur_n, dur_wr;
+
     /* Deferred element: a falling edge is committed only once the gap that
      * follows proves real (≥ dit/4).  A shorter gap is a QSB dropout — the
      * next rising edge re-opens the same element instead of splitting it. */
@@ -84,7 +89,7 @@ typedef struct {
     uint32_t pend_fall;     /* Its end   (sample_clock)                       */
 
     /* Morse accumulator */
-    uint8_t  mbits;         /* Sentinel (1) + element bits; index 1..63      */
+    uint8_t  mbits;         /* Sentinel (1) + element bits; index 1..127     */
     bool     char_decoded;  /* One-shot: char already emitted for this space  */
     bool     word_done;     /* One-shot: word-space already emitted           */
 

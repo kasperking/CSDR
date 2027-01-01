@@ -48,7 +48,7 @@ bool FT8_GetEnabled(void);
 void FT8_FeedAudio(float sample);
 
 /* Cooperative scheduler tick — call once per CSDR_Loop iteration.
- * Does at most ~1.5 ms of work (STFT / candidate search / LDPC decode). */
+ * Does at most ~1.5 ms of work (one step of STFT / search / LDPC decode). */
 void FT8_Poll(void);
 
 /* Fast gate read by DSP_Process; owned (written) by FT8_Poll.  Both run in
@@ -62,6 +62,8 @@ typedef struct {
   int16_t dt_ms;      /* signal start vs nominal (+0.5 s) slot start         */
   int16_t freq_hz;    /* audio offset of tone 0                              */
   int8_t  snr_db;     /* crude estimate from sync score                      */
+  bool    slot_odd;   /* parity of the slot it was sent in, see FT8_GetSlot  */
+  uint8_t hh, mm, ss; /* start of that slot, radio clock                     */
 } FT8_Decode_t;
 
 typedef enum {
@@ -77,7 +79,9 @@ typedef struct {
   int32_t     cycle_ms;     /* position inside the 15 s slot, 0..14999       */
   uint8_t     num_dec;      /* decodes stored for the last finalised slot    */
   uint32_t    slot_seq;     /* increments at every slot finalise             */
+  bool        slot_odd;     /* parity of the last finalised slot             */
   int32_t     dt_offset_ms; /* current auto-DT/phase-scan correction         */
+  bool        scanning;     /* receiver is trying another slot phase         */
   uint8_t     num_blocks;   /* waterfall blocks captured this slot (0..85)   */
   uint16_t    num_cand;     /* candidates from the last completed search     */
   int16_t     best_score;   /* best sync score of the last search            */
@@ -95,7 +99,10 @@ void FT8_SetStripUI(bool on);
 
 /* Live position inside the 15 s FT8 slot (RTC + learnt corrections), in ms.
  * Unlike FT8_Status_t.cycle_ms this stays live while the decoder is gated
- * off (e.g. during our own TX) — used by ft8_app for TX slot scheduling. */
+ * off (e.g. during our own TX) — used by ft8_app for TX slot scheduling.
+ * It never contains the phase the receiver is only trying out.  *odd = second
+ * slot of each half minute (:15/:45); may be NULL. */
+int32_t FT8_GetSlot(bool *odd);
 int32_t FT8_GetCycleMs(void);
 
 /* ── TX beacon (Phase 2) ──────────────────────────────────────────────────

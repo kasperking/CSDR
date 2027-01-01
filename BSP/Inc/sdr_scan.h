@@ -5,8 +5,8 @@
   * @brief   SWR Scan mode – sweep frequency, measure SWR per step, plot result
   *
   *  Gọi SWR_Scan_Run() từ menu ACTION callback.
-  *  Hàm blocking: chiếm toàn bộ vùng spectrum+waterfall (Y=62..239).
-  *  Thoát bằng F4.
+  *  Hàm blocking, chiếm toàn màn hình.
+  *  Thoát bằng F4, nút encoder hoặc PTT (tự đóng sau 2 phút).
   ******************************************************************************
   */
 /* USER CODE END Header */
@@ -34,7 +34,7 @@ extern "C" {
   *         drive cap, Power ALC, TX band lock, keying gate/drain), reads SWR,
   *         plots result.  Out-of-band points (band lock) are left as gaps.
   *         The radio stays alive (audio/USB/power key) while it runs.
-  *         Returns when user presses F4.
+  *         Returns when the user closes the result.
   */
 void SWR_Scan_Run(void);
 

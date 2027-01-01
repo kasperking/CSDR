@@ -183,8 +183,27 @@ typedef struct {
   uint16_t idx;
 } Hilbert_t;
 
+/* CW keying: key events with their time (ms tick) wait here and are played on the
+ * 48 kHz sample clock a fixed time later, so neither the main loop nor the audio
+ * block length shows in the elements. */
+#define CW_KEYQ_LEN     32U      /* power of two; 1 s of dits at 40 WPM */
+#define CW_KEY_DELAY_MS 8U       /* one audio block + a main-loop pass   */
+#define CW_KEY_IDLE_MS  300U     /* key up this long: start afresh       */
+typedef struct {
+  uint32_t t_ms[CW_KEYQ_LEN];
+  bool     down[CW_KEYQ_LEN];
+  uint8_t  wr, rd;
+  bool     key;                  /*!< state now being sent                   */
+  bool     hold;                 /*!< RF gate still shut: play nothing yet   */
+  bool     anchored;             /*!< a_ms ↔ a_smp is valid                  */
+  uint32_t smp;                  /*!< TX samples made, free-running          */
+  uint32_t a_ms, a_smp;
+  uint32_t last_smp;             /*!< last event played                      */
+} CWKeyQ_t;
+
 /* TX state */
 typedef struct {
+  CWKeyQ_t     keyq;
   /* The audio LPF and the Hilbert FIR (255 taps each) are in sdr_dsp.c. */
   uint32_t     if_phase_acc;               /*!< AM/FM: carrier shift of TX_CARRIER_IF_HZ */
   uint32_t     fm_phase_acc;               /*!< FM modulator NCO phase accumulator   */
@@ -324,7 +343,7 @@ typedef struct {
    * sidetone pitch.  Net audio mapping is unchanged; only the filter window
    * moves from [0, bw] to pitch ± bw/2. */
   bool          cw_reverse;      /*!< Pick LSB- vs USB-like product detector for CW   */
-  volatile bool cw_key_out;      /*!< Written by keyer (main loop), read by DSP ISR   */
+  volatile bool cw_key_out;      /*!< TUNE carrier key; the keyer uses DSP_CwKeyPush  */
   NCO_t         nco_cw_shift;    /*!< Stage 3 (CW only): post-FIR re-centre, ±pitch   */
   uint16_t      cw_pitch_hz;     /*!< Stored pitch so SetCWReverse can re-program NCO */
 
@@ -387,6 +406,11 @@ uint16_t DSP_TxTakeGainReduction_dB10(DSP_State_t *dsp);
 uint32_t DSP_TxTakeClips(DSP_State_t *dsp);
 /** RX→TX transition: drive ramp from 0, TX ALC / meter / clip state fresh. */
 void     DSP_TxResetForKeyDown(DSP_State_t *dsp);
+/* CW keyer → transmitter.  Busy: something is still to be sent or the carrier has
+ * not died away yet.  Flush: forget everything, key up. */
+void     DSP_CwKeyPush(DSP_State_t *dsp, uint32_t t_ms, bool down);
+bool     DSP_CwKeyBusy(const DSP_State_t *dsp);
+void     DSP_CwKeyFlush(DSP_State_t *dsp);
 
 /* Hilbert FIR 90° phase shift.  *delayed (may be NULL) = the input delayed by
  * the group delay of the filter, i.e. in step with the result. */

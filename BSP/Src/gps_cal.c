@@ -7,7 +7,7 @@
   *  1PPS trên TI1/PB4 latch counter bằng phần cứng.  Hiệu hai lần latch
   *  liên tiếp = số chu kỳ CLK2 trong đúng 1 giây GPS.
   *
-  *  Interval lệch quá ±0.5% danh định (mất PPS, mất CLK, glitch) làm
+  *  Interval lệch quá ±0.1% danh định (mất PPS, mất CLK, glitch) làm
   *  reset bộ tích lũy — kết quả chỉ gồm các giây liên tục hợp lệ.
   ******************************************************************************
   */
@@ -36,15 +36,18 @@ static uint32_t s_cnt_probe;            /* phát hiện CLK đứng (getter)    
  * (pattern chuẩn, giữ nguyên từ bản TIM1 hai vector). */
 void TIM3_IRQHandler(void)
 {
+  bool wrapped = false;
   if (TIM3->SR & TIM_SR_UIF) {
     TIM3->SR = ~TIM_SR_UIF;
     s_ovf++;
+    wrapped = true;
   }
 
   if (TIM3->SR & TIM_SR_CC1IF) {
     uint16_t cc  = (uint16_t)TIM3->CCR1;      /* đọc CCR1 tự xóa CC1IF */
     uint32_t ovf = s_ovf;
-    if ((TIM3->SR & TIM_SR_UIF) && cc < 0x8000U) { ovf++; }
+    if ((TIM3->SR & TIM_SR_UIF) && cc < 0x8000U) { ovf++; }   /* wrapped after the check above */
+    else if (wrapped && cc >= 0x8000U)           { ovf--; }   /* captured just before that wrap */
     uint32_t tick = (ovf << 16) | cc;
 
     s_last_pps_ms = HAL_GetTick();
@@ -59,7 +62,8 @@ void TIM3_IRQHandler(void)
     s_prev_tick  = tick;
     s_last_delta = delta;
 
-    uint32_t tol = s_nom_hz / 200U;           /* ±0.5% */
+    /* ±0.1 %: one counter wrap miscounted is 0.26 % and must not pass. */
+    uint32_t tol = s_nom_hz / 1000U;
     if (delta < s_nom_hz - tol || delta > s_nom_hz + tol) {
       s_sum = 0U;                             /* glitch/mất xung → làm lại */
       s_n   = 0U;

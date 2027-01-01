@@ -4,14 +4,15 @@
   * @brief   GPS NMEA time sync — USART2 RX (PD6) → RTC.
   *
   *  ISR đẩy byte vào ring 256 B; GPS_NMEA_Poll (main-loop) ráp câu, kiểm
-  *  checksum, parse $GxRMC.  Status 'A' (có fix) + giờ UTC hợp lệ →
-  *  so sánh vòng tròn với RTC: lệch ≥ 2 s hoặc RTC chưa từng cài thì
-  *  RTC_Clock_SetTime(UTC + utc_offset_h).
+  *  checksum, parse $GxRMC.  Status 'A' (có fix) + giờ UTC hợp lệ → so với
+  *  RTC (RTC = UTC + utc_offset_h).
   *
-  *  Sai số hệ thống: câu RMC được GPS phát ra ~0.1-0.5 s SAU sườn PPS của
-  *  giây nó mô tả, nên RTC trễ hơn UTC thật tối đa ~0.5 s.  Đủ cho đồng hồ
-  *  hiển thị; FT8 auto-DT tự bù phần dư sub-second.  Ngưỡng 2 s tránh
-  *  re-sync dao động do độ trễ này (steady-state diff = 0..1 s).
+  *  Phần dưới giây: module phát cả chùm câu một lần mỗi giây, byte đầu ra
+  *  khoảng GPSNMEA_BURST_LAG_MS sau sườn PPS của giây nó mô tả.  ISR ghi mốc
+  *  đầu chùm (sau ≥ GPSNMEA_GAP_MS im lặng) nên giờ tính được tới ~0.1 s dù
+  *  câu RMC nằm ở đâu trong chùm.  Lệch > GPSNMEA_DIFF_MIN_MS ở hai câu RMC
+  *  liền nhau thì ghi lại RTC.  Module phát liên tục (không có khoảng lặng)
+  *  → không có mốc, chỉ sửa khi lệch ≥ GPSNMEA_DIFF_COARSE_MS.
   ******************************************************************************
   */
 #include "gps_nmea.h"
@@ -23,13 +24,21 @@
 #define GPSNMEA_BAUD       9600U      /* mặc định NEO-6M/7M/8M/M10          */
 #define GPSNMEA_LINE_MAX   90U        /* NMEA tối đa 82 ký tự               */
 #define GPSNMEA_STALE_MS   3000U      /* không byte/fix > 3 s → NO_DATA/NO_FIX */
-#define GPSNMEA_DIFF_MIN_S 2          /* lệch RTC tối thiểu mới ghi lại     */
+#define GPSNMEA_GAP_MS     150U       /* im lặng bấy lâu = byte kế mở chùm  */
+#define GPSNMEA_BURST_LAG_MS 100      /* PPS → byte đầu của chùm (ước chừng) */
+#define GPSNMEA_BURST_MAX_MS 1000U    /* mốc đầu chùm cũ hơn → không dùng   */
+#define GPSNMEA_POLL_GAP_MS  250U     /* không poll bấy lâu → bỏ byte cũ    */
+#define GPSNMEA_DIFF_MIN_MS    250    /* lệch RTC tối thiểu mới ghi lại     */
+#define GPSNMEA_DIFF_COARSE_MS 2000   /* ... khi không có mốc đầu chùm      */
+#define GPSNMEA_AGREE_MS       150    /* hai câu liền nhau phải khớp nhau   */
 #define GPSNMEA_SET_GAP_MS 5000U      /* hai lần ghi RTC cách nhau ≥ 5 s    */
 
 /* ── RX ring (ISR ghi head, Poll ghi tail; index uint8_t wrap tự nhiên) ── */
 static volatile uint8_t s_rb[256];
 static volatile uint8_t s_head;
 static volatile uint8_t s_tail;   /* ISR đọc để check full */
+static volatile uint32_t s_rx_ms;      /* tick của byte gần nhất            */
+static volatile uint32_t s_burst_ms;   /* tick của byte mở chùm hiện tại    */
 
 /* ── Parser / sync state (chỉ main-loop) ─────────────────────────────────── */
 static char     s_line[GPSNMEA_LINE_MAX];
@@ -38,6 +47,11 @@ static bool     s_in_line;
 
 static int32_t  s_utc_off_h;      /* RTC = UTC + offset (giờ nguyên)        */
 static uint8_t  s_utc_h, s_utc_m, s_utc_s;
+static int32_t  s_utc_frac_ms;    /* phần .sss của RMC                      */
+static uint32_t s_line_burst_ms;  /* mốc đầu chùm của câu đang ráp          */
+static int32_t  s_prev_diff_ms;   /* lệch ở câu RMC trước                   */
+static bool     s_prev_diff_ok;   /* câu trước cũng lệch quá ngưỡng         */
+static uint32_t s_last_poll_ms;
 static uint32_t s_last_byte_ms, s_last_fix_ms, s_last_set_ms;
 static bool     s_seen_byte, s_seen_fix;
 static uint8_t  s_sats;           /* $GxGGA field 7 (số vệ tinh dùng)       */
@@ -49,7 +63,7 @@ static GPSNMEA_Ant_t s_ant;       /* $GxTXT ANTENNA ... — module CASIC chỉ  
 volatile uint32_t dbg_gps_nmea_sentences;
 volatile uint32_t dbg_gps_nmea_cksum_err;
 volatile uint32_t dbg_gps_nmea_syncs;
-volatile int32_t  dbg_gps_nmea_diff_s;
+volatile int32_t  dbg_gps_nmea_diff_ms;
 
 /* ── ISR: chỉ buffer byte, lỗi line (ORE/FE/NE) xóa cờ rồi đọc tiếp ─────── */
 void USART2_IRQHandler(void)
@@ -59,7 +73,10 @@ void USART2_IRQHandler(void)
     USART2->ICR = USART_ICR_ORECF | USART_ICR_FECF
                 | USART_ICR_NECF  | USART_ICR_PECF;
   }
+  uint32_t now = HAL_GetTick();
   while (USART2->ISR & USART_ISR_RXNE_RXFNE) {
+    if ((now - s_rx_ms) >= GPSNMEA_GAP_MS) s_burst_ms = now;
+    s_rx_ms = now;
     uint8_t b    = (uint8_t)USART2->RDR;
     uint8_t next = (uint8_t)(s_head + 1U);
     if (next != s_tail) {             /* đầy → drop byte, parser tự phục hồi */
@@ -109,30 +126,41 @@ int32_t GPS_NMEA_GetUtcOffset(void)
   return s_utc_off_h;
 }
 
-/* ── RTC sync: so sánh vòng tròn seconds-of-day, chỉ ghi khi đáng ─────────── */
+/* ── RTC sync: so sánh vòng tròn trong ngày, chỉ ghi khi đáng ─────────────── */
 static void nmea_try_sync(void)
 {
-  int32_t sod = (int32_t)s_utc_h * 3600 + (int32_t)s_utc_m * 60 + (int32_t)s_utc_s
-              + s_utc_off_h * 3600;
-  sod = ((sod % 86400) + 86400) % 86400;
+  uint32_t now   = HAL_GetTick();
+  uint32_t since = now - s_line_burst_ms;
+  bool     fine  = (since <= GPSNMEA_BURST_MAX_MS);
 
-  uint8_t rh, rm, rs;
-  RTC_Clock_GetTime(&rh, &rm, &rs);
-  int32_t diff = sod - ((int32_t)rh * 3600 + (int32_t)rm * 60 + (int32_t)rs);
-  if (diff >  43200) diff -= 86400;
-  if (diff < -43200) diff += 86400;
-  dbg_gps_nmea_diff_s = diff;
+  int32_t t = ((int32_t)s_utc_h * 3600 + (int32_t)s_utc_m * 60 + (int32_t)s_utc_s
+               + s_utc_off_h * 3600) * 1000
+            + s_utc_frac_ms + (fine ? (int32_t)since + GPSNMEA_BURST_LAG_MS : 0);
+  t = ((t % 86400000) + 86400000) % 86400000;
 
-  if (RTC_Clock_IsSet() && diff < GPSNMEA_DIFF_MIN_S && diff > -GPSNMEA_DIFF_MIN_S)
-    return;
-  uint32_t now = HAL_GetTick();
+  int32_t rtc = RTC_Clock_GetMsOfDay();
+  if (rtc < 0) return;                       /* RTC không chạy */
+  int32_t diff = t - rtc;
+  if (diff >  43200000) diff -= 86400000;
+  if (diff < -43200000) diff += 86400000;
+  dbg_gps_nmea_diff_ms = diff;
+
+  if (RTC_Clock_IsSet()) {
+    int32_t lim  = fine ? GPSNMEA_DIFF_MIN_MS : GPSNMEA_DIFF_COARSE_MS;
+    int32_t step = diff - s_prev_diff_ms;
+    bool    prev = s_prev_diff_ok;
+    s_prev_diff_ms = diff;
+    s_prev_diff_ok = (diff > lim || diff < -lim);
+    if (!s_prev_diff_ok) return;
+    if (!prev) return;                       /* chờ câu sau xác nhận */
+    if (fine && (step > GPSNMEA_AGREE_MS || step < -GPSNMEA_AGREE_MS)) return;
+  }
   if (s_last_set_ms != 0U && (now - s_last_set_ms) < GPSNMEA_SET_GAP_MS)
     return;
 
-  RTC_Clock_SetTime((uint8_t)(sod / 3600),
-                    (uint8_t)((sod % 3600) / 60),
-                    (uint8_t)(sod % 60));
-  s_last_set_ms = now;
+  RTC_Clock_SetMsOfDay(t);
+  s_last_set_ms  = now;
+  s_prev_diff_ok = false;
   dbg_gps_nmea_syncs++;
 }
 
@@ -208,7 +236,7 @@ static void nmea_line(void)
   /* Field 1 = time, field 2 = status; các field sau không cần */
   uint8_t f1 = 7U;                       /* sau "$GxRMC,"                   */
   if (s_line[6] != ',') return;
-  /* hhmmss — 6 chữ số liền (phần .sss bỏ qua) */
+  /* hhmmss — 6 chữ số liền, rồi tới 3 chữ số phần lẻ */
   for (uint8_t i = 0U; i < 6U; i++) {
     if (f1 + i >= star || s_line[f1 + i] < '0' || s_line[f1 + i] > '9')
       return;                            /* time rỗng (chưa có giờ) → bỏ    */
@@ -217,6 +245,13 @@ static void nmea_line(void)
   uint8_t m = (uint8_t)((s_line[f1 + 2U] - '0') * 10 + (s_line[f1 + 3U] - '0'));
   uint8_t s = (uint8_t)((s_line[f1 + 4U] - '0') * 10 + (s_line[f1 + 5U] - '0'));
   if (h > 23U || m > 59U || s > 60U) return;
+  int32_t frac = 0;
+  if (f1 + 6U < star && s_line[f1 + 6U] == '.') {
+    int32_t w = 100;
+    for (uint8_t k = (uint8_t)(f1 + 7U);
+         k < star && w > 0 && s_line[k] >= '0' && s_line[k] <= '9'; k++, w /= 10)
+      frac += (int32_t)(s_line[k] - '0') * w;
+  }
 
   /* Nhảy tới field 2 (status) */
   uint8_t i = f1;
@@ -224,7 +259,7 @@ static void nmea_line(void)
   if (i + 1U >= star || s_line[i + 1U] != 'A')
     return;                              /* 'V' = chưa fix → giờ chưa tin   */
 
-  s_utc_h = h; s_utc_m = m; s_utc_s = s;
+  s_utc_h = h; s_utc_m = m; s_utc_s = s; s_utc_frac_ms = frac;
   s_seen_fix    = true;
   s_last_fix_ms = HAL_GetTick();
   nmea_try_sync();
@@ -232,9 +267,20 @@ static void nmea_line(void)
 
 void GPS_NMEA_Poll(void)
 {
+  uint32_t now = HAL_GetTick();
+  bool     gap = (now - s_last_poll_ms) > GPSNMEA_POLL_GAP_MS;
+  s_last_poll_ms = now;
   if (s_tail == s_head) return;
-  s_last_byte_ms = HAL_GetTick();
+  s_last_byte_ms = now;
   s_seen_byte    = true;
+  if (gap) {
+    /* Vòng lặp vừa bị một màn hình giữ: byte trong ring là của các giây trước
+     * và ring có thể đã đầy giữa chừng → giờ trong đó không còn đúng. */
+    s_tail    = s_head;
+    s_in_line = false;
+    s_len     = 0U;
+    return;
+  }
 
   while (s_tail != s_head) {
     char b = (char)s_rb[s_tail];
@@ -243,6 +289,7 @@ void GPS_NMEA_Poll(void)
       s_line[0] = '$';
       s_len     = 1U;
       s_in_line = true;
+      s_line_burst_ms = s_burst_ms;
     } else if (!s_in_line) {
       /* rác giữa các câu — bỏ */
     } else if (b == '\r' || b == '\n') {
@@ -267,7 +314,7 @@ void GPS_NMEA_GetStatus(GPSNMEA_Status_t *out)
   out->sentences   = dbg_gps_nmea_sentences;
   out->cksum_err   = dbg_gps_nmea_cksum_err;
   out->rtc_syncs   = dbg_gps_nmea_syncs;
-  out->last_diff_s = dbg_gps_nmea_diff_s;
+  out->last_diff_s = dbg_gps_nmea_diff_ms / 1000;
   if (!s_seen_byte || (now - s_last_byte_ms) > GPSNMEA_STALE_MS)
     out->state = GPSNMEA_NO_DATA;
   else if (!s_seen_fix || (now - s_last_fix_ms) > GPSNMEA_STALE_MS)

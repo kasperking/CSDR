@@ -341,23 +341,24 @@ static void ftx_normalize_logl(float* log174)
     }
 }
 
-bool ftx_decode_candidate(const ftx_waterfall_t* wf, const ftx_candidate_t* cand, int max_iterations, ftx_message_t* message, ftx_decode_status_t* status)
+void ftx_decode_begin(const ftx_waterfall_t* wf, const ftx_candidate_t* cand, bp_state_t* st)
 {
-    float log174[FTX_LDPC_N]; // message bits encoded as likelihood
     if (wf->protocol == FTX_PROTOCOL_FT4)
     {
-        ft4_extract_likelihood(wf, cand, log174);
+        ft4_extract_likelihood(wf, cand, st->log174);
     }
     else
     {
-        ft8_extract_likelihood(wf, cand, log174);
+        ft8_extract_likelihood(wf, cand, st->log174);
     }
 
-    ftx_normalize_logl(log174);
+    ftx_normalize_logl(st->log174);
+    bp_decode_begin(st);
+}
 
-    uint8_t plain174[FTX_LDPC_N]; // message bits (0/1)
-    bp_decode(log174, max_iterations, plain174, &status->ldpc_errors);
-
+bool ftx_decode_finish(const ftx_waterfall_t* wf, const bp_state_t* st, ftx_message_t* message, ftx_decode_status_t* status)
+{
+    status->ldpc_errors = st->errors;
     if (status->ldpc_errors > 0)
     {
         return false;
@@ -365,7 +366,7 @@ bool ftx_decode_candidate(const ftx_waterfall_t* wf, const ftx_candidate_t* cand
 
     // Extract payload + CRC (first FTX_LDPC_K bits) packed into a byte array
     uint8_t a91[FTX_LDPC_K_BYTES];
-    pack_bits(plain174, FTX_LDPC_K, a91);
+    pack_bits(st->plain, FTX_LDPC_K, a91);
 
     // Extract CRC and check it
     status->crc_extracted = ftx_extract_crc(a91);

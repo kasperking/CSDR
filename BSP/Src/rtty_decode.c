@@ -32,6 +32,20 @@
 #define RTTY_AFC_DEADBAND  0.05f  /* |err| below this = centred (≈ ±8 Hz)    */
 #define RTTY_AFC_WIN_DIV   10U    /* evaluate per fs/10 gated samples (100ms) */
 
+/* Print gate.  On an empty channel the framer finds a "character" about once every
+ * half second, so text is only printed while the line looks like RTTY:
+ *  - swing: how far the one-bit average of (mark − space)/(mark + space) moves
+ *    around its own mean.  Noise stays below 0.08 nearly always, whatever the
+ *    receiver filter does to the two tones; readable keying gives 0.1 and up.
+ *  - RTTY_GATE_RUN characters in a row framed without an error.
+ * Characters read while the gate is shut are kept and printed when it opens. */
+#define RTTY_GATE_OPEN   0.090f
+#define RTTY_GATE_SHUT   0.075f
+#define RTTY_GATE_RUN    3U
+#define RTTY_HELD        16U      /* power of two */
+#define RTTY_QM_TC_MS    1000.0f  /* mean of the swing                      */
+#define RTTY_Q_TC_MS     500.0f   /* swing itself                           */
+
 /* Baud/shift option tables — menu indices and EEPROM values map 1:1 */
 const uint16_t g_rtty_baud_x100[RTTY_BAUD_COUNT] = { 4545U, 5000U, 7500U };
 const uint16_t g_rtty_shift_hz[RTTY_SHIFT_COUNT] = { 170U, 425U, 850U };
@@ -88,6 +102,16 @@ static uint16_t s_dbn_len, s_dbn_ctr;
 static uint32_t s_clock;              /* sample counter (wraps ~24 h @48k)  */
 static uint16_t s_guard;              /* framer look-behind, samples        */
 
+/* Print gate */
+static float    s_bit_d, s_bit_s;     /* one-bit averages of d and mark+space */
+static float    s_a_bit;
+static float    s_q_mean, s_q;        /* swing: mean and mean deviation     */
+static uint16_t s_q_div;              /* samples to the next 1 ms step      */
+static bool     s_gate;
+static uint8_t  s_good_run;           /* characters since the last framing error */
+static uint8_t  s_held[RTTY_HELD];    /* codes read while the gate is shut  */
+static uint8_t  s_held_wr, s_held_rd;
+
 /* Edge ring: producer = FeedAudio, consumer = Poll (both main-loop) */
 static uint32_t s_edge_t[RTTY_EDGE_RING];
 static uint8_t  s_edge_s[RTTY_EDGE_RING];
@@ -121,6 +145,7 @@ volatile uint32_t dbg_rtty_edges;     /* debounced mark/space transitions   */
 volatile uint32_t dbg_rtty_edge_drop; /* edges lost to a full ring          */
 volatile uint32_t dbg_rtty_afc_steps; /* AFC filter re-centres applied      */
 volatile int32_t  dbg_rtty_afc_hz;    /* mirror of the AFC offset           */
+volatile int32_t  dbg_rtty_swing;     /* swing × 1000, see the print gate   */
 
 /* ── Helpers ──────────────────────────────────────────────────────────────── */
 
@@ -156,13 +181,18 @@ static void rtty_bpf_retune(rtty_bpf_t *f, float fc, float bw, float fs)
     f->z2 = z2;
 }
 
+float RTTY_MarkHz(uint16_t shift_hz)
+{
+    return (shift_hz > 600U) ? 1275.0f : 2125.0f;
+}
+
 /* Rebuild the four tone filters at the configured pair + AFC offset.  The
- * AFC flanks straddle the LOGICAL-mark tone (what RTTY idles on): 2125 Hz
- * normally, the space slot (2125+shift) when the sense is reversed. */
+ * AFC flanks straddle the LOGICAL-mark tone (what RTTY idles on): the lower
+ * tone normally, the upper one when the sense is reversed. */
 static void rtty_apply_tuning(void)
 {
-    float mark  = RTTY_MARK_HZ + s_afc_hz;
-    float space = RTTY_MARK_HZ + (float)s_shift_hz + s_afc_hz;
+    float mark  = RTTY_MarkHz(s_shift_hz) + s_afc_hz;
+    float space = mark + (float)s_shift_hz;
     float lmark = s_rev ? space : mark;
     rtty_bpf_retune(&s_bpf_m, mark,  RTTY_TONE_BW_HZ, s_fs);
     rtty_bpf_retune(&s_bpf_s, space, RTTY_TONE_BW_HZ, s_fs);
@@ -221,6 +251,43 @@ static bool rtty_emit_code(uint8_t code)
     return true;
 }
 
+/* One character framed: print it, or keep it until the gate opens. */
+static bool rtty_take_code(uint8_t code)
+{
+    if (s_good_run < 255U) s_good_run++;
+    if (!s_gate && s_q >= RTTY_GATE_OPEN && s_good_run >= RTTY_GATE_RUN) s_gate = true;
+    if (!s_gate) {
+        s_held[s_held_wr] = code;
+        s_held_wr = (uint8_t)((s_held_wr + 1U) & (RTTY_HELD - 1U));
+        if (s_held_wr == s_held_rd)            /* full: the oldest goes */
+            s_held_rd = (uint8_t)((s_held_rd + 1U) & (RTTY_HELD - 1U));
+        return false;
+    }
+    bool changed = false;
+    while (s_held_rd != s_held_wr) {
+        changed |= rtty_emit_code(s_held[s_held_rd]);
+        s_held_rd = (uint8_t)((s_held_rd + 1U) & (RTTY_HELD - 1U));
+    }
+    return rtty_emit_code(code) || changed;
+}
+
+static void rtty_framing_error(void)
+{
+    dbg_rtty_ferr++;
+    s_good_run = 0U;
+    s_held_rd  = s_held_wr;
+}
+
+/* Swing of the last second or so, from one 1 ms step to the next. */
+static void rtty_gate_step(void)
+{
+    float r = (s_bit_s > 1e-9f) ? (s_bit_d / s_bit_s) : 0.0f;
+    s_q_mean += (r - s_q_mean) * (1.0f / RTTY_QM_TC_MS);
+    s_q      += (fabsf(r - s_q_mean) - s_q) * (1.0f / RTTY_Q_TC_MS);
+    if (s_gate && s_q < RTTY_GATE_SHUT) s_gate = false;
+    dbg_rtty_swing = (int32_t)(s_q * 1000.0f);
+}
+
 /* ── API ──────────────────────────────────────────────────────────────────── */
 
 void RTTY_Init(uint32_t sample_rate)
@@ -249,6 +316,7 @@ void RTTY_Configure(uint16_t baud_x100, uint16_t shift_hz)
      * 4.3 ms at 75 Bd) so faster rates keep the same smoothing-to-bit ratio */
     float tc = (float)RTTY_ENV_TC_X100 / (float)baud_x100;
     s_a_env  = 1.0f - expf(-1.0f / (tc * s_fs));
+    s_a_bit  = 1.0f - expf(-1.0f / (float)s_spb);
     s_afc_hz  = 0.0f;
     s_afc_win = s_sample_rate / RTTY_AFC_WIN_DIV;
     rtty_apply_tuning();
@@ -278,6 +346,12 @@ void RTTY_Reset(void)
     s_bit_idx = 0U;
     s_code    = 0U;
     s_figs    = false;
+    s_bit_d = s_bit_s = 0.0f;
+    s_q_mean = s_q = 0.0f;
+    s_q_div    = 0U;
+    s_gate     = false;
+    s_good_run = 0U;
+    s_held_rd  = s_held_wr;
     /* text ring + counters deliberately preserved (CWDec_Reset semantics) */
 }
 
@@ -306,6 +380,9 @@ void RTTY_FeedAudio(float sample)
      * Leakage and selective fading shift both extremes together, and a
      * vanished signal decays both toward 0 — the slicer recentres itself. */
     float d = s_rev ? (s_env_s - s_env_m) : (s_env_m - s_env_s);
+    s_bit_d += s_a_bit * (d - s_bit_d);
+    s_bit_s += s_a_bit * (s_env_m + s_env_s - s_bit_s);
+    if (++s_q_div >= s_guard) { s_q_div = 0U; rtty_gate_step(); }
     s_dp = (d > s_dp) ? d : s_dp * s_pk_decay;
     s_dn = (d < s_dn) ? d : s_dn * s_pk_decay;
     float thr  = 0.5f * (s_dp + s_dn);
@@ -391,7 +468,7 @@ bool RTTY_Poll(void)
             uint8_t bit = s_line;              /* state at tk, 1 = mark */
             if (s_bit_idx == 0U) {
                 if (bit != 0U) {               /* start bit vanished: blip */
-                    dbg_rtty_ferr++;
+                    rtty_framing_error();
                     s_fr = FR_WAIT_START;      /* line is marking again */
                     continue;
                 }
@@ -399,10 +476,10 @@ bool RTTY_Poll(void)
                 s_code |= (uint8_t)(bit << (s_bit_idx - 1U));
             } else {
                 if (bit != 0U) {               /* stop bit OK → commit */
-                    changed |= rtty_emit_code(s_code);
+                    changed |= rtty_take_code(s_code);
                     s_fr = FR_WAIT_START;
                 } else {                       /* framing error → resync */
-                    dbg_rtty_ferr++;
+                    rtty_framing_error();
                     s_fr = FR_WAIT_MARK;
                 }
                 continue;

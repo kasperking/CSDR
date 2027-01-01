@@ -1,6 +1,7 @@
 #ifndef _INCLUDE_DECODE_H_
 #define _INCLUDE_DECODE_H_
 
+#include "ft8_ldpc.h"
 #include <stdint.h>
 #include <stdbool.h>
 
@@ -89,14 +90,17 @@ int ftx_find_candidates_range(const ftx_waterfall_t* power, int num_candidates, 
                               int time_min, int time_max, int* heap_size_io);
 void ftx_candidates_sort(ftx_candidate_t heap[], int heap_size);
 
-/// Attempt to decode a message candidate. Extracts the bit probabilities, runs LDPC decoder, checks CRC and unpacks the message in plain text.
+/// Attempt to decode a message candidate, in slices for the cooperative main loop:
+/// ftx_decode_begin() extracts the bit probabilities, bp_decode_step() (ft8_ldpc.h) is then
+/// called until it returns true, and ftx_decode_finish() checks the CRC and unpacks the payload.
 /// @param[in] power Waterfall data collected during message slot
 /// @param[in] cand Candidate to decode
-/// @param[in] max_iterations Maximum allowed LDPC iterations (lower number means faster decode, but less precise)
+/// @param[in,out] st LDPC decoder state
 /// @param[out] message ftx_message_t structure that will receive the decoded message
 /// @param[out] status ftx_decode_status_t structure that will be filled with the status of various decoding steps
-/// @return True if the decoding was successful, false otherwise (check status for details)
-bool ftx_decode_candidate(const ftx_waterfall_t* power, const ftx_candidate_t* cand, int max_iterations, ftx_message_t* message, ftx_decode_status_t* status);
+/// @return ftx_decode_finish(): true if the decoding was successful, false otherwise (check status for details)
+void ftx_decode_begin(const ftx_waterfall_t* power, const ftx_candidate_t* cand, bp_state_t* st);
+bool ftx_decode_finish(const ftx_waterfall_t* power, const bp_state_t* st, ftx_message_t* message, ftx_decode_status_t* status);
 
 #ifdef __cplusplus
 }

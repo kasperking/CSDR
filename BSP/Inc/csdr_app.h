@@ -316,6 +316,9 @@ void CSDR_SaveSettings(void);
  * reapply) — call every few ms from any app loop that drives TX via
  * CSDR_RequestTX while CSDR_Loop is not running. */
 void CSDR_PollTxSequencing(void);
+/* RF AGC step, 20 ms (self rate-limited).  Also for full-screen apps that keep
+ * receiving; the Cal screens leave the attenuator alone. */
+void CSDR_RfAgcPoll(void);
 
 /* Effective RX LO offset: user cal offset (g_sdr.lo_offset_hz) plus the AM
  * low-IF when mode == MODE_AM.  Use for every RX-side SI5351 retune and every

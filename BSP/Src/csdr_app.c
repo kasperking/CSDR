@@ -1691,8 +1691,9 @@ static void csdr_rtty_apply_reverse(void)
 static void csdr_rtty_update_ui_tones(void)
 {
   if (g_rtty_tap_enable) {
-    int32_t m = (int32_t)RTTY_MARK_HZ;
-    int32_t s = m + (int32_t)g_rtty_shift_hz[g_sdr.rtty_shift_idx];
+    uint16_t shift = g_rtty_shift_hz[g_sdr.rtty_shift_idx];
+    int32_t m = (int32_t)RTTY_MarkHz(shift);
+    int32_t s = m + (int32_t)shift;
     if (g_sdr.mode == MODE_LSB || g_sdr.mode == MODE_DIGL) { m = -m; s = -s; }
     SDR_UI_SetRttyTones(m, s);
   } else {
@@ -1731,14 +1732,11 @@ static void csdr_on_mode_changed(SDR_Mode_t old_mode)
         DSP_SetCWPitch(&g_dsp, g_sdr.cw_pitch_hz, CSDR_AUDIO_SAMPLE_RATE);
         /* Seed the decoder WPM */
         g_cw_dec.dit_ms = 1200U / (uint32_t)g_sdr.cw_wpm;
-        /* Reset keyer — avoids phantom key-down from previous mode */
-        g_cw_keyer.ky_state = KY_IDLE;
-        g_cw_keyer.key_down = false;
-        g_cw_keyer.ptt_out  = false;
-        g_dsp.cw_key_out    = false;
-    } else {
-        g_dsp.cw_key_out = false;
     }
+    /* Reset keyer — avoids phantom key-down from previous mode */
+    CWKeyer_Reset(&g_cw_keyer);
+    DSP_CwKeyFlush(&g_dsp);
+    g_dsp.cw_key_out = false;
     if (g_sdr.mode == MODE_CW) {
         SDR_UI_SetCWDecActive(g_sdr.cw_decode_on);
     }
@@ -1902,6 +1900,28 @@ void CSDR_SaveSettings(void)
   csdr_save_settings();
 }
 
+/* RF AGC: update PE4302 attenuation from the raw ADC level.
+ * Runs at RFAGC_INTERVAL_MS (20 ms), also in TX so the level window is
+ * drained and the T/R transient gets blanked.  All SPI writes are bit-bang
+ * and complete in < 2 µs — negligible main-loop impact. */
+void CSDR_RfAgcPoll(void)
+{
+  static uint32_t t_rfagc = 0U;
+  uint32_t now = HAL_GetTick();
+  if (now - t_rfagc < RFAGC_INTERVAL_MS) return;
+  t_rfagc = now;
+  DSP_AdcLevel_t lvl;
+  DSP_TakeAdcLevel(&g_dsp, &lvl);
+  bool    ovl_was = g_rfagc.overload;
+  uint8_t new_x2  = RFAGC_Update(&g_rfagc, &lvl, g_sdr.tx_mode);
+  if (g_rfagc.overload != ovl_was) g_sdr.display_dirty |= DIRTY_HDR;
+  if (new_x2 != RFAGC_NO_CHANGE) {
+    PE4302_SetAttn_Raw(&g_att, new_x2);
+    g_sdr.att_db = g_att.current_atten_db;  /* keep integer field in sync for CAT */
+    g_sdr.display_dirty |= DIRTY_SBR | DIRTY_HDR;
+  }
+}
+
 void CSDR_Loop(void)
 {
   RuntimeDiag_MainLoopBeat();
@@ -1950,22 +1970,21 @@ void CSDR_Loop(void)
   csdr_handle_keys();
   csdr_handle_touch();
 
-  /* CW keyer: update state machine, feed key_out to DSP (volatile write).
-   * TUNE owns the key while it runs: clearing it here on every pass left the
-   * TUNE carrier (key, CAT AC, ATU cycle) at zero output. */
-  if (g_sdr.tune_mode) {
-    g_dsp.cw_key_out = true;
-  } else if (g_sdr.mode == MODE_CW) {
+  /* CW keyer: its key-down/key-up events go to the DSP, which plays them on the
+   * sample clock.  TUNE owns the key while it runs (cw_key_out). */
+  g_dsp.cw_key_out = g_sdr.tune_mode;
+  if (!g_sdr.tune_mode && g_sdr.mode == MODE_CW) {
     CWKeyer_Update(&g_cw_keyer);
-    g_dsp.cw_key_out = g_cw_keyer.key_down;
-  } else {
-    g_dsp.cw_key_out = false;
+    for (uint8_t i = 0U; i < g_cw_keyer.ev_n; i++)
+      DSP_CwKeyPush(&g_dsp, g_cw_keyer.ev[i].t_ms, g_cw_keyer.ev[i].down);
   }
   /* BK-IN PTT.  Leaving CW or switching BK-IN off counts as a key release, and
-   * the keyer ends only an over that it has raised. */
+   * the keyer ends only an over that it has raised.  The over lasts until the last
+   * element is out: keying runs behind the paddle by the relay settling time. */
   if (!g_sdr.tune_mode) {
     static bool s_keyer_ptt_prev = false;
-    bool ptt = (g_sdr.mode == MODE_CW) && (g_sdr.cw_bkin != BKIN_OFF) && g_cw_keyer.ptt_out;
+    bool ptt = (g_sdr.mode == MODE_CW) && (g_sdr.cw_bkin != BKIN_OFF)
+               && (g_cw_keyer.ptt_out || (s_keyer_tx && g_sdr.tx_mode && DSP_CwKeyBusy(&g_dsp)));
     if (ptt != s_keyer_ptt_prev) {
       s_keyer_ptt_prev = ptt;
       bool manual_ptt = (k_ptt.state == KS_PRESSED || k_ptt.state == KS_HELD);
@@ -1983,10 +2002,26 @@ void CSDR_Loop(void)
     }
   }
 
+  { /* Keying without a transmission (paddle touched in RX, TX refused) is dropped.
+     * A key already down when the transmission starts still counts. */
+    static bool s_cw_tx_prev = false;
+    bool cw_tx = g_sdr.tx_mode && g_sdr.mode == MODE_CW && !g_sdr.tune_mode;
+    if (!cw_tx)
+      DSP_CwKeyFlush(&g_dsp);
+    else if (!s_cw_tx_prev && g_cw_keyer.key_down && !DSP_CwKeyBusy(&g_dsp))
+      DSP_CwKeyPush(&g_dsp, HAL_GetTick(), true);
+    s_cw_tx_prev = cw_tx;
+  }
+
   /* CW decoder – main-loop timing decoder, runs every loop iteration.
-   * CWDec_Update is cheap (a few compares + HAL_GetTick); no timer guard needed.
+   * CWDec_Update is cheap (a few compares); no timer guard needed.
    * Decoded text is pushed to the INFO strip when the buffer changes. */
-  if (g_sdr.cw_decode_on && g_sdr.mode == MODE_CW && !g_sdr.tx_mode) {
+  static bool s_cwdec_run = false;
+  bool cwdec_run = g_sdr.cw_decode_on && g_sdr.mode == MODE_CW && !CSDR_TxHwActive();
+  if (cwdec_run && !s_cwdec_run)
+    CWDec_Reset(&g_cw_dec, &g_dsp.cw_env);   /* never across a gap (TX, decoder off) */
+  s_cwdec_run = cwdec_run;
+  if (cwdec_run) {
     if (CWDec_Update(&g_cw_dec, &g_dsp.cw_env)) {
       char cw_buf[CWDEC_TEXT_LEN + 1U];
       /* Reserve the persistent "[DEC] " prefix width so the newest chars
@@ -2032,7 +2067,6 @@ void CSDR_Loop(void)
 
   /* Timed tasks */
   static uint32_t t_analog=0, t_fan=0, t_pwr=0, t_disp=0, t_cat=0, t_wf=0, t_spec=0, t_tx_spec=0;
-  static uint32_t t_rfagc = 0U;
   static uint32_t t_pa_prot = 0U;
   static uint32_t t_vox = 0U;
   static uint32_t t_tx_meter = 0U;
@@ -2044,15 +2078,6 @@ void CSDR_Loop(void)
   if (now - t_analog >= 100U) {
     t_analog = now;
     Analog_Update();
-    { /* Apply per-band SWR scale correction */
-      int16_t sc = g_band_cal[CSDR_SwrBandIdx()].swr_scale;   /* TX band in split */
-      if (sc <  50) sc =  50;
-      if (sc > 200) sc = 200;
-      uint32_t swr_scaled = ((uint32_t)g_analog.swr_x100 * (uint32_t)(uint16_t)sc + 50U) / 100U;
-      g_analog.swr_x100 = (uint16_t)(swr_scaled > 0xFFFFU ? 0xFFFFU : swr_scaled);
-      swr_scaled = ((uint32_t)g_analog.swr_prot_x100 * (uint32_t)(uint16_t)sc + 50U) / 100U;
-      g_analog.swr_prot_x100 = (uint16_t)(swr_scaled > 0xFFFFU ? 0xFFFFU : swr_scaled);
-    }
     SDR_UI_UpdateSMeter_SetVoltage((int16_t)(g_analog.voltage_mv / 100));
   }
   if (now - t_fan    >= 1000U){ t_fan    = now; Fan_Update(g_analog.temp_c); }
@@ -2072,23 +2097,7 @@ void CSDR_Loop(void)
     csdr_vox_poll();
   }
 
-  /* RF AGC: update PE4302 attenuation from the raw ADC level.
-   * Runs at RFAGC_INTERVAL_MS (20 ms), also in TX so the level window is
-   * drained and the T/R transient gets blanked.  All SPI writes are bit-bang
-   * and complete in < 2 µs — negligible main-loop impact. */
-  if (now - t_rfagc >= RFAGC_INTERVAL_MS) {
-    t_rfagc = now;
-    DSP_AdcLevel_t lvl;
-    DSP_TakeAdcLevel(&g_dsp, &lvl);
-    bool    ovl_was = g_rfagc.overload;
-    uint8_t new_x2  = RFAGC_Update(&g_rfagc, &lvl, g_sdr.tx_mode);
-    if (g_rfagc.overload != ovl_was) g_sdr.display_dirty |= DIRTY_HDR;
-    if (new_x2 != RFAGC_NO_CHANGE) {
-      PE4302_SetAttn_Raw(&g_att, new_x2);
-      g_sdr.att_db = g_att.current_atten_db;  /* keep integer field in sync for CAT */
-      g_sdr.display_dirty |= DIRTY_SBR | DIRTY_HDR;
-    }
-  }
+  CSDR_RfAgcPoll();
 
   /* Spectrum: ~15 fps in RX.  Independent timer from waterfall — allows fast
    * peak-trace responsiveness without pulling the slower waterfall scroll rate.
@@ -4696,6 +4705,7 @@ static void csdr_apply_tx(void)
     s_rf_gate_pending     = false;
     s_tx_applied          = false;
     g_dsp.rx_volume_scale = 0.0f;
+    g_dsp.tx.keyq.hold    = true;
     g_dsp.tx.audio_gain   = 0.0f;
     g_dsp.tx.drive_gain   = 0.0f;
     DSP_TxResetForKeyDown(&g_dsp);   /* drive ramp to zero at once, not in 2 ms */
@@ -4920,6 +4930,7 @@ static void csdr_apply_tx(void)
     if ((s_rf_gate_pending || PA_BiasCal_Active() || PA_IdqView_HoldsTx())
         && g_sdr.tx_mode)
       { g = 0.0f; drive = 0.0f; }
+    g_dsp.tx.keyq.hold  = s_rf_gate_pending && g_sdr.tx_mode;  /* keying waits for RF */
     g_dsp.tx.audio_gain = g;
     g_dsp.tx.drive_gain = drive;
   }

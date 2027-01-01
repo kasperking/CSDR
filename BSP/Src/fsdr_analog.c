@@ -376,6 +376,18 @@ uint16_t Analog_Calc_SWR_x100(uint16_t vfor, uint16_t vref)
   /* USER CODE END Analog_Calc_SWR_x100_0 */
 }
 
+/* Per-band SWR scale (Cal menu, 50-200 %), for the meter and PA protection on
+ * every screen that runs Analog_Update. */
+static uint16_t swr_band_scale(uint16_t swr_x100)
+{
+  int32_t sc = g_band_cal[CSDR_SwrBandIdx()].swr_scale;   /* TX band in split */
+  if (sc <  50) sc =  50;
+  if (sc > 200) sc = 200;
+  uint32_t v = ((uint32_t)swr_x100 * (uint32_t)sc + 50U) / 100U;
+  if (v < 100U) v = 100U;
+  return (uint16_t)((v > 0xFFFFU) ? 0xFFFFU : v);
+}
+
 /* ── SSB peak hold for FWD/REF ───────────────────────────────────────────
  * One sample per 100 ms Analog_Update lands anywhere on the SSB envelope
  * (pauses between syllables → FWD under the noise gate, power/SWR jumping).
@@ -520,6 +532,10 @@ void Analog_Update(void)
                                      g_analog.adc_swr_ref, true);
   g_analog.swr_prot_x100 = swr_calc(g_analog.adc_swr_for,
                                      g_analog.adc_swr_ref, false);
+  if (Analog_SwrGammaRaw(g_analog.adc_swr_for, g_analog.adc_swr_ref) >= 0.0f) {
+    g_analog.swr_x100      = swr_band_scale(g_analog.swr_x100);
+    g_analog.swr_prot_x100 = swr_band_scale(g_analog.swr_prot_x100);
+  }
 
   /* Forward/reflected power (Z0=50Ω → P_mW = V_peak² × N²/(2·Z0) × 1000) */
   float vf_comp = swr_vcomp(g_analog.adc_swr_for, SWR_MIN_VFOR);

@@ -12,9 +12,8 @@ extern "C" {
  *
  * Audio-domain FSK decoder fed from the post-demod/pre-AGC tap in
  * DSP_Process (same tap point and gating pattern as FT8_FeedAudio).
- * Two tone bandpass filters (mark 2125 Hz / space 2295 Hz — the standard
- * LSB tone pair) feed an ATC slicer (automatic threshold correction): the
- * peaks/valleys of the envelope difference set the decision threshold, so
+ * Two tone bandpass filters (see RTTY_MarkHz for the tones) feed an ATC slicer
+ * (automatic threshold correction): the peaks/valleys of the envelope difference set the decision threshold, so
  * selective fading of one tone and cross-filter leakage cancel out.
  * Debounced mark/space transitions are timestamped
  * on a 48 kHz sample counter and queued in an edge ring — the same
@@ -23,7 +22,8 @@ extern "C" {
  * RTTY_Poll (main loop) replays the edge timeline through a UART-style
  * framer: start bit validated at mid-bit, 5 data bits LSB-first, stop bit
  * must be mark (1.5-bit stop, sampled at 6.5 bit periods).  Framing errors
- * force a wait-for-mark resync, which suppresses noise garbage.  Decoded
+ * force a wait-for-mark resync, and nothing is printed until the line has proved
+ * to carry RTTY (see "print gate" in the .c).  Decoded
  * Baudot codes pass through LTRS/FIGS shift state (USOS: space unshifts)
  * into a text ring read by RTTY_GetText.
  *
@@ -39,10 +39,12 @@ extern "C" {
 /* Decoded-text ring depth (chars), same as the CW decoder strip source */
 #define RTTY_TEXT_LEN   64U
 
-/* Mark audio tone (Hz): fixed at the amateur convention; the space tone sits
- * shift_hz above it.  Baud/shift are selected via RTTY_Configure from the
- * option tables below (menu indices map 1:1, persisted in EEPROM). */
-#define RTTY_MARK_HZ    2125.0f
+/* Mark audio tone (Hz); the space tone sits shift_hz above it.  The amateur
+ * convention is 2125 Hz; with 850 Hz shift that would put the space tone at
+ * 2975 Hz, outside the SSB filter, so that shift uses the low pair 1275/2125 Hz.
+ * Baud/shift are selected via RTTY_Configure from the option tables below (menu
+ * indices map 1:1, persisted in EEPROM). */
+float RTTY_MarkHz(uint16_t shift_hz);
 #define RTTY_TONE_BW_HZ 150.0f         /* per-tone BPF bandwidth */
 #define RTTY_AFC_RANGE_HZ 60           /* decoder-side AFC correction limit */
 
@@ -75,7 +77,7 @@ int16_t RTTY_GetAfcHz(void);
  * mode change, decode toggle, and TX→RX transitions. */
 void RTTY_Reset(void);
 
-/* Audio-tone polarity: false = mark on 2125 Hz (LSB/DIGL convention),
+/* Audio-tone polarity: false = mark on the lower tone (LSB/DIGL convention),
  * true = sense swapped (USB/DIGU).  Call RTTY_Reset after changing. */
 void RTTY_SetReverse(bool rev);
 

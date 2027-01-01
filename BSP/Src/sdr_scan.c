@@ -3,11 +3,8 @@
   * @file  sdr_scan.c
   * @brief SWR Scan mode – blocking sweep + plot
   *
-  *  Layout (Y=62..239, full 320px width):
-  *   Y=62..75   Title bar  (14px)
-  *   Y=76..219  SWR plot   (144px)  SWR 1.0 top → 5.0 bottom
-  *   Y=220..229 Freq axis  (10px)
-  *   Y=230..239 Hint/result bar (10px)
+  *  Full screen: title bar, SWR plot (1.0 at the bottom, 5.0 at the top),
+  *  frequency axis, hint/result bar.  Sizes: "Layout constants" below.
   */
 /* USER CODE END Header */
 
@@ -59,7 +56,7 @@ static void push_ln(uint16_t y)
 #define SC_PLT_X      SC_LBL_W    /* plot left edge (px)                */
 #define SC_PLT_W      (LCD_W - SC_LBL_W)   /* plot width = 440px        */
 
-/* ── SWR axis: 1.0 (top=good) → 5.0 (bottom=bad) ── */
+/* ── SWR axis: 1.0 (bottom) → 5.0 (top) ── */
 #define SC_SWR_MIN    1.0f
 #define SC_SWR_MAX    5.0f
 
@@ -83,6 +80,7 @@ static void push_ln(uint16_t y)
  *  Scan result buffer (static – module-local)
  * ════════════════════════════════════════════════ */
 static uint16_t s_swr[SCAN_MAX_POINTS];   /* SWR × 100 per step, 0 = unmeasured */
+static uint16_t s_no_rf;                  /* points keyed but no forward power   */
 
 /* ════════════════════════════════════════════════
  *  Helpers
@@ -118,6 +116,7 @@ static uint16_t swr_to_y(uint16_t swr_x100)
  * ════════════════════════════════════════════════ */
 #define SCAN_READY_MAX_MS   150U   /* cap: gate + bias ramp before measuring */
 #define SCAN_DRAIN_MAX_MS   100U   /* cap: TX→RX release drain                */
+#define SCAN_RESULT_MAX_MS  120000U /* result screen closes by itself          */
 
 static void scan_pump(void)
 {
@@ -146,8 +145,21 @@ static void scan_wait_rx(void)
         scan_pump();
 }
 
+static bool scan_key_down(void)
+{
+    return Input_F4_IsPressed()
+        || HAL_GPIO_ReadPin(ENC_SW_GPIO_Port, ENC_SW_Pin) == GPIO_PIN_RESET;
+}
+
+static bool scan_exit_pressed(void)
+{
+    return scan_key_down()
+        || HAL_GPIO_ReadPin(PTT_GPIO_Port, PTT_Pin) == GPIO_PIN_RESET;
+}
+
 /* One point: key the TUNE carrier on freq_hz, measure, unkey.
- * Returns SWR×100 (≥100), or 0 if TX was refused / dropped. */
+ * Returns SWR×100 (≥100), or 0 if TX was refused / dropped or the coupler saw no
+ * forward power (its SWR reads 1.00 then, which would look like a perfect match). */
 static uint16_t scan_measure_point(uint32_t freq_hz)
 {
     CSDR_SetTxFreqOverride(freq_hz);
@@ -171,8 +183,10 @@ static uint16_t scan_measure_point(uint32_t freq_hz)
         Analog_Update();
         scan_wait(5U);
         Analog_Update();
-        swr = g_analog.swr_x100;
-        if (swr < 100U) swr = 100U;             /* floor at 1.00 */
+        if (Analog_SwrGammaRaw(g_analog.adc_swr_for, g_analog.adc_swr_ref) < 0.0f)
+            s_no_rf++;
+        else
+            swr = g_analog.swr_x100;            /* ≥ 1.00 */
     }
 
     CSDR_RequestTuneCarrier(false);
@@ -226,8 +240,6 @@ static void scan_draw_zone(uint32_t start_hz, uint32_t stop_hz,
 
     /* ── Grid Y positions for SWR=1.5,2.0,3.0,4.0 ── */
     static const float    grid_swr[4] = {1.5f, 2.0f, 3.0f, 4.0f};
-    static const char    *grid_lbl[4] __attribute__((unused)) = {"1.5", "2.0", "3.0", "4.0"};
-    static const uint16_t grid_col[4] __attribute__((unused)) = {SC_WARN, SC_WARN, SC_BAD, SC_ALARM};
     uint16_t grid_y[4];
     for (int g = 0; g < 4; g++)
         grid_y[g] = swr_to_y((uint16_t)(grid_swr[g] * 100.0f + 0.5f));
@@ -360,7 +372,8 @@ static void scan_draw_zone(uint32_t start_hz, uint32_t stop_hz,
                              (unsigned)min_swr / 100U, (unsigned)min_swr % 100U,
                              (unsigned long)min_mhz, (unsigned long)min_khz);
                 } else {
-                    snprintf(buf, sizeof(buf), " No data  [F4=EXIT]");
+                    snprintf(buf, sizeof(buf), " %s  [F4=EXIT]",
+                             (s_no_rf != 0U) ? "NO RF POWER MEASURED" : "No data");
                 }
                 (void)LCD_LineText(ln, 0U, frow, buf, SC_FONT, SC_MIN_MRK, SC_BG);
             } else {
@@ -402,6 +415,7 @@ void SWR_Scan_Run(void)
     if (npts > SCAN_MAX_POINTS) npts = SCAN_MAX_POINTS;
 
     memset(s_swr, 0, sizeof(s_swr));
+    s_no_rf = 0U;
 
     /* Full screen: park the main-UI zone renderers (each point keys TX, which
      * would otherwise blank SPEC/WF and draw TX meters over the plot). */
@@ -440,16 +454,16 @@ void SWR_Scan_Run(void)
     /* Final result display */
     scan_draw_zone(start_hz, stop_hz, done_pts, npts, true);
 
-    /* Wait: release held F4 (from abort), then wait for a fresh press+release.
+    /* The result stays until F4, the encoder button or PTT; after
+     * SCAN_RESULT_MAX_MS it closes by itself (CAT is not served in here).
      * Input_F4_IsPressed() reports released on any I2C fault (fail-safe), so
-     * these loops cannot wedge on a dead PCA9555; the 5 s timeout below also
-     * covers the chip-absent build (HAS_PCA9555=0).  The radio stays alive
+     * these loops cannot wedge on a dead PCA9555.  The radio stays alive
      * (scan_pump) the whole time. */
-    while (Input_F4_IsPressed())  scan_wait(5U);
+    while (scan_key_down())  scan_wait(5U);
     scan_wait(60U);   /* debounce */
     { uint32_t _t0 = HAL_GetTick();
-      while (!Input_F4_IsPressed() && (HAL_GetTick() - _t0 < 5000U)) scan_wait(10U); }
-    while (Input_F4_IsPressed())  scan_wait(5U);
+      while (!scan_exit_pressed() && (HAL_GetTick() - _t0 < SCAN_RESULT_MAX_MS)) scan_wait(10U); }
+    while (scan_key_down())  scan_wait(5U);
 
     /* Encoder steps / button events taken while the scan owned the input
      * would otherwise jump the VFO on return (same residue class as FT8/Cal). */

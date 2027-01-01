@@ -8,8 +8,8 @@
   *    GPS TX ──► PD6 (USART2_RX, AF7)
   *
   *  Parse $GxRMC (talker bất kỳ: GP/GN/BD/GA...), chỉ nhận khi status = 'A'
-  *  (có fix).  Giờ UTC + utc_offset_h → so với RTC; lệch ≥ 2 s (hoặc RTC
-  *  chưa từng được cài) thì RTC_Clock_SetTime.  Đồng hồ header và FT8 slot
+  *  (có fix).  Giờ UTC + utc_offset_h → so với RTC; lệch > 0.25 s (hoặc RTC
+  *  chưa từng được cài) thì ghi lại RTC.  Đồng hồ header và FT8 slot
   *  timing dùng thẳng RTC nên không cần wiring thêm.
   *
   *  ISR chỉ đẩy byte vào ring buffer (vài chục cycle, priority 12 — dưới

@@ -17,6 +17,7 @@
 #include "ft8_encode.h"
 #include "kiss_fftr.h"
 #include "rtc_clock.h"
+#include "gps_nmea.h"
 
 #include <string.h>
 #include <stdio.h>
@@ -45,8 +46,10 @@
 #define FT8M_MIN_SCORE      10
 #define FT8M_LDPC_ITERS     20
 #define FT8M_MAX_DECODES    20
-#define FT8M_POLL_BUDGET_US 1500U  /* per-poll work cap; audio pump needs the
-                                      loop back within ~5 ms (256-sample half) */
+#define FT8M_POLL_BUDGET_US 800U   /* per-poll cap for the LDPC decode (one
+                                      iteration more may start just before it);
+                                      capture and search do one step per poll */
+#define FT8M_LOCK_DECODES   2U     /* messages heard before the phase is trusted */
 #define FT8M_UI_ROTATE_MS   2500U
 
 /* ── Large buffers → RAM_D2 (0x30000000, 288 KB, otherwise unused).
@@ -66,6 +69,8 @@ static uint8_t      s_fft_work[24576] FT8M_D2 __attribute__((aligned(8)));
  * 320 ms of slack against main-loop stalls (menu, overlays). */
 #define FT8M_SB_RING 4U
 static float s_sb_ring[FT8M_SB_RING][FT8M_SUBBLOCK] FT8M_D2;
+
+static bp_state_t s_bp FT8M_D2;      /* LDPC decode of the candidate in work */
 
 /* ── Small state (DTCM .bss) ─────────────────────────────────────────────── */
 bool g_ft8_tap_enable = false;
@@ -101,14 +106,27 @@ static uint8_t  s_sb_wr, s_sb_rd, s_sb_pending;
 static uint16_t s_subblocks_done;
 
 /* Slot clock */
-static int32_t  s_dt_offset_ms; /* auto-DT correction added to the RTC phase */
+static int32_t  s_dt_offset_ms; /* learnt from decoded signals, added to the RTC
+                                 * (-30000..30000: the slot parity is part of it) */
+static int32_t  s_scan_ms;      /* receiver only: phase being tried while nothing
+                                 * has been heard yet; transmit never uses it   */
+static uint8_t  s_scan_step;
+static uint8_t  s_lock_cnt;     /* messages heard since the clock was last set  */
+static uint32_t s_rtc_epoch;
 static int32_t  s_prev_cyc_ms;
+
+/* Slot being captured */
+static int32_t  s_cap_cyc_ms;   /* capture start inside the slot                */
+static bool     s_cap_odd;      /* slot parity, see FT8_GetSlot                 */
+static uint32_t s_cap_sod;      /* slot start, seconds of the day               */
+static bool     s_fin_odd;      /* parity of the last finalised slot            */
 
 /* Sliced search/decode context */
 static ftx_candidate_t s_cand[FT8M_MAX_CAND];
 static int      s_heap_size;
 static int      s_search_cursor;   /* next time_offset to score (−10..20)    */
 static int      s_cand_idx;
+static bool     s_bp_busy;         /* s_bp holds candidate s_cand_idx          */
 
 /* Results */
 static ft8_decode_t s_dec[FT8M_MAX_DECODES];
@@ -139,30 +157,61 @@ volatile int32_t  dbg_ft8_last_best;    /* best sync score in last search     */
 volatile int32_t  dbg_ft8_rtc_bake_ms;  /* shift written into the RTC at lock */
 
 /* ── Slot clock ───────────────────────────────────────────────────────────────
- * Position inside the 15 s FT8 cycle, in ms.  Primary source: RTC seconds
- * (BYPSHAD direct reads) + SSR sub-seconds (PREDIV_S=255 → 1/256 s).  60 s is
- * a multiple of 15 s, so only the seconds-of-minute field matters — the
- * decoder works even when the wall time is not set, and the auto-DT feedback
- * (learnt from decoded signals) pulls the phase onto the real FT8 slot grid.
- * Falls back to HAL_GetTick when the RTC/LSE is dead. */
-static int32_t ft8_cycle_ms(void)
+ * Position inside the minute in ms: RTC (1/256 s resolution) plus what the
+ * decoded signals have taught us.  A minute is four 15 s slots, so this gives
+ * the position inside the slot and its parity (even = :00/:30).  Only the
+ * seconds matter: the decoder works with the wall time unset.  Falls back to
+ * HAL_GetTick when the RTC/LSE is dead. */
+#define FT8M_MIN_MS  60000
+
+static int32_t ft8_wrap(int32_t v, int32_t span)      /* → -span/2 .. span/2 */
 {
-  int32_t base;
-  if (READ_BIT(RCC->BDCR, RCC_BDCR_LSERDY) && READ_BIT(RCC->BDCR, RCC_BDCR_RTCEN)) {
-    uint32_t ss, tr;
-    do {                       /* BYPSHAD: re-read until SSR/TR are coherent */
-      ss = RTC->SSR;
-      tr = RTC->TR;
-    } while (ss != RTC->SSR);
-    uint32_t sec = (((tr >> 4U) & 0x7U) * 10U) + (tr & 0xFU);
-    uint32_t ms  = ((255U - (ss & 0xFFU)) * 1000U) >> 8U;
-    base = (int32_t)((sec % 15U) * 1000U + ms);
-  } else {
-    base = (int32_t)(HAL_GetTick() % (uint32_t)FT8M_SLOT_MS);
+  v %= span;
+  if (v >  span / 2)  v -= span;
+  if (v <= -span / 2) v += span;
+  return v;
+}
+
+static int32_t ft8_minute_ms(int32_t offset)
+{
+  int32_t base = RTC_Clock_GetMsOfDay();
+  if (base < 0) base = (int32_t)(HAL_GetTick() % (uint32_t)FT8M_MIN_MS);
+  int32_t t = (base + offset) % FT8M_MIN_MS;
+  return (t < 0) ? (t + FT8M_MIN_MS) : t;
+}
+
+/* Receiver's view: includes the phase being tried. */
+static int32_t ft8_rx_cycle_ms(void)
+{
+  return ft8_minute_ms(s_dt_offset_ms + s_scan_ms) % FT8M_SLOT_MS;
+}
+
+static bool ft8_gps_ok(void)
+{
+  GPSNMEA_Status_t g;
+  GPS_NMEA_GetStatus(&g);
+  return g.state == GPSNMEA_OK;
+}
+
+/* The clock was set (by hand or from GPS): everything learnt against the old
+ * time is void, and a capture in progress no longer starts on a slot. */
+static void ft8_check_clock_set(void)
+{
+  uint32_t e = RTC_Clock_Epoch();
+  if (e == s_rtc_epoch) return;
+  s_rtc_epoch    = e;
+  s_dt_offset_ms = 0;
+  s_scan_ms      = 0;
+  s_scan_step    = 0U;
+  s_lock_cnt     = 0U;
+  s_dry_slots    = 0U;
+  s_rtc_baked    = false;
+  dbg_ft8_dt_offset_ms = 0;
+  if (s_state == FT8_ST_CAPTURE) {
+    s_capturing = false;
+    s_state     = FT8_ST_WAIT;
   }
-  int32_t t = (base + s_dt_offset_ms) % FT8M_SLOT_MS;
-  if (t < 0) t += FT8M_SLOT_MS;
-  return t;
+  s_prev_cyc_ms = ft8_rx_cycle_ms();
 }
 
 /* ── Init ─────────────────────────────────────────────────────────────────── */
@@ -279,6 +328,14 @@ static void ft8_stft_subblock(const float *sb)
 /* ── Capture control ─────────────────────────────────────────────────────── */
 static void ft8_start_capture(void)
 {
+  int32_t t = ft8_minute_ms(s_dt_offset_ms + s_scan_ms);
+  s_cap_cyc_ms = t % FT8M_SLOT_MS;
+  s_cap_odd    = ((t / FT8M_SLOT_MS) & 1) != 0;
+  /* Slot start as the clock shows it, to the nearest quarter minute */
+  int32_t d = RTC_Clock_GetMsOfDay();
+  if (d < 0) d = 0;
+  s_cap_sod = (uint32_t)((d - s_cap_cyc_ms + 86400000 + FT8M_SLOT_MS / 2)
+                         / FT8M_SLOT_MS * 15) % 86400U;
   s_wf.num_blocks   = 0;
   s_subblocks_done  = 0U;
   s_sb_fill         = 0U;
@@ -343,9 +400,15 @@ static void ft8_store_decode(const ftx_candidate_t *c, const ftx_message_t *msg)
               + ((uint32_t)c->freq_sub * 25U / 2U);
   d->pub.freq_hz = (int16_t)(f4 / 4U);
 
-  /* dt = symbol-grid start − nominal 0.5 s TX start */
-  d->pub.dt_ms = (int16_t)((int32_t)c->time_offset * 160
-                           + (int32_t)c->time_sub * 80 - 500);
+  /* dt = symbol-grid start − nominal 0.5 s TX start, from the slot start.  The
+   * analysis window is two symbols long and ends with the sub-block it is filed
+   * under, so a symbol shows up two sub-blocks (160 ms) late. */
+  d->pub.dt_ms = (int16_t)(s_cap_cyc_ms + (int32_t)c->time_offset * 160
+                           + (int32_t)c->time_sub * 80 - 500 - 160);
+  d->pub.slot_odd = s_cap_odd;
+  d->pub.hh = (uint8_t)(s_cap_sod / 3600U);
+  d->pub.mm = (uint8_t)((s_cap_sod % 3600U) / 60U);
+  d->pub.ss = (uint8_t)(s_cap_sod % 60U);
 
   d->pub.snr_db = ft8_snr_estimate(c);
 
@@ -373,67 +436,100 @@ static void ft8_ui_show(uint8_t idx)
   s_ui_drawn = true;
 }
 
-/* ── Slot finalisation: auto-DT + first display ──────────────────────────── */
+/* ── Slot finalisation: slot phase + first display ───────────────────────── */
+
+/* Slot phase after a slot with decodes.  With GPS the RTC is right and nothing
+ * is learnt from the band. */
+static void ft8_phase_heard(bool gps)
+{
+  s_dt_offset_ms += s_scan_ms;      /* the phase being tried is the right one */
+  s_scan_ms   = 0;
+  s_scan_step = 0U;
+  s_dry_slots = 0U;
+  if (s_lock_cnt < 200U) s_lock_cnt = (uint8_t)(s_lock_cnt + s_num_dec);
+  if (gps) return;
+
+  /* Median DT of this slot's decodes: a consistent offset means our slot
+   * clock is off — slew half of it into the cycle phase so the next
+   * capture window centres the signals (works even with an unset RTC). */
+  int16_t dts[FT8M_MAX_DECODES];
+  for (uint8_t i = 0U; i < s_num_dec; i++) {
+    dts[i] = s_dec[i].pub.dt_ms;
+    for (int j = (int)i; j > 0 && dts[j] < dts[j - 1]; j--) {
+      int16_t t = dts[j]; dts[j] = dts[j - 1]; dts[j - 1] = t;
+    }
+  }
+  int32_t med = dts[s_num_dec / 2U];
+  bool centred = (med <= 240 && med >= -240);
+  if (!centred) {
+    s_dt_offset_ms += (-med) / 2;
+    dbg_ft8_dt_adjust++;
+  }
+  s_dt_offset_ms = ft8_wrap(s_dt_offset_ms, FT8M_MIN_MS);
+
+  /* Once the phase is known, write it back to the RTC (VBAT keeps it) so the
+   * next power-up decodes at once instead of searching for up to two minutes.
+   * The shortest shift is used: the wall clock moves by at most ±7.5 s, and
+   * towards UTC, since the FT8 grid is UTC-aligned.  What is left in
+   * s_dt_offset_ms is a whole number of slots (the parity). */
+  if (!s_rtc_baked && centred && s_lock_cnt >= FT8M_LOCK_DECODES) {
+    s_rtc_baked = true;
+    int32_t eq = ft8_wrap(s_dt_offset_ms, FT8M_SLOT_MS);
+    if (eq > 500 || eq < -500) {
+      int32_t applied = RTC_Clock_ShiftMs(eq);   /* 0 when RTC is dead */
+      s_dt_offset_ms = ft8_wrap(s_dt_offset_ms - applied, FT8M_MIN_MS);
+      dbg_ft8_rtc_bake_ms = applied;
+    }
+  }
+}
+
+/* Nothing heard in this slot.  The candidate search only covers signal starts
+ * within about −1.6..+3.0 s of our capture start, i.e. ~4.6 s of the 15 s slot.
+ * With an unset/wrong RTC the slot phase can be off by up to ±7.5 s and NOTHING
+ * ever decodes, so after two silent slots the receiver tries another quarter of
+ * the slot.  A clock that has been set is probably right: it is tried again
+ * between the others.  Transmit keeps to the known phase all the time, and once
+ * stations have been heard (or with GPS) a quiet band moves nothing. */
+static void ft8_phase_silent(bool gps)
+{
+  if (gps || s_lock_cnt >= FT8M_LOCK_DECODES) { s_scan_ms = 0; return; }
+  if (++s_dry_slots < 2U) return;
+  s_dry_slots = 0U;
+  s_scan_step++;
+  if (RTC_Clock_IsSet())
+    s_scan_ms = ((s_scan_step & 1U) != 0U) ? (int32_t)(((s_scan_step >> 1) % 3U) + 1U) * 3750 : 0;
+  else
+    s_scan_ms = (int32_t)(s_scan_step & 3U) * 3750;
+  dbg_ft8_phase_scan++;
+}
+
 static void ft8_finalize_slot(void)
 {
-  if (s_num_dec > 0U) {
-    /* Median DT of this slot's decodes: a consistent offset means our slot
-     * clock is off — slew half of it into the cycle phase so the next
-     * capture window centres the signals (works even with an unset RTC). */
-    int16_t dts[FT8M_MAX_DECODES];
-    for (uint8_t i = 0U; i < s_num_dec; i++) {
-      dts[i] = s_dec[i].pub.dt_ms;
-      for (int j = (int)i; j > 0 && dts[j] < dts[j - 1]; j--) {
-        int16_t t = dts[j]; dts[j] = dts[j - 1]; dts[j - 1] = t;
-      }
-    }
-    int32_t med = dts[s_num_dec / 2U];
-    if (med > 240 || med < -240) {
-      s_dt_offset_ms += (-med) / 2;
-      s_dt_offset_ms %= FT8M_SLOT_MS;
-      dbg_ft8_dt_adjust++;
-    }
-    dbg_ft8_dt_offset_ms = s_dt_offset_ms;
-    s_dry_slots = 0U;
-
-    /* One-shot per boot: bake the locked slot phase into the RTC (whole
-     * seconds; VBAT keeps it) so the next power-up decodes immediately
-     * instead of re-running the ~2 min acquisition scan.  Uses the shortest
-     * mod-15 s equivalent, so the wall clock moves by at most ±7.5 s — and
-     * since the FT8 grid is UTC-aligned, seconds actually get MORE accurate.
-     * The rounding residual (≤0.5 s) stays in s_dt_offset_ms for auto-DT. */
-    if (!s_rtc_baked && (med <= 240 && med >= -240)) {
-      s_rtc_baked = true;              /* attempt once per boot */
-      int32_t eq = ((s_dt_offset_ms % FT8M_SLOT_MS) + FT8M_SLOT_MS + 7500)
-                   % FT8M_SLOT_MS - 7500;
-      if (eq > 1500 || eq < -1500) {
-        int32_t applied = RTC_Clock_ShiftMs(eq);   /* 0 when RTC is dead */
-        s_dt_offset_ms -= applied;
-        s_dt_offset_ms %= FT8M_SLOT_MS;
-        dbg_ft8_rtc_bake_ms  = applied;
-        dbg_ft8_dt_offset_ms = s_dt_offset_ms;
-      }
-    }
-  } else if (++s_dry_slots >= 2U) {
-    /* Acquisition phase scan.  The candidate search only covers signal
-     * starts within about −1.6..+3.0 s of our capture start, i.e. ~4.6 s of
-     * the 15 s slot.  With an unset/wrong RTC the slot phase can be off by
-     * up to ±7.5 s and NOTHING ever decodes — and auto-DT cannot bootstrap
-     * itself because it needs a decode first.  So after two consecutive dry
-     * slots rotate the phase by a quarter slot; four steps sweep the whole
-     * circle, locking onto a live band within ≤ 8 slots (2 min), after which
-     * auto-DT takes over and the dry counter stays at zero. */
-    s_dry_slots = 0U;
-    s_dt_offset_ms = (s_dt_offset_ms + 3750) % FT8M_SLOT_MS;
-    dbg_ft8_phase_scan++;
-    dbg_ft8_dt_offset_ms = s_dt_offset_ms;
+  bool gps = ft8_gps_ok();
+  if (gps) {                         /* the RTC itself is on the FT8 grid */
+    s_dt_offset_ms -= ft8_wrap(s_dt_offset_ms, FT8M_SLOT_MS);
+    s_scan_ms       = 0;
   }
+  if (s_num_dec > 0U) ft8_phase_heard(gps);
+  else                ft8_phase_silent(gps);
+  dbg_ft8_dt_offset_ms = s_dt_offset_ms;
+  s_prev_cyc_ms = ft8_rx_cycle_ms();   /* a phase step is not a slot boundary */
+  s_fin_odd     = s_cap_odd;
 
   s_slot_seq++;
   s_ui_idx     = 0U;
   s_ui_tick_ms = HAL_GetTick();
   ft8_ui_show(0U);
   s_state = FT8_ST_WAIT;
+}
+
+/* The next slot has begun before this one was worked off: keep what is decoded
+ * and go on, unless finalising has moved the phase away from the slot start. */
+static void ft8_overrun(void)
+{
+  dbg_ft8_aborts++;
+  ft8_finalize_slot();
+  if (s_prev_cyc_ms < 1500) ft8_start_capture();
 }
 
 /* ── Poll: cooperative scheduler tick ────────────────────────────────────── */
@@ -456,7 +552,8 @@ void FT8_Poll(void)
     return;
   }
 
-  int32_t t_cyc = ft8_cycle_ms();
+  ft8_check_clock_set();
+  int32_t t_cyc = ft8_rx_cycle_ms();
   bool boundary;
   if (s_state == FT8_ST_IDLE) {
     s_state    = FT8_ST_WAIT;
@@ -467,7 +564,8 @@ void FT8_Poll(void)
       s_ui_drawn = true;
     }
   } else {
-    boundary = (t_cyc < s_prev_cyc_ms);   /* wrapped → new 15 s slot */
+    /* Wrapped → new 15 s slot.  A small step back (clock nudged) is not one. */
+    boundary = (s_prev_cyc_ms - t_cyc > FT8M_SLOT_MS / 2);
   }
   s_prev_cyc_ms = t_cyc;
 
@@ -485,8 +583,8 @@ void FT8_Poll(void)
       ft8_start_capture();
       break;
     }
-    /* Drain pending sub-blocks (≤2 per poll fits the budget) */
-    while (s_sb_pending > 0U && (DWT->CYCCNT - t0) < budget_cyc) {
+    /* One sub-block per poll (0.8 ms); the ring holds four */
+    if (s_sb_pending > 0U) {
       ft8_stft_subblock(s_sb_ring[s_sb_rd]);
       s_sb_rd = (uint8_t)((s_sb_rd + 1U) % FT8M_SB_RING);
       s_sb_pending--;
@@ -501,12 +599,12 @@ void FT8_Poll(void)
 
   case FT8_ST_SEARCH:
     if (boundary) {           /* overran into the next slot — keep cadence */
-      dbg_ft8_aborts++;
-      ft8_start_capture();
+      s_num_dec = 0U;
+      ft8_overrun();
       break;
     }
-    /* One time_offset per slice ≈ 1 ms; full search = 30 slices */
-    while (s_search_cursor < 20 && (DWT->CYCCNT - t0) < budget_cyc) {
+    /* One time_offset per poll ≈ 1.4 ms; full search = 30 polls */
+    if (s_search_cursor < 20) {
       ftx_find_candidates_range(&s_wf, FT8M_MAX_CAND, s_cand, FT8M_MIN_SCORE,
                                 s_search_cursor, s_search_cursor + 1, &s_heap_size);
       s_search_cursor++;
@@ -519,25 +617,29 @@ void FT8_Poll(void)
       dbg_ft8_last_best  = s_last_best;
       s_cand_idx = 0;
       s_num_dec  = 0U;
+      s_bp_busy  = false;
       s_state    = FT8_ST_DECODE;
     }
     break;
 
   case FT8_ST_DECODE:
-    if (boundary) {
-      dbg_ft8_aborts++;
-      ft8_finalize_slot();    /* keep what we already decoded */
-      ft8_start_capture();
-      break;
-    }
+    if (boundary) { ft8_overrun(); break; }
     while (s_cand_idx < s_heap_size && (DWT->CYCCNT - t0) < budget_cyc) {
-      const ftx_candidate_t *c = &s_cand[s_cand_idx++];
+      const ftx_candidate_t *c = &s_cand[s_cand_idx];
+      if (!s_bp_busy) {
+        ftx_decode_begin(&s_wf, c, &s_bp);
+        s_bp_busy = true;
+        continue;
+      }
+      if (!bp_decode_step(&s_bp, FT8M_LDPC_ITERS)) continue;
       ftx_message_t msg;
       ftx_decode_status_t st;
-      if (ftx_decode_candidate(&s_wf, c, FT8M_LDPC_ITERS, &msg, &st)) {
+      if (ftx_decode_finish(&s_wf, &s_bp, &msg, &st)) {
         dbg_ft8_crc_pass++;          /* incl. duplicates from nearby candidates */
         ft8_store_decode(c, &msg);
       }
+      s_bp_busy = false;
+      s_cand_idx++;
     }
     if (s_cand_idx >= s_heap_size)
       ft8_finalize_slot();
@@ -567,7 +669,9 @@ void FT8_GetStatus(FT8_Status_t *st)
   st->cycle_ms     = (s_state == FT8_ST_IDLE) ? 0 : s_prev_cyc_ms;
   st->num_dec      = s_num_dec;
   st->slot_seq     = s_slot_seq;
-  st->dt_offset_ms = s_dt_offset_ms;
+  st->slot_odd     = s_fin_odd;
+  st->scanning     = (s_scan_ms != 0);
+  st->dt_offset_ms = ft8_wrap(s_dt_offset_ms + s_scan_ms, FT8M_SLOT_MS);
   st->num_blocks   = (uint8_t)s_wf.num_blocks;
   st->num_cand     = s_last_ncand;
   st->best_score   = s_last_best;
@@ -585,9 +689,17 @@ void FT8_SetStripUI(bool on)
   s_strip_ui = on;
 }
 
+int32_t FT8_GetSlot(bool *odd)
+{
+  ft8_check_clock_set();
+  int32_t t = ft8_minute_ms(s_dt_offset_ms);
+  if (odd != NULL) *odd = ((t / FT8M_SLOT_MS) & 1) != 0;
+  return t % FT8M_SLOT_MS;
+}
+
 int32_t FT8_GetCycleMs(void)
 {
-  return ft8_cycle_ms();
+  return FT8_GetSlot(NULL);
 }
 
 /* ══════════════════════════════════════════════════════════════════════════
@@ -617,6 +729,7 @@ bool g_ft8_tx_tone = false;
 static uint8_t  s_tx_tones[FT8M_TX_NN];
 static bool     s_tx_msg_ok;
 static int32_t  s_tx_n;                   /* samples since slot start        */
+static int32_t  s_tx_first;               /* first signal sample sent (>0 = late start) */
 static uint32_t s_tx_phase;               /* Q32 phase accumulator           */
 static float    s_tx_pulse[FT8M_TX_PULSE_LEN + 1];
 static bool     s_tx_pulse_ready;
@@ -652,8 +765,12 @@ void FT8_TxStart(int32_t cycle_ms_now)
   if (!s_tx_msg_ok) return;
   if (cycle_ms_now < 0) cycle_ms_now = 0;
   s_tx_n     = cycle_ms_now * 48;   /* tone begins at the +0.5 s grid point  */
+  s_tx_first = s_tx_n - FT8M_TX_START_MS * 48;
+  if (s_tx_first < 0) s_tx_first = 0;
   s_tx_phase = 0U;
   g_ft8_tx_tone = true;
+  /* Between our own transmissions only the known phase leaves a whole slot free */
+  s_scan_ms  = 0;
 }
 
 void FT8_TxStop(void)
@@ -693,8 +810,8 @@ float FT8_TxSample(void)
   float ph = (float)s_tx_phase * (6.28318530718f / 4294967296.0f);
 
   float a = 0.9f;   /* pre-gain amplitude; digi drive scales downstream      */
-  if (n_sig < FT8M_TX_RAMP)
-    a *= 0.5f * (1.0f - cosf(3.14159265f * (float)n_sig / (float)FT8M_TX_RAMP));
+  if (n_sig - s_tx_first < FT8M_TX_RAMP)   /* also when joining a slot late */
+    a *= 0.5f * (1.0f - cosf(3.14159265f * (float)(n_sig - s_tx_first) / (float)FT8M_TX_RAMP));
   else if (n_sig > total - FT8M_TX_RAMP)
     a *= 0.5f * (1.0f - cosf(3.14159265f * (float)(total - n_sig) / (float)FT8M_TX_RAMP));
 

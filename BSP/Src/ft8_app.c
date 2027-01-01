@@ -24,7 +24,6 @@
 #include "sdr_ui.h"
 #include "encoder.h"
 #include "input_scan.h"
-#include "rtc_clock.h"
 #include "gps_nmea.h"
 #include "runtime_diag.h"
 #include "pa_protect.h"
@@ -57,12 +56,7 @@
 
 /* ── Decode history — persists across app sessions (static) ─────────────── */
 #define APP_HIST 40U
-typedef struct {
-  FT8_Decode_t d;
-  uint8_t hh, mm, ss;   /* RTC time at slot finalise */
-} ft8_hist_t;
-
-static ft8_hist_t s_hist[APP_HIST];
+static FT8_Decode_t s_hist[APP_HIST];
 static uint16_t   s_hist_len;   /* entries stored, saturates at APP_HIST    */
 static uint16_t   s_hist_wr;    /* ring write index                         */
 static uint32_t   s_total_dec;  /* lifetime decode counter (footer)         */
@@ -79,26 +73,38 @@ static char       s_edit[EDIT_LEN + 1U];  /* positions 0-10 call, 11-14 grid */
 static uint8_t    s_cursor;
 static bool       s_beacon_arm;
 static bool       s_tx_active;
-static bool       s_tx_parity;            /* true = TX on the next boundary  */
+static bool       s_cq_odd;               /* slot parity the CQ goes out in  */
+static bool       s_slot_used;            /* this slot's transmission is done */
 static char       s_cq_msg[32];           /* packed again before each CQ TX  */
-static char       s_notice[28];
+static char       s_notice[40];
 static uint32_t   s_notice_until;
 
-/* List selection (encoder): offset from the newest entry, 0 = newest */
+/* A transmission may still join its slot this late: the decode of the slot
+ * before can run over the boundary, and 0.5 s of 12.64 s lost still decodes. */
+#define APP_TX_LATE_MS 1000
+
+/* List selection (encoder): offset from the newest entry, 0 = newest.  The list
+ * scrolls through the whole history; s_view_off is the entry on its last row.
+ * While the operator is choosing, new lines do not move the selection. */
+#define APP_SEL_HOLD_MS 30000U
 static uint16_t   s_sel_off;
+static uint16_t   s_view_off;
+static uint32_t   s_sel_ms;
+static bool       s_sel_hold;
 
 /* ── QSO auto-sequencer (Phase 3) ─────────────────────────────────────────
  * Reactive machine keyed on the peer's last message to us:
  *   grid → send report · report → send R-report · R-report → send RR73 ·
- *   RRR/RR73 → send 73 · 73 → complete.  Each response transmits on the
- *   next slot boundary (opposite parity to the peer by construction, since
- *   we react to a decode from the slot that just finalised).  The current
- *   message is repeated while the peer stays silent, QSO_MAX_RETRY RX slots
- *   → timeout.  A decode addressed to us while the CQ beacon is armed
- *   starts a QSO automatically. */
+ *   RRR/RR73 → send 73 · 73 → complete.  Each response goes out in a slot of
+ *   the parity the peer does not use (taken from the decode being answered:
+ *   the line picked from the list can be any number of slots old).  The current
+ *   message is repeated while the peer stays silent in its own slots,
+ *   QSO_MAX_RETRY of them → timeout.  A decode addressed to us while the CQ
+ *   beacon is armed starts a QSO automatically. */
 #define QSO_MAX_RETRY 4U
 static bool    s_qso_active;
-static bool    s_qso_tx_due;         /* transmit s_qso_msg at next boundary */
+static bool    s_qso_tx_due;         /* transmit s_qso_msg in our next slot */
+static bool    s_qso_tx_odd;         /* parity of our slots                 */
 static bool    s_qso_done_after_tx;  /* current message is the QSO closer   */
 static uint8_t s_qso_retries;
 static int8_t  s_qso_rpt;            /* their signal SNR as measured by us  */
@@ -198,6 +204,13 @@ static void app_notice(const char *text)
   s_notice_until = HAL_GetTick() + 2500U;
 }
 
+/* History entry at "offset from newest" (0 = latest); NULL when empty */
+static const FT8_Decode_t *app_hist_at(uint16_t off)
+{
+  if (s_hist_len == 0U || off >= s_hist_len) return NULL;
+  return &s_hist[(uint16_t)((s_hist_wr + APP_HIST - 1U - off) % APP_HIST)];
+}
+
 /* Redraw the whole list (newest at the bottom) under a fixed column-header
  * row.  Pumps the audio ring between rows so a full redraw never stalls the
  * DSP pipeline. */
@@ -212,7 +225,13 @@ static void app_draw_list(void)
   CSDR_ProcessAudioPending();
 
   uint16_t n = (s_hist_len < APP_DATA_ROWS) ? s_hist_len : APP_DATA_ROWS;
-  if (s_sel_off >= n) s_sel_off = (n > 0U) ? (uint16_t)(n - 1U) : 0U;
+  if (s_sel_off >= s_hist_len)
+    s_sel_off = (s_hist_len > 0U) ? (uint16_t)(s_hist_len - 1U) : 0U;
+  /* Scroll just enough to keep the selected line in view */
+  if (s_view_off > s_sel_off) s_view_off = s_sel_off;
+  if (s_sel_off >= (uint16_t)(s_view_off + APP_DATA_ROWS))
+    s_view_off = (uint16_t)(s_sel_off - APP_DATA_ROWS + 1U);
+  if (s_view_off > (uint16_t)(s_hist_len - n)) s_view_off = (uint16_t)(s_hist_len - n);
   for (uint16_t r = 0U; r < APP_DATA_ROWS; r++) {
     char     line[64] = "";
     uint16_t fg = APP_TXT;
@@ -220,16 +239,16 @@ static void app_draw_list(void)
     /* bottom-align: row (APP_DATA_ROWS-n) .. APP_DATA_ROWS-1 hold the n entries */
     if (r >= (uint16_t)(APP_DATA_ROWS - n)) {
       uint16_t k   = (uint16_t)(r - (APP_DATA_ROWS - n));       /* 0..n-1   */
-      uint16_t idx = (uint16_t)((s_hist_wr + APP_HIST - n + k) % APP_HIST);
-      const ft8_hist_t *h = &s_hist[idx];
+      uint16_t off = (uint16_t)(s_view_off + n - 1U - k);       /* 0 = newest */
+      const FT8_Decode_t *h = app_hist_at(off);
       snprintf(line, sizeof(line), "%02u%02u%02u %+03d %4u %s",
                (unsigned)h->hh, (unsigned)h->mm, (unsigned)h->ss,
-               (int)h->d.snr_db,
-               (unsigned)h->d.freq_hz, h->d.text);
-      if (strncmp(h->d.text, "CQ ", 3U) == 0) fg = APP_CQ;
+               (int)h->snr_db,
+               (unsigned)h->freq_hz, h->text);
+      if (strncmp(h->text, "CQ ", 3U) == 0) fg = APP_CQ;
       /* selection bar: inverse video (bright cyan bg, black text) so it
        * stands out against the black list background */
-      if (n > 0U && (uint16_t)(APP_DATA_ROWS - 1U - r) == s_sel_off) {
+      if (off == s_sel_off) {
         bg = APP_HDR_FG;    /* bright cyan */
         fg = 0x0000U;
       }
@@ -239,26 +258,25 @@ static void app_draw_list(void)
   }
 }
 
-/* History entry at "offset from newest" (0 = latest); NULL when empty */
-static const ft8_hist_t *app_hist_at(uint16_t off)
-{
-  if (s_hist_len == 0U || off >= s_hist_len) return NULL;
-  return &s_hist[(uint16_t)((s_hist_wr + APP_HIST - 1U - off) % APP_HIST)];
-}
-
 static void app_hist_append(const FT8_Status_t *st)
 {
-  uint8_t hh, mm, ss;
-  RTC_Clock_GetTime(&hh, &mm, &ss);
+  uint16_t added = 0U;
   for (uint8_t i = 0U; i < st->num_dec; i++) {
     const FT8_Decode_t *d = FT8_GetDecode(i);
     if (d == NULL) break;
-    ft8_hist_t *h = &s_hist[s_hist_wr];
-    h->d  = *d;
-    h->hh = hh; h->mm = mm; h->ss = ss;
+    s_hist[s_hist_wr] = *d;
     s_hist_wr = (uint16_t)((s_hist_wr + 1U) % APP_HIST);
     if (s_hist_len < APP_HIST) s_hist_len++;
     s_total_dec++;
+    added++;
+  }
+  if (s_sel_hold && (HAL_GetTick() - s_sel_ms) < APP_SEL_HOLD_MS) {
+    s_sel_off  = (uint16_t)(s_sel_off + added);    /* same line; the draw clamps */
+    s_view_off = (uint16_t)(s_view_off + added);
+  } else {
+    s_sel_hold = false;                            /* follow the newest entry */
+    s_sel_off  = 0U;
+    s_view_off = 0U;
   }
 }
 
@@ -295,6 +313,7 @@ static bool app_qso_respond(const char *x)
   int rpt = s_qso_rpt;
   if (rpt < -30) rpt = -30;
   if (rpt >  30) rpt =  30;
+  s_qso_done_after_tx = false;
 
   if (x[0] == 'R' && (x[1] == '-' || x[1] == '+')) {
     snprintf(s_qso_msg, sizeof(s_qso_msg), "%s %s RR73", s_qso_peer, g_sdr.ft8_call);
@@ -328,6 +347,7 @@ static void app_qso_start(const FT8_Decode_t *d)
   s_qso_done_after_tx = false;
   s_qso_retries       = 0U;
   s_qso_rpt           = d->snr_db;
+  s_qso_tx_odd        = !d->slot_odd;
   s_beacon_arm        = false;   /* the sequencer owns TX from here */
 
   bool tx_due;
@@ -372,11 +392,15 @@ static void app_qso_on_slot(const FT8_Status_t *st)
       if (strcmp(tok[0], g_sdr.ft8_call) != 0) continue;
       if (strcmp(tok[1], s_qso_peer) != 0) continue;
       s_qso_rpt     = d->snr_db;
+      s_qso_tx_odd  = !d->slot_odd;
       s_qso_retries = 0U;
       if (app_qso_respond(tok[2])) s_qso_tx_due = true;
       return;
     }
-    /* peer silent this RX slot — repeat, then give up */
+    /* Only the peer's own slots count as silence, and only once it has had
+     * something from us to answer. */
+    if (st->slot_odd == s_qso_tx_odd || s_qso_tx_due) return;
+    /* peer silent in its slot — repeat, then give up */
     if (++s_qso_retries > QSO_MAX_RETRY) {
       s_qso_active = false;
       s_qso_tx_due = false;
@@ -466,20 +490,85 @@ static void app_beacon_toggle(void)
     app_notice("BAD CALL/GRID - CHECK F1");
     return;
   }
+  bool odd;
+  (void)FT8_GetSlot(&odd);
+  s_cq_odd     = !odd;   /* from the next slot on, every other one */
   s_beacon_arm = true;
-  s_tx_parity  = true;   /* transmit on the next slot boundary */
 }
 
-static void app_tx_end(void)
+/* complete: the whole message went out.  A QSO message that was cut short stays
+ * due and goes out again in our next slot. */
+static void app_tx_end(bool complete)
 {
   FT8_TxStop();
   CSDR_RequestTX(false);
   s_tx_active = false;
-  if (s_qso_active && s_qso_done_after_tx) {   /* RR73 / 73 fully sent */
+  if (!s_qso_active) return;
+  if (!complete) {
+    s_qso_tx_due = true;
+    if (++s_qso_retries > QSO_MAX_RETRY) {     /* cut short every time */
+      s_qso_active = false;
+      s_qso_tx_due = false;
+      app_notice("QSO TIMEOUT");
+    }
+  } else if (s_qso_done_after_tx) {            /* RR73 / 73 fully sent */
     s_qso_active        = false;
     s_qso_done_after_tx = false;
     app_notice("QSO COMPLETE");
   }
+}
+
+/* Start the transmission this slot is meant for, if any: QSO sequencer first,
+ * else the CQ beacon.  True when the header needs a redraw. */
+static bool app_tx_schedule(const FT8_Status_t *st)
+{
+  bool    odd;
+  int32_t cyc = FT8_GetSlot(&odd);
+  if (s_slot_used || cyc >= APP_TX_LATE_MS) return false;
+  /* The slot before is still being decoded (it may hold the answer): the engine
+   * closes it on its next poll.  Transmitting now would throw it away. */
+  if (!st->scanning && (st->state == FT8_STATE_SEARCH || st->state == FT8_STATE_DECODE))
+    return false;
+
+  const char *msg = NULL;
+  if (s_qso_active) {
+    if (s_qso_tx_due && odd == s_qso_tx_odd) msg = s_qso_msg;
+  } else if (s_beacon_arm && odd == s_cq_odd) {
+    msg = s_cq_msg;
+  }
+  if (msg == NULL) return false;
+  s_slot_used = true;
+
+  /* packed again each time: a QSO may have overwritten the tone buffer */
+  if (!FT8_TxSetMessage(msg)) {        /* unpackable peer (nonstd call) */
+    s_qso_active = false;
+    s_beacon_arm = false;
+    app_notice("CANT ENCODE MSG");
+    return true;
+  }
+  if (!PA_Protect_IsTxAllowed()) {
+    app_notice("TX HELD: PA PROTECTION");
+    if (s_qso_active && ++s_qso_retries > QSO_MAX_RETRY) {
+      s_qso_active = false;
+      s_qso_tx_due = false;
+      app_notice("QSO TIMEOUT");
+    }
+    return true;
+  }
+  FT8_TxStart(FT8_GetCycleMs());
+  CSDR_RequestTX(true);
+  if (!g_sdr.tx_mode) {                /* refused: band lock, INA226, NTC ... */
+    const char *why = SDR_UI_GetMessage();
+    FT8_TxStop();
+    s_beacon_arm = false;
+    s_qso_active = false;
+    s_qso_tx_due = false;
+    app_notice((why != NULL) ? why : "TX REFUSED");
+    return true;
+  }
+  s_tx_active  = true;
+  s_qso_tx_due = false;
+  return true;
 }
 
 /* ── Main app loop ───────────────────────────────────────────────────────── */
@@ -503,6 +592,10 @@ void FT8_App_Run(void)
   s_view       = APP_VIEW_LIST;
   s_beacon_arm = false;
   s_tx_active  = false;
+  s_slot_used  = false;
+  s_sel_hold   = false;
+  s_sel_off    = 0U;
+  s_view_off   = 0U;
   s_notice[0]  = '\0';
 
   FT8_Status_t st;
@@ -523,8 +616,10 @@ void FT8_App_Run(void)
      * and the T/R sequencing that CSDR_Loop would otherwise be running */
     CSDR_ProcessAudioPending();
     FT8_Poll();
+    CSDR_ProcessAudioPending();
     GPS_NMEA_Poll();          /* giữ RTC sync khi GPS cắm — FT8 cần giờ đúng */
     CSDR_PollTxSequencing();
+    CSDR_RfAgcPoll();         /* strong neighbours still overload the ADC here */
     Flash_SaveTick(&g_flash); /* finish a save armed before the app opened */
     PA_OC_HandleFaultInLoop();
     uint32_t now = HAL_GetTick();
@@ -541,37 +636,33 @@ void FT8_App_Run(void)
      * và ký tự callsign nhảy loạn khi quay nhanh. */
     int32_t enc_delta = Encoder_GetSteps(&g_encoder);
 
-    /* ── TX slot scheduling: QSO sequencer first, else CQ beacon ── */
-    int32_t cyc = FT8_GetCycleMs();
-    bool slot_boundary = (cyc < prev_cyc);
-    prev_cyc = cyc;
-    if (s_tx_active) {
-      if (FT8_TxDone() || !PA_Protect_IsTxAllowed()) {
-        app_tx_end();
-        app_draw_header(&st);
-      }
-    } else if (slot_boundary && s_view == APP_VIEW_LIST) {
-      bool want_tx = false;
-      if (s_qso_active && s_qso_tx_due) {
-        if (FT8_TxSetMessage(s_qso_msg)) {
-          want_tx      = true;
-          s_qso_tx_due = false;
-        } else {
-          s_qso_active = false;      /* unpackable peer (nonstd call) */
-          app_notice("CANT ENCODE MSG");
-        }
-      } else if (!s_qso_active && s_beacon_arm) {
-        /* re-pack each time: a QSO may have overwritten the tone buffer */
-        if (s_tx_parity && FT8_TxSetMessage(s_cq_msg)) want_tx = true;
-        s_tx_parity = !s_tx_parity;
-      }
-      if (want_tx && PA_Protect_IsTxAllowed()) {
-        FT8_TxStart(FT8_GetCycleMs());
-        CSDR_RequestTX(true);
-        s_tx_active = true;
-        app_draw_header(&st);
-      }
+    /* ── A slot just finalised: history + QSO progress, before the scheduler
+     * below decides about the slot that is starting ── */
+    FT8_GetStatus(&st);
+    bool new_slot = (st.slot_seq != last_seq);
+    if (new_slot) {
+      last_seq = st.slot_seq;
+      app_qso_on_slot(&st);                 /* advance/auto-start the QSO */
+      app_hist_append(&st);
     }
+
+    /* ── TX ── */
+    int32_t cyc = FT8_GetCycleMs();
+    if (prev_cyc - cyc > 7500) s_slot_used = false;   /* next slot */
+    prev_cyc = cyc;
+    bool redraw_hdr = false;
+    if (s_tx_active) {
+      bool done = FT8_TxDone();
+      /* tx_mode off = ended from outside (overcurrent, lost INA226, ...) */
+      if (done || !g_sdr.tx_mode || !PA_Protect_IsTxAllowed()) {
+        app_tx_end(done);
+        redraw_hdr = true;
+      }
+    } else if (s_view == APP_VIEW_LIST) {
+      redraw_hdr = app_tx_schedule(&st);
+    }
+    if (redraw_hdr) app_draw_header(&st);
+    if (new_slot && s_view == APP_VIEW_LIST) app_draw_list();
 
     /* ── Keys ── */
     if (s_view == APP_VIEW_LIST) {
@@ -582,7 +673,7 @@ void FT8_App_Run(void)
       }
       if (Key_Press(&k_f2)) {
         if (s_qso_active) {            /* F2 = abort a running QSO */
-          if (s_tx_active) app_tx_end();
+          if (s_tx_active) app_tx_end(false);
           s_qso_active = false;
           s_qso_tx_due = false;
           app_notice("QSO ABORT");
@@ -593,20 +684,19 @@ void FT8_App_Run(void)
       }
       /* Encoder: move the selection bar; ENC push = reply to that line */
       if (enc_delta != 0) {
-        uint16_t n = (s_hist_len < APP_DATA_ROWS) ? s_hist_len : APP_DATA_ROWS;
-        if (n > 0U) {
-          int32_t sel = (int32_t)s_sel_off + ((enc_delta > 0) ? 1 : -1);
-          if (sel < 0) sel = 0;
-          if (sel > (int32_t)(n - 1U)) sel = (int32_t)(n - 1U);
-          if ((uint16_t)sel != s_sel_off) {
-            s_sel_off = (uint16_t)sel;
-            app_draw_list();
-          }
+        s_sel_ms   = HAL_GetTick();
+        s_sel_hold = true;
+        int32_t sel = (int32_t)s_sel_off + enc_delta;
+        if (sel > (int32_t)s_hist_len - 1) sel = (int32_t)s_hist_len - 1;
+        if (sel < 0) sel = 0;
+        if ((uint16_t)sel != s_sel_off) {
+          s_sel_off = (uint16_t)sel;
+          app_draw_list();
         }
       }
       if (Key_Press(&k_enc) && !s_qso_active && !s_tx_active) {
-        const ft8_hist_t *h = app_hist_at(s_sel_off);
-        if (h != NULL) app_qso_start(&h->d);
+        const FT8_Decode_t *h = app_hist_at(s_sel_off);
+        if (h != NULL) app_qso_start(h);
         app_draw_header(&st);
       }
     } else { /* APP_VIEW_EDIT */
@@ -636,27 +726,19 @@ void FT8_App_Run(void)
       }
     }
 
-    /* ── Display + QSO progress ── */
-    FT8_GetStatus(&st);
-    if (st.slot_seq != last_seq) {          /* a slot just finalised */
-      last_seq = st.slot_seq;
-      app_qso_on_slot(&st);                 /* advance/auto-start the QSO */
-      app_hist_append(&st);
-      if (s_view == APP_VIEW_LIST) {
-        s_sel_off = 0U;                     /* follow the newest entry */
-        app_draw_list();
-      }
-    }
+    /* ── Display ── */
     now = HAL_GetTick();
     if ((now - t_hdr) >= 250U) {
       t_hdr = now;
+      FT8_GetStatus(&st);
       app_draw_header(&st);
+      CSDR_ProcessAudioPending();
       app_draw_footer(&st);   /* live diagnostics (blk counts up in capture) */
     }
   }
 
   /* Never leave the PA keyed */
-  if (s_tx_active) app_tx_end();
+  if (s_tx_active) app_tx_end(false);
   s_beacon_arm = false;
   s_qso_active = false;
   s_qso_tx_due = false;
