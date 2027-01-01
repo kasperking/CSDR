@@ -87,6 +87,8 @@ extern "C" {
 #define MENU_IDX_BW          6U   /* RX → BW          */
 #define MENU_IDX_SETTIME    61U   /* System → Clock → Set Time (live) */
 #define MENU_IDX_RFPOWER    28U   /* TX → RF Power   */
+#define MENU_IDX_MICGAIN    23U   /* TX → Mic Gain   */
+#define MENU_IDX_DIGIDRIVE  24U   /* TX → Digi Drive */
 #define MENU_IDX_TXLOW      32U   /* TX → TX Low     */
 #define MENU_IDX_TXHIGH     33U   /* TX → TX High    */
 #define MENU_IDX_CW_GROUP    4U   /* CW root group   */
@@ -158,6 +160,17 @@ void Menu_Render(Menu_Handle_t *m);
 /** Repaint live read-only rows (About → MCU Temp) when their text changed.
  *  Cheap when nothing changed; call from the display tick while open. */
 void Menu_LiveRefresh(Menu_Handle_t *m);
+
+/* Access from the PC, main loop only (usb_flash_proto.c, FP_CMD_MENU_*).
+ * Load: live radio state -> item values, before Value or Info.
+ * Info: type, parent, rank on screen, string count (u8 each), min, max, step
+ *       (i32 LE), then label, suffix and the strings, NUL-terminated; 0 = none.
+ * Set:  false = menu open, item without a value, or value out of range.  The
+ *       radio may also refuse it silently: read the value back. */
+void     Menu_RemoteLoad(Menu_Handle_t *m);
+int32_t  Menu_RemoteValue(const Menu_Handle_t *m, uint8_t slot);
+uint16_t Menu_RemoteInfo(const Menu_Handle_t *m, uint8_t slot, uint8_t *out, uint16_t max);
+bool     Menu_RemoteSet(Menu_Handle_t *m, uint8_t slot, int32_t v);
 
 static inline bool Menu_IsOpen(const Menu_Handle_t *m) { return m->open; }
 

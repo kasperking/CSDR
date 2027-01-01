@@ -1,6 +1,7 @@
 /**
  * @file  usb_flash_proto.h
- * @brief NOR flash binary protocol multiplexed on the CAT CDC channel.
+ * @brief Binary protocol multiplexed on the CAT CDC channel: NOR flash access,
+ *        radio state and menu for the PC tool (tools/csdr_control).
  *
  *  Any USB packet whose first byte is 0xFF is routed here instead of the
  *  CAT parser.  0xFF is never a valid ASCII CAT character so flrig/Hamlib
@@ -29,9 +30,18 @@
  *  │  0x05 BLOCK64_ERASE addr 0x00 0x00  → 0xFF 0x00 0x00 0x00  (64 KB)  │
  *  │  0x06 READ_SR1    0x00 0x00 0x00 0x00 0x00 → 0xFF 0x00 0x00 0x01 sr  │
  *  │  0x07 WRITE_SR1   0x00 0x00 0x00 0x00 0x01 new_sr → 0xFF 0x00 0x00 0x00│
+ *  │  PC tool (values little-endian; ADDR = menu slot; none touch flash)  │
+ *  │  0x10 HELLO       → proto, menu slots, state size (u8), then         │
+ *  │                     version and build date, NUL-terminated           │
+ *  │  0x11 STATE       → CSDR_RemoteState_t                               │
+ *  │  0x12 MENU_INFO   slot → see Menu_RemoteInfo (menu.h)                │
+ *  │  0x13 MENU_VALUES first slot, dlen = count 1..60 → i32[count]        │
+ *  │  0x14 MENU_SET    slot, dlen 4, i32 → i32 value now in the radio     │
  *  ├──────────────────────────────────────────────────────────────────────┤
  *  │ STATUS CODES                                                         │
  *  │  0x00 OK  0x01 ERR_FLASH  0x02 ERR_ADDR  0x03 ERR_LEN  0x04 ERR_CMD │
+ *  │  0x05 ERR_BUSY (not now)  0x06 ERR_VALUE (not accepted)             │
+ *  │  Firmware before v1.19 answers ERR_CMD to 0x10: no PC tool commands │
  *  ├──────────────────────────────────────────────────────────────────────┤
  *  │ CONSTRAINTS                                                          │
  *  │  • Max data per READ or WRITE = 256 bytes (one flash page)           │
@@ -61,6 +71,12 @@ extern "C" {
 #define FP_CMD_BLOCK64_ERASE    0x05U
 #define FP_CMD_READ_SR1         0x06U   /* Read STATUS1 register (1-byte response) */
 #define FP_CMD_WRITE_SR1        0x07U   /* Write STATUS1 — 1-byte payload (new SR value) */
+#define FP_CMD_HELLO            0x10U   /* first of the PC tool commands */
+#define FP_CMD_STATE            0x11U
+#define FP_CMD_MENU_INFO        0x12U
+#define FP_CMD_MENU_VALUES      0x13U
+#define FP_CMD_MENU_SET         0x14U
+#define FP_TOOL_PROTO           1U      /* HELLO byte 0 */
 
 /* ── Status codes ───────────────────────────────────────────────────────── */
 #define FP_STATUS_OK            0x00U
@@ -68,6 +84,8 @@ extern "C" {
 #define FP_STATUS_ERR_ADDR      0x02U
 #define FP_STATUS_ERR_LEN       0x03U
 #define FP_STATUS_ERR_CMD       0x04U
+#define FP_STATUS_ERR_BUSY      0x05U
+#define FP_STATUS_ERR_VALUE     0x06U
 
 /* ── Payload limits ─────────────────────────────────────────────────────── */
 #define FP_MAX_DATA_LEN         256U   /* one flash page — read & write     */
@@ -96,7 +114,7 @@ bool FlashProto_IsActive(void);
 /* ── Diagnostics ────────────────────────────────────────────────────────── */
 extern volatile uint32_t dbg_fp_rx_frames;   /*!< complete frames received          */
 extern volatile uint32_t dbg_fp_tx_frames;   /*!< responses successfully sent        */
-extern volatile uint32_t dbg_fp_tx_drop;     /*!< responses dropped (CDC busy >50ms) */
+extern volatile uint32_t dbg_fp_tx_drop;     /*!< responses dropped (CDC busy >1 s) */
 extern volatile uint32_t dbg_fp_err_frames;  /*!< frames that returned error         */
 extern volatile uint32_t dbg_fp_last_cmd;    /*!< last CMD byte executed             */
 extern volatile uint32_t dbg_fp_last_status; /*!< last STATUS returned               */

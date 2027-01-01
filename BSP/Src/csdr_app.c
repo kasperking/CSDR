@@ -456,6 +456,7 @@ static void csdr_update_spectrum(void);
 static void csdr_update_waterfall(void);
 static void csdr_refresh_display(void);
 static void menu_apply_cb(void);
+static void csdr_menu_load(void);
 /* ATT value the menu was loaded with.  The RF AGC moves g_sdr.att_db while the
  * menu is open, so only a difference from this value is a user edit. */
 static uint8_t s_menu_att_ref = 0U;
@@ -1065,6 +1066,7 @@ void CSDR_Init(void)
 
   /* Menu */
   Menu_Init(&g_menu);
+  Menu_SetReloadCb(csdr_menu_load);   /* the PC may ask before the menu is first opened */
 
   /* Start SAI DMA (provides BCLK/LRCK to WM8731) */
   HAL_TIM_Encoder_Start(&htim4, TIM_CHANNEL_ALL);
@@ -2503,6 +2505,58 @@ void CSDR_CDC_Receive(uint8_t *buf, uint32_t len)
   } else if (g_sdr.usb_mode != 0U) {   /* Off: an old TX; must not wait for On */
       CAT_Receive(&g_cat, buf, (uint16_t)len);
   }
+}
+
+/* FP_CMD_STATE: memory reads only, no bus access. */
+void CSDR_GetRemoteState(CSDR_RemoteState_t *s)
+{
+  float db = cat_get_signal();
+  if (!(db > -200.0f)) db = -200.0f;    /* also NaN */
+  if (db > 100.0f)     db = 100.0f;
+  RuntimeDiag_Snapshot_t d;
+  RuntimeDiag_GetSnapshot(&d);
+
+  s->freq_hz       = g_sdr.freq_hz;
+  s->other_freq_hz = g_sdr.vfo_b.freq_hz;
+  s->rx_lo_hz      = (uint32_t)((int32_t)g_sdr.freq_hz - g_sdr.marker_offset_hz) + CSDR_RxLoOffset();
+  s->bw_hz         = g_sdr.bw_hz;
+  s->sl_hz         = g_sdr.sl_hz;
+  s->fwd_mw        = g_analog.fwd_power_mw;
+  s->marker_hz     = g_sdr.marker_offset_hz;
+  s->rit_hz        = g_sdr.rit_hz;
+  s->if_shift_hz   = g_sdr.if_shift_hz;
+  s->signal_dbm10  = (int16_t)(db * 10.0f);
+  s->cw_pitch_hz   = g_sdr.cw_pitch_hz;
+  s->swr_x100      = PA_Protect_GetSwrX100();
+  s->supply_mv     = g_analog.voltage_mv;
+  s->pa_temp_c10   = g_analog.ntc_fault ? INT16_MIN : g_analog.temp_c;
+  s->mcu_temp_c    = g_analog.mcu_temp_valid ? g_analog.mcu_temp_c : INT16_MIN;
+  s->flags = (uint16_t)((g_sdr.tx_mode       ? CSDR_RS_TX      : 0U)
+                      | (g_sdr.tune_mode     ? CSDR_RS_TUNE    : 0U)
+                      | (g_cat.rit_on        ? CSDR_RS_RIT     : 0U)
+                      | (g_cat.split_on      ? CSDR_RS_SPLIT   : 0U)
+                      | (g_sdr.usb_iq_stream ? CSDR_RS_IQ      : 0U)
+                      | (g_sdr.marker_track  ? CSDR_RS_TRACK   : 0U)
+                      | (g_sdr.cw_reverse    ? CSDR_RS_CW_REV  : 0U)
+                      | (Menu_IsOpen(&g_menu) ? CSDR_RS_MENU   : 0U)
+                      | (g_rfagc.overload    ? CSDR_RS_OVL     : 0U)
+                      | (g_sdr.usb_mode == 0U ? CSDR_RS_USB_OFF : 0U));
+  s->mode       = (uint8_t)g_sdr.mode;
+  s->band_idx   = g_sdr.band_idx;
+  s->active_vfo = g_sdr.active_vfo;
+  s->att_x2     = g_att.current_atten_x2;
+  s->tx_power   = g_sdr.tx_power;
+  s->alc_pct    = cat_get_alc_meter_pct();
+  s->cpu_pct    = d.cpu_load_percent;
+}
+
+/* While transmitting only the drive settings may change, as the operator needs
+ * them then; everything else waits for RX. */
+bool CSDR_RemoteMenuSetOk(uint8_t slot)
+{
+  if (Menu_IsOpen(&g_menu) || HW_Fault_IsCritical()) return false;
+  return !CSDR_TxHwActive() || slot == MENU_IDX_RFPOWER || slot == MENU_IDX_MICGAIN
+      || slot == MENU_IDX_DIGIDRIVE;
 }
 
 /* Called from CDC_Close (USB disconnect) to flush stale parser state so the

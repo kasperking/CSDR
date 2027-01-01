@@ -545,6 +545,18 @@ static void menu_apply(void)
   menu_refresh_values();
 }
 
+/* Values that do not come through the reload callback. */
+static void menu_load_direct(void)
+{
+  s_clk_ofs   = 0;
+  clock_load();
+  _bl_val     = (int32_t)CSDR_GetBacklight();
+  _utcofs_val = GPS_NMEA_GetUtcOffset();
+  menu_load_atu();
+  _fan_val    = Fan_IsEnabled() ? 1 : 0;
+  _spk_val    = CSDR_IsSpeakerAuto() ? 1 : 0;
+}
+
 /* ════ Navigation ════ */
 void Menu_Toggle(Menu_Handle_t *m)
 {
@@ -553,13 +565,7 @@ void Menu_Toggle(Menu_Handle_t *m)
   m->current_group = -1;
   m->prev_group    = -1;
   if (m->open) {
-    s_clk_ofs   = 0;
-    clock_load();
-    _bl_val     = (int32_t)CSDR_GetBacklight();
-    _utcofs_val = GPS_NMEA_GetUtcOffset();
-    menu_load_atu();
-    _fan_val     = Fan_IsEnabled() ? 1 : 0;
-    _spk_val     = CSDR_IsSpeakerAuto() ? 1 : 0;
+    menu_load_direct();
     m->time_field = 0U;
   }
   Menu_BuildView(m);
@@ -707,6 +713,79 @@ static bool mcut_text_update(void)
   else                         snprintf(t, sizeof(t), "--");
   if (strcmp(t, s_mcut_txt) == 0) return false;
   memcpy(s_mcut_txt, t, sizeof(t));
+  return true;
+}
+
+/* ════ Access from the PC (usb_flash_proto.c) ════
+ * Same values, limits and apply path as the knob.  Main loop only. */
+void Menu_RemoteLoad(Menu_Handle_t *m)
+{
+  menu_refresh_values();
+  /* Open: these follow the screen (Menu_LiveRefresh compares the clock and the
+   * temperature with what is drawn) and an edit of the clock may be going on. */
+  if (m->open) return;
+  menu_load_direct();
+  (void)mcut_text_update();
+}
+
+int32_t Menu_RemoteValue(const Menu_Handle_t *m, uint8_t slot)
+{
+  if (slot >= m->item_count || m->items[slot].value_ptr == NULL) return 0;
+  return *m->items[slot].value_ptr;
+}
+
+static bool remote_put(uint8_t *out, uint16_t max, uint16_t *n, const char *s)
+{
+  size_t len = (s != NULL) ? strlen(s) : 0U;
+  if (*n + len + 1U > max) return false;
+  if (len > 0U) memcpy(&out[*n], s, len);
+  out[*n + len] = 0U;
+  *n = (uint16_t)(*n + len + 1U);
+  return true;
+}
+
+uint16_t Menu_RemoteInfo(const Menu_Handle_t *m, uint8_t slot, uint8_t *out, uint16_t max)
+{
+  if (slot >= m->item_count || max < 16U) return 0U;
+  const MenuItem_t *it = &m->items[slot];
+  if (it->label == NULL) return 0U;
+  uint8_t rank = 0xFFU;
+  for (uint8_t k = 0U; k < (uint8_t)sizeof(s_view_order); k++)
+    if (s_view_order[k] == slot) { rank = k; break; }
+  bool list = (it->type == MENU_TYPE_ENUM || it->type == MENU_TYPE_BOOL || it->type == MENU_TYPE_INFO);
+  uint8_t cnt = (list && it->enum_strs != NULL) ? it->enum_count : 0U;
+  const int32_t lim[3] = { it->min, it->max, it->step };
+  uint16_t n = 0U;
+  out[n++] = (uint8_t)it->type;
+  out[n++] = (uint8_t)it->parent;
+  out[n++] = rank;
+  out[n++] = cnt;
+  memcpy(&out[n], lim, sizeof(lim));
+  n = (uint16_t)(n + sizeof(lim));
+  if (!remote_put(out, max, &n, it->label) || !remote_put(out, max, &n, it->suffix)) return 0U;
+  for (uint8_t i = 0U; i < cnt; i++)
+    if (!remote_put(out, max, &n, it->enum_strs[i])) return 0U;
+  return n;
+}
+
+bool Menu_RemoteSet(Menu_Handle_t *m, uint8_t slot, int32_t v)
+{
+  if (m->open || slot >= m->item_count) return false;
+  MenuItem_t *it = &m->items[slot];
+  if (it->value_ptr == NULL) return false;      /* group, action, info */
+  Menu_RemoteLoad(m);                           /* also sets the limits for this mode */
+  int32_t lo = 0, hi = (int32_t)it->enum_count - 1;
+  if (it->type == MENU_TYPE_INT || it->type == MENU_TYPE_TIME) { lo = it->min; hi = it->max; }
+  if (v < lo || v > hi) return false;
+  if (it->type == MENU_TYPE_TIME) {
+    SDR_UI_SetClock((uint8_t)(v / 3600), (uint8_t)((v % 3600) / 60), (uint8_t)(v % 60));
+    clock_load();
+    return true;
+  }
+  if (*it->value_ptr == v) return true;
+  *it->value_ptr = v;
+  if (it->on_change) it->on_change();
+  menu_apply();
   return true;
 }
 

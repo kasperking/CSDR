@@ -331,6 +331,42 @@ void CSDR_SysTickCallback(void);
 void CSDR_CDC_Receive(uint8_t *buf, uint32_t len);
 void CSDR_CDC_ResetCAT(void);
 
+/* Radio state for the PC tool (FP_CMD_STATE), little-endian, no padding.
+ * Append new fields only: the tool reads the part it knows. */
+typedef struct __attribute__((packed)) {
+  uint32_t freq_hz;           /* active VFO (listening frequency without RIT)    */
+  uint32_t other_freq_hz;     /* the other VFO                                   */
+  uint32_t rx_lo_hz;          /* 0 Hz of the IQ stream                           */
+  uint32_t bw_hz;             /* as on screen; CW: full width around the pitch   */
+  uint32_t sl_hz;
+  uint32_t fwd_mw;
+  int32_t  marker_hz;         /* Track mode: dial - centre of the radio's screen */
+  int16_t  rit_hz, if_shift_hz;
+  int16_t  signal_dbm10;      /* antenna level, 0.1 dBm                          */
+  uint16_t cw_pitch_hz;
+  uint16_t swr_x100;
+  uint16_t supply_mv;
+  int16_t  pa_temp_c10;       /* INT16_MIN = no sensor                           */
+  int16_t  mcu_temp_c;        /* INT16_MIN = not measured yet                    */
+  uint16_t flags;             /* CSDR_RS_*                                       */
+  uint8_t  mode;              /* SDR_Mode_t                                      */
+  uint8_t  band_idx, active_vfo, att_x2, tx_power, alc_pct, cpu_pct;
+} CSDR_RemoteState_t;
+
+#define CSDR_RS_TX         (1U << 0)
+#define CSDR_RS_TUNE       (1U << 1)
+#define CSDR_RS_RIT        (1U << 2)
+#define CSDR_RS_SPLIT      (1U << 3)
+#define CSDR_RS_IQ         (1U << 4)   /* USB stream is IQ, else receiver audio  */
+#define CSDR_RS_TRACK      (1U << 5)
+#define CSDR_RS_CW_REV     (1U << 6)
+#define CSDR_RS_MENU       (1U << 7)   /* menu open: FP_CMD_MENU_SET is refused  */
+#define CSDR_RS_OVL        (1U << 8)   /* ADC overload                           */
+#define CSDR_RS_USB_OFF    (1U << 9)   /* CAT and USB audio are switched off     */
+
+void CSDR_GetRemoteState(CSDR_RemoteState_t *s);
+bool CSDR_RemoteMenuSetOk(uint8_t slot);   /* false: not now (TX, menu open, fault) */
+
 void CSDR_PrepareShutdown(void);   /*!< Save settings + power-off screen, then cut power */
 void CSDR_VerifyIRQConfig(void);   /*!< IRQ priority sanity-check; call after MX_USB_DEVICE_Init() */
 
