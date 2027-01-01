@@ -223,6 +223,7 @@ typedef struct {
   uint16_t  filter_len;
   uint8_t   dsp_level;
   uint8_t   active_vfo;    /*!< 0 = VFO A active, 1 = VFO B active */
+  bool      split;         /*!< TX on the other VFO — sub-line shows which one */
   bool      fn_active;     /*!< PW-key FN layer latched — "F" badge at header start */
   bool      hp_inserted;   /*!< Audio chỉ ra jack: cắm tai nghe (HP_DET) hoặc menu Speaker = OFF — nhãn VOL → "HP" xanh */
 } SDR_UI_State_t;
@@ -291,9 +292,11 @@ void SDR_UI_DrawWaterfall(const float *fft_db, uint16_t bins, uint32_t centre_hz
 #define SDR_UI_CW_PREFIX_CHARS  (sizeof(SDR_UI_CW_PREFIX) - 1U)
 void SDR_UI_DrawCWText(const char *text);
 /* Status message on the same strip: goes away after SDR_UI_INFO_MSG_MS, or as
- * soon as a decoder draws new text.  SDR_UI_InfoTick() runs the timeout. */
+ * soon as a decoder draws new text.  SDR_UI_InfoTick() runs the timeout.  The
+ * open menu covers the strip and shows SDR_UI_GetMessage() in its hint row. */
 #define SDR_UI_INFO_MSG_MS      6000U
 void SDR_UI_ShowMessage(const char *text);
+const char *SDR_UI_GetMessage(void);     /* NULL = none at the moment */
 void SDR_UI_InfoTick(void);
 void SDR_UI_ClearCWText(void);
 void SDR_UI_SetCWDecActive(bool on);

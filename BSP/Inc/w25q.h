@@ -190,7 +190,7 @@ typedef struct {
   uint8_t    att_db;
   uint8_t    nb_level;           /* noise blanker intensity 0-100 */
   uint8_t    active_vfo;         /* 0 = A, 1 = B                 */
-  uint8_t    tx_power;           /* TX output power 0-100%       */
+  uint8_t    tx_power;           /* 1-100 %; 0xFF = 0 %, 0 = old blob → 100 */
   uint8_t    pa_watts;           /* PA rating: 0/20/45/100 W     */
   uint8_t    pa_oc_limit_idx;    /* OC limit ×10 A — 10..200 = 1.0..20.0 A */
 
@@ -209,7 +209,10 @@ typedef struct {
   /* ── SI5351 per-band calibration (future) — tail carved for Ext PA
    *    (array was [32], never written → old blobs read 0 in the new
    *    fields; offsets of everything after are unchanged) ─────────── */
-  uint8_t    si5351_cal[16];
+  uint8_t    si5351_cal[15];
+  uint8_t    backlight;          /* LCD backlight 10..100 %; 0 = pre-field blob
+                                    → default 80.  Carved from the si5351_cal
+                                    tail — no reset                         */
   uint8_t    spk_off;            /* Speaker: 0=AUTO (also the pre-field blob
                                     value) 1=OFF.  Carved from the si5351_cal
                                     tail — no reset                         */

@@ -47,13 +47,20 @@ extern "C" {
 /* AM RX low-IF: the LO parks AM_LOW_IF_HZ above the tuned frequency and the
  * RX NCO mixes it back to baseband, so the AM carrier never sits in the
  * analog DC notch (AC-coupled QSD→codec path + WM8731 ADC HPF) that destroys
- * envelope demodulation at zero-IF.  TX always runs LO = carrier — the TX IQ
- * path has no offset compensation (see the LO hop in csdr_apply_tx).
+ * envelope demodulation at zero-IF.  TX hops to LO = carrier, less
+ * TX_CARRIER_IF_HZ in AM and FM (see the LO hop in csdr_apply_tx).
  * The IQ image sits 2 x this value above the tuned station.  10 kHz puts it on
  * the 5 kHz shortwave raster, so an image carrier zero-beats with the wanted
  * one; 12 kHz (until 2026-12-29) turned the station at +25 kHz into a 1 kHz
  * whistle.  Must stay above half the AM bandwidth. */
 #define AM_LOW_IF_HZ  10000U
+
+/* AM and FM TX: the carrier would be 0 Hz on the I/Q lines, which C21/C22
+ * between codec and QSE do not pass.  The modulator puts it this far above the
+ * LO and the LO goes the same amount below the dial.  Small, so that the LO
+ * leak and the image stay inside the transmitted channel; far enough above the
+ * 16 Hz corner of the coupling. */
+#define TX_CARRIER_IF_HZ  150U
 
 /* ── SDR State ───────────────────────────────────────────── */
 typedef enum {
@@ -245,6 +252,9 @@ bool CSDR_HeadphoneInserted(void);
  * Chỉ ghi GPIO, không chạm codec/SAI/USB. */
 void CSDR_SetSpeakerAuto(bool on);
 bool CSDR_IsSpeakerAuto(void);
+/* System → Backlight, 10..100 %.  Stored with the settings. */
+void CSDR_SetBacklight(uint8_t pct);
+uint8_t CSDR_GetBacklight(void);
 
 /* Immediate TX/RX transition for full-screen apps (ft8_app beacon).
  * Call ONLY from CSDR_Loop-equivalent context — runs the full apply chain

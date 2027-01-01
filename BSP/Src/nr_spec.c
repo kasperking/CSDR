@@ -41,6 +41,12 @@
 #define NRS_NOISE_DN  0.05f   /* λ step toward P on noise-only frames        */
 #define NRS_NOISE_UP  1.004f  /* λ up-drift per frame ≈ ×2 per second        */
 #define NRS_GAMMA_TH  3.0f    /* P < TH·λ ⇒ treat frame bin as noise-only    */
+#define NRS_SKIP      2U      /* frames until the input ring is full         */
+#define NRS_LEARN     8U      /* frames averaged into the first λ (43 ms)    */
+/* A bin above TH·λ for 0.75 s without the gaps of speech or keying is noise
+ * that has risen: follow it at 48 dB/s instead of 6.5. */
+#define NRS_HIGH_LIM  140U
+#define NRS_NOISE_UPF 1.03f
 
 /* Tables (built once in NRSpec_Init) */
 static float    s_win[NRS_N];           /* sqrt-Hann analysis = synthesis    */
@@ -56,6 +62,8 @@ static float    s_fifo[NRS_HOP];        /* output samples for current hop    */
 static float    s_lambda[NRS_BINS];     /* noise PSD estimate per bin        */
 static float    s_a2prev[NRS_BINS];     /* Â² = (G·|Y|)² from previous frame */
 static float    s_gain[NRS_BINS];
+static uint8_t  s_high[NRS_BINS];       /* frames spent above TH·λ (leaky)   */
+static uint8_t  s_start;                /* frames since reset, up to SKIP+LEARN */
 static uint16_t s_widx;
 static uint16_t s_fpos;
 static float    s_floor = 0.251f;       /* level 50 → −12 dB                 */
@@ -73,9 +81,9 @@ void NRSpec_Reset(void)
   memset(s_ola,    0, sizeof(s_ola));
   memset(s_fifo,   0, sizeof(s_fifo));
   memset(s_a2prev, 0, sizeof(s_a2prev));
-  /* Start λ high: converging down (fast path) beats converging up (slow) —
-   * full sensitivity after ~0.3 s instead of eating speech for seconds. */
-  for (uint32_t k = 0U; k < NRS_BINS; k++) s_lambda[k] = 1e-2f;
+  memset(s_high,   0, sizeof(s_high));
+  for (uint32_t k = 0U; k < NRS_BINS; k++) s_lambda[k] = 0.0f;
+  s_start = 0U;                         /* λ = mean of the first frames */
   s_widx = 0U;
   s_fpos = 0U;
 }
@@ -146,12 +154,27 @@ static void nrs_frame(void)
 
   nrs_fft(s_re, s_im, false);
 
+  bool learn = (s_start < NRS_SKIP + NRS_LEARN);
+  if (learn) s_start++;
+
   /* 2. Per-bin noise tracking, decision-directed SNR, Wiener gain */
   for (uint32_t k = 0U; k < NRS_BINS; k++) {
     float P = s_re[k] * s_re[k] + s_im[k] * s_im[k];
     float lam = s_lambda[k];
-    if (P < NRS_GAMMA_TH * lam) lam += NRS_NOISE_DN * (P - lam);
-    else                        lam *= NRS_NOISE_UP;
+    if (learn) {                        /* pass the audio, collect the noise */
+      if (s_start > NRS_SKIP) s_lambda[k] = lam + (P - lam) / (float)(s_start - NRS_SKIP);
+      s_gain[k]   = 1.0f;
+      s_a2prev[k] = P;
+      continue;
+    }
+    if (P < NRS_GAMMA_TH * lam) {
+      lam += NRS_NOISE_DN * (P - lam);
+      s_high[k] = (s_high[k] > 4U) ? (uint8_t)(s_high[k] - 4U) : 0U;
+    } else {
+      if (s_high[k] < 200U) s_high[k]++;
+      lam *= (s_high[k] >= NRS_HIGH_LIM) ? NRS_NOISE_UPF : NRS_NOISE_UP;
+      if (lam < 1e-12f) lam = 1e-12f;   /* learnt on digital silence */
+    }
     s_lambda[k] = lam;
 
     float inv_lam = 1.0f / (lam + 1e-12f);

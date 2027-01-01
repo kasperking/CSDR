@@ -87,7 +87,7 @@ typedef struct {
   uint32_t hang_fast;   /*!< Fast hang samples  (blend ref)     */
   uint32_t hang_slow;   /*!< Slow hang samples  (blend ref)     */
   float    prev_level;  /*!< Level from previous sample         */
-  float    drate;       /*!< IIR |d(level)/dt|, τ≈70ms         */
+  float    drate;       /*!< IIR |d(level)|/level, τ≈70ms       */
 } AGC_t;
 
 /* ── Calibration measurement accumulator ──────────────────────────────────── */
@@ -169,22 +169,24 @@ typedef struct {
   IIR_Biquad_t de_emph;  /*!< De-emphasis 75µs */
 } FM_Demod_t;
 
-/* Hilbert FIR cho SSB modulate/demodulate - 63 taps odd-symmetric */
-#define HILBERT_TAPS    63U
-/* Group delay of the Hilbert FIR = (HILBERT_TAPS-1)/2 samples */
-#define HILBERT_DELAY   ((HILBERT_TAPS - 1U) / 2U)   /* 31 samples */
+/* 90° FIR for the SSB modulator and demodulator: 255 taps, odd-symmetric, every
+ * second tap zero → 64 folded multiplies.  Opposite sideband (calculated)
+ * −29 dB at 200 Hz, −46 dB or better from 250 Hz; the 63 taps used until
+ * 2027-01 gave −7 dB at 300 Hz and −19 dB at 700 Hz. */
+#define HILBERT_TAPS    255U
+#define HILBERT_DELAY   ((HILBERT_TAPS - 1U) / 2U)   /* group delay: 127 samples */
+#define HILBERT_COEFFS  ((HILBERT_DELAY + 1U) / 2U)
 
 typedef struct {
-  float    coeff[HILBERT_TAPS];
-  float    buf  [HILBERT_TAPS];
+  float    coeff[HILBERT_COEFFS];       /*!< [m] = tap 2m+1 samples from the centre */
+  float    buf  [2U * HILBERT_TAPS];    /*!< Every sample twice, as ChanFilter_t    */
   uint16_t idx;
 } Hilbert_t;
 
 /* TX state */
 typedef struct {
-  Hilbert_t    hilbert;                    /*!< 90° phase shift for Q channel */
-  float        audio_delay[HILBERT_TAPS];  /*!< Match delay cho I channel */
-  uint16_t     delay_idx;
+  /* The audio LPF and the Hilbert FIR (255 taps each) are in sdr_dsp.c. */
+  uint32_t     if_phase_acc;               /*!< AM/FM: carrier shift of TX_CARRIER_IF_HZ */
   uint32_t     fm_phase_acc;               /*!< FM modulator NCO phase accumulator   */
   float        fm_dev_scale;               /*!< audio(±1.0) → NCO inc for ±FM_TX_DEV_HZ */
   float        fm_pre_k;                   /*!< TX pre-emphasis: 1-b0 (inverse of RX de-emph) */
@@ -192,7 +194,7 @@ typedef struct {
   float        fm_pre_x1;                  /*!< TX pre-emphasis x[n-1] state         */
   uint32_t     cw_phase_acc;               /*!< CW tone NCO phase accumulator       */
   uint32_t     cw_bfo_inc;                 /*!< CW sidetone NCO increment            */
-  float        cw_env_amp;                 /*!< Smoothed keying envelope (click-free)*/
+  float        cw_env_pos;                 /*!< Keying edge position 0..1 (raised cosine)*/
   float        audio_gain;                 /*!< Mic/digi source gain ONLY (0..1), applied
                                                 BEFORE the compressor so speech processing
                                                 is independent of RF power.  1.0 for CW/TUNE. */
@@ -220,7 +222,6 @@ typedef struct {
                                                   scaled by drive_gain (see csdr_app.c) */
   float        tx_lp_hz;                  /*!< TX High-cut (LPF) Hz */
   float        tx_hp_hz;                  /*!< TX Low-cut (HPF) Hz  */
-  FIR_Filter_t fir_audio;                 /*!< TX-private audio LPF (separate from RX) */
   IIR_Biquad_t dc_block;                  /*!< TX-private audio DC blocker (separate from RX) */
   IIR_Biquad_t hp_audio;                  /*!< TX Low-cut HPF (1st-order Butterworth) */
   /* Compressor/limiter – applied after FIR LPF, before modulator.
@@ -331,12 +332,16 @@ typedef struct {
   CWEnv_t    cw_env;
 
   /* RX phasing SSB demodulator – Hilbert FIR on Q + matched I delay.
-   * Hilbert FIR shifts Q by 90° so that (I ± H{Q})*0.5 gives perfect
-   * single-sideband extraction.  I is delayed by HILBERT_DELAY = 31 samples
-   * to compensate the FIR group delay.  Only active in USB/LSB modes. */
+   * Hilbert FIR shifts Q by 90° so that (I ± H{Q})*0.5 extracts one
+   * sideband.  I is delayed by HILBERT_DELAY samples to compensate the FIR
+   * group delay.  Only active in USB/LSB/DIGU/DIGL/CW. */
   Hilbert_t  rx_hilbert;
-  float      rx_i_delay[HILBERT_DELAY + 1U];  /* ring buffer, size 32 */
+  float      rx_i_delay[HILBERT_DELAY + 1U];  /* ring buffer */
   uint16_t   rx_delay_idx;
+
+  bool       cw_narrow;   /*!< CW filter below 500 Hz: second filter at 3 kHz is on */
+  uint16_t   rx_soft;     /*!< Samples of mute + fade-in left after a mode change   */
+  float      rx_last;     /*!< Last RX audio sample, faded out on a mode change   */
 
   /* TX state */
   TX_State_t tx;
@@ -383,9 +388,10 @@ uint32_t DSP_TxTakeClips(DSP_State_t *dsp);
 /** RX→TX transition: drive ramp from 0, TX ALC / meter / clip state fresh. */
 void     DSP_TxResetForKeyDown(DSP_State_t *dsp);
 
-/* Hilbert FIR 90° phase shift */
+/* Hilbert FIR 90° phase shift.  *delayed (may be NULL) = the input delayed by
+ * the group delay of the filter, i.e. in step with the result. */
 void  Hilbert_Init(Hilbert_t *h);
-float Hilbert_Process(Hilbert_t *h, float x);
+float Hilbert_Process(Hilbert_t *h, float x, float *delayed);
 
 /* NCO */
 void  NCO_SetFrequency(NCO_t *nco, int32_t freq_hz, uint32_t sample_rate);

@@ -65,6 +65,23 @@ extern I2C_HandleTypeDef  hi2c1;
 extern I2C_HandleTypeDef  hi2c2;    /* PCA9555 button expander (I2C2: PB10/PB11) */
 extern TIM_HandleTypeDef  htim4;    /* Encoder — TIM4 CH1=PD12, CH2=PD13 */
 extern TIM_HandleTypeDef  htim8;    /* Backlight — TIM8_CH4 = PC9 */
+
+/* System → Backlight.  Never below 10 %: on a dark screen the menu that turns
+ * it up again cannot be read. */
+#define BACKLIGHT_MIN_PCT      10U
+#define BACKLIGHT_DEFAULT_PCT  80U
+static uint8_t s_backlight_pct = BACKLIGHT_DEFAULT_PCT;
+#define TX_POWER_STORED_0      0xFFU   /* tx_power = 0 in the settings blob */
+
+void CSDR_SetBacklight(uint8_t pct)
+{
+  if (pct < BACKLIGHT_MIN_PCT) pct = BACKLIGHT_MIN_PCT;
+  if (pct > 100U)              pct = 100U;
+  s_backlight_pct = pct;
+  __HAL_TIM_SET_COMPARE(&htim8, TIM_CHANNEL_4, (uint32_t)pct * 10U);   /* ARR = 999 */
+}
+
+uint8_t CSDR_GetBacklight(void) { return s_backlight_pct; }
 extern TIM_HandleTypeDef  htim17;   /* Fan — TIM17_CH1 = PB9 */
 extern ADC_HandleTypeDef  hadc1;
 extern ADC_HandleTypeDef  hadc2;
@@ -524,6 +541,7 @@ static void csdr_save_settings(void)
   fs.ext_alc_range   = g_sdr.ext_alc_range;
   fs.fan_off         = Fan_IsEnabled() ? 0U : 1U;       /* 0 = old blob → AUTO */
   fs.spk_off         = CSDR_IsSpeakerAuto() ? 0U : 1U;  /* 0 = old blob → AUTO */
+  fs.backlight       = s_backlight_pct;                 /* 0 = old blob → default */
   fs.ext_pa_on      = g_sdr.ext_pa_on ? 1U : 0U;
   fs.ext_pa_delay_p1 = (uint8_t)(g_sdr.ext_pa_delay_ms + 1U); /* ms+1: 0 = old blob */
   fs.ext_pa_drv      = g_sdr.ext_pa_max_drive;
@@ -539,7 +557,7 @@ static void csdr_save_settings(void)
   /* TX / audio */
   fs.mic_gain        = g_sdr.mic_gain;
   fs.digi_gain       = g_sdr.digi_gain;
-  fs.tx_power           = g_sdr.tx_power;
+  fs.tx_power           = g_sdr.tx_power ? g_sdr.tx_power : TX_POWER_STORED_0;
   fs.pa_watts           = g_sdr.pa_watts;
   fs.tx_audio_low_hz    = g_sdr.tx_audio_low_hz;
   fs.tx_audio_high_hz   = g_sdr.tx_audio_high_hz;
@@ -632,7 +650,7 @@ void CSDR_Init(void)
   HAL_NVIC_SetPriority(DMA1_Stream0_IRQn, 0U, 0U);
   HAL_NVIC_SetPriority(DMA1_Stream1_IRQn, 0U, 0U);
   HAL_TIM_PWM_Start(&htim8, TIM_CHANNEL_4);
-  __HAL_TIM_SET_COMPARE(&htim8, TIM_CHANNEL_4, 800U);
+  CSDR_SetBacklight(BACKLIGHT_DEFAULT_PCT);   /* until the settings are read */
 
   /* Default when the settings blob does not load: demodulated audio, as
    * Factory Reset sets it.  (usb_iq_stream IS persisted — a default of IQ
@@ -678,6 +696,8 @@ void CSDR_Init(void)
       g_sdr.ext_alc_range = (fs.ext_alc_range <= 2U) ? fs.ext_alc_range : 0U;
       Fan_SetEnabled(fs.fan_off != 1U);   /* 0 = old blob → AUTO */
       CSDR_SetSpeakerAuto(fs.spk_off != 1U);   /* 0 = old blob → AUTO */
+      CSDR_SetBacklight((fs.backlight >= BACKLIGHT_MIN_PCT && fs.backlight <= 100U)
+                        ? fs.backlight : BACKLIGHT_DEFAULT_PCT);
       /* Ext PA: fields carved from si5351_cal tail — 0 = pre-ext-pa blob */
       g_sdr.ext_pa_on       = (fs.ext_pa_on == 1U);
       g_sdr.ext_pa_delay_ms = (fs.ext_pa_delay_p1 >= 1U && fs.ext_pa_delay_p1 <= 51U)
@@ -701,7 +721,9 @@ void CSDR_Init(void)
       /* TX / audio */
       g_sdr.mic_gain      = fs.mic_gain;
       g_sdr.digi_gain     = fs.digi_gain;
-      g_sdr.tx_power        = fs.tx_power ? fs.tx_power : 100U; /* default 100 for old EEPROM */
+      /* 0 = old EEPROM → 100; a power the operator set to 0 comes back as 0 */
+      g_sdr.tx_power        = (fs.tx_power == TX_POWER_STORED_0) ? 0U
+                            : (fs.tx_power == 0U || fs.tx_power > 100U) ? 100U : fs.tx_power;
       g_sdr.pa_watts        = fs.pa_watts;
       g_sdr.pa_oc_limit_idx = (fs.pa_oc_limit_idx >= 10U && fs.pa_oc_limit_idx <= 200U)
                                ? fs.pa_oc_limit_idx : PA_OC_LIMIT_DEFAULT_IDX;
@@ -2236,6 +2258,13 @@ void CSDR_Loop(void)
     /* Before the dirty-flag consumers, so a re-key queued in the same tick
      * lands on up-to-date hardware state. */
     csdr_tx_seq_poll(now);
+    { /* Split is switched over CAT: the VFO panel shows which VFO transmits. */
+      static bool s_split_shown = false;
+      if (csdr_tx_split() != s_split_shown) {
+        s_split_shown = !s_split_shown;
+        g_sdr.display_dirty |= DIRTY_VFO;
+      }
+    }
     /* Apply hardware changes deferred by CAT handlers — all blocking I2C/SPI/GPIO
      * happens here in main-loop context, never inside the CAT parser. */
     if (g_sdr.cat_freq_dirty) {
@@ -2275,7 +2304,9 @@ void CSDR_Loop(void)
       /* The real previous mode: csdr_on_mode_changed moves the LO and the NCO
        * only when it sees AM being entered or left. */
       SDR_Mode_t old_mode = s_cat_old_mode;
-      DSP_SetMode(&g_dsp, g_sdr.mode, CSDR_AUDIO_SAMPLE_RATE);
+      /* Programs repeat MD with the same mode; that must not mute the audio. */
+      if (g_dsp.mode != g_sdr.mode)
+        DSP_SetMode(&g_dsp, g_sdr.mode, CSDR_AUDIO_SAMPLE_RATE);
       DSP_SetBW(&g_dsp, (float)g_sdr.bw_hz);
       AGC_SetMode(&g_dsp.agc, g_sdr.mode, g_sdr.agc_speed, CSDR_AUDIO_SAMPLE_RATE);
       csdr_on_mode_changed(old_mode);
@@ -2620,6 +2651,7 @@ static void csdr_factory_reset(void)
   ATU_SetAuto(false);
   Fan_SetEnabled(true);   /* AUTO is the safe default: harmless with no fan fitted */
   CSDR_SetSpeakerAuto(true);
+  CSDR_SetBacklight(BACKLIGHT_DEFAULT_PCT);
   g_sdr.mic_gain         = 50;
   g_sdr.digi_gain        = 70;
   g_sdr.tx_power         = 100U;
@@ -2713,7 +2745,7 @@ static void csdr_factory_reset(void)
 
 /* ── PW-key FN layer ─────────────────────────────────────────────────────── */
 #define FN_RIT_STEP_HZ   10
-#define FN_RIT_MAX_HZ    999    /* same range as menu RX → RIT(Hz) */
+#define FN_RIT_MAX_HZ    9999   /* same range as the menu and CAT */
 #define FN_SQL_STEP      5U
 
 static void csdr_fn_set(bool on)
@@ -3579,6 +3611,12 @@ static void csdr_refresh_display(void)
     ui.fwd_valid    = PA_Protect_IsFwdPowerSettled();
     ui.freq_b_hz = g_sdr.vfo_b.freq_hz; /* inactive VFO shown in sub-line */
     ui.active_vfo = g_sdr.active_vfo;
+    ui.split      = csdr_tx_split();
+    if (ui.split && g_sdr.tx_mode) {    /* the large reading is what is on the air */
+      ui.freq_hz     = g_sdr.vfo_b.freq_hz;
+      ui.freq_b_hz   = g_sdr.freq_hz;
+      ui.active_vfo ^= 1U;
+    }
     ui.fn_active  = s_fn_active;
     /* Speaker = OFF: audio cũng chỉ ra jack → nhãn "HP", khỏi tưởng loa hỏng */
     ui.hp_inserted = CSDR_HeadphoneInserted() || !CSDR_IsSpeakerAuto();
@@ -3702,11 +3740,14 @@ uint32_t CSDR_RxLoOffset(void)
 }
 
 /* TX-aware variant for SI5351 retunes that can also fire mid-TX (CAT freq
- * change, encoder tune, marker helpers): during TX the LO must stay at the
- * carrier (plain cal offset) — the TX IQ path has no offset compensation. */
+ * change, encoder tune, marker helpers).  TX: LO on the carrier, except in AM
+ * and FM, where the modulator puts the carrier TX_CARRIER_IF_HZ above the LO
+ * (whatever it sends, TUNE included).  The sum with a frequency wraps back. */
 static uint32_t csdr_lo_offset_now(void)
 {
-  return g_sdr.tx_mode ? g_sdr.lo_offset_hz : CSDR_RxLoOffset();
+  if (!g_sdr.tx_mode) return CSDR_RxLoOffset();
+  return g_sdr.lo_offset_hz
+       - ((g_sdr.mode == MODE_AM || g_sdr.mode == MODE_FM) ? TX_CARRIER_IF_HZ : 0U);
 }
 
 static void menu_apply_cb(void)
@@ -3807,6 +3848,9 @@ static void menu_apply_cb(void)
     RFAGC_NotifyManual(&g_rfagc, g_att.current_atten_x2);  /* freeze RF AGC cooldown */
   }
   if (band != g_sdr.band_idx) csdr_apply_band(band);
+  /* RX → BW is the CW filter while in CW. */
+  if (mode == (uint8_t)g_sdr.mode && g_sdr.mode == MODE_CW && bw != g_sdr.bw_hz)
+    cw_filter = (uint16_t)((bw < 50U) ? 50U : (bw > 500U) ? 500U : bw);
   if (mode != (uint8_t)g_sdr.mode && csdr_mode_change_ok()) {
     SDR_Mode_t old_mode_menu = g_sdr.mode;
     g_sdr.mode  = (SDR_Mode_t)mode;
@@ -4589,8 +4633,8 @@ void CSDR_PollTxSequencing(void)
  *   Split:        TX on vfo_b.freq_hz (inactive slot is always the TX VFO).
  *   Marker-track: RX parks the LO at freq_hz − marker_offset; TX must carry
  *                 at freq_hz, so the LO hops there for the over and back.
- *   AM low-IF:    RX parks the LO at freq_hz + AM_LOW_IF_HZ (CSDR_RxLoOffset);
- *                 TX hops to freq_hz — the TX IQ path has no offset shift.
+ *   AM low-IF:    RX parks the LO at freq_hz + AM_LOW_IF_HZ (CSDR_RxLoOffset).
+ *   AM and FM TX: LO TX_CARRIER_IF_HZ below the carrier (csdr_lo_offset_now).
  *   On RX all restore to freq_hz − marker_offset + CSDR_RxLoOffset().
  * The SI5351 call here is synchronous and safe — this function runs in main-loop
  * context (cat_tx_dirty path) or from the physical PTT key, never from an ISR. */
@@ -4791,16 +4835,10 @@ static void csdr_apply_tx(void)
       /* Retune LO to the TX frequency before gating RF:
        * split → TX VFO (inactive slot); marker-track → freq_hz (RX had the
        * LO parked at freq_hz − marker_offset; marker/view stay untouched);
-       * AM → freq_hz (RX parks the LO at freq_hz + AM_LOW_IF_HZ, but the TX
-       * IQ path has no offset compensation — the carrier must sit at the LO). */
-      if (g_sdr.si5351_ok) {
-        if (s_tx_freq_override != 0U)   /* SWR scan point (F-10) */
-          SI5351_SetQSDFrequency(&g_si5351, s_tx_freq_override + g_sdr.lo_offset_hz);
-        else if (s_tx_split)
-          SI5351_SetQSDFrequency(&g_si5351, g_sdr.vfo_b.freq_hz + g_sdr.lo_offset_hz);
-        else if (g_sdr.marker_offset_hz != 0 || g_sdr.mode == MODE_AM)
-          SI5351_SetQSDFrequency(&g_si5351, g_sdr.freq_hz + g_sdr.lo_offset_hz);
-      }
+       * AM, FM → TX_CARRIER_IF_HZ below the carrier (csdr_lo_offset_now). */
+      uint32_t tx_lo = tx_carrier_hz + csdr_lo_offset_now();
+      if (g_sdr.si5351_ok && tx_lo != g_si5351.freq_hz)
+        SI5351_SetQSDFrequency(&g_si5351, tx_lo);
       HAL_GPIO_WritePin(T_R_SW_GPIO_Port, T_R_SW_Pin, GPIO_PIN_SET);
     }
     /* Keying gate: relay contacts (internal + ext amp via optocoupler, or

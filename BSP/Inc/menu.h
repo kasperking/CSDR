@@ -84,6 +84,8 @@ extern "C" {
 #define MENU_BORDER_COLOR   0x10A2U   /* Dark subtle border   */
 
 /* Well-known item indices — keep in sync with Menu_Init slot assignments */
+#define MENU_IDX_BW          6U   /* RX → BW          */
+#define MENU_IDX_SETTIME    61U   /* System → Clock → Set Time (live) */
 #define MENU_IDX_RFPOWER    28U   /* TX → RF Power   */
 #define MENU_IDX_TXLOW      32U   /* TX → TX Low     */
 #define MENU_IDX_TXHIGH     33U   /* TX → TX High    */

@@ -105,6 +105,17 @@ static arm_cfft_instance_f32        s_cfft_ram_inst; /* filled from SPI flash ta
  * release toward unity, 1/(0.2 s × 48 kHz) → τ ≈ 200 ms. */
 #define TX_ALC_REF       0.95f
 #define TX_ALC_REL_K     1.04e-4f
+/* CW keying edge: raised cosine, 5 ms up and down. */
+#define CW_EDGE_STEP     (1.0f / (0.005f * 48000.0f))
+/* AM/FM transmit: carrier this far above the LO (see TX_CARRIER_IF_HZ). */
+#define TX_IF_PHASE_INC  ((uint32_t)((uint64_t)TX_CARRIER_IF_HZ * 4294967296ULL / 48000ULL))
+/* After a mode change the filters are empty and the AGC starts at full gain:
+ * keep the output silent while they fill, then fade in. */
+#define RX_SOFT_MUTE     600U
+#define RX_SOFT_RAMP     240U
+/* Mean of |d(level)|/level per sample at which AGC AUTO is half way between
+ * SLOW and FAST. */
+#define AGC_AUTO_K       5e-5f
 /* USER CODE END PD */
 
 /* USER CODE BEGIN PV */
@@ -120,6 +131,33 @@ static float   s_fft_tw_sin[DSP_FFT_SIZE / 2U];
 static uint8_t s_fft_tw_init = 0U;
 #endif
 
+/* TX only: audio low-pass and Hilbert FIR.  Not in DSP_State_t (DTCM) because
+ * TX has the time to spare. */
+typedef struct {
+  float    coeff[CHF_HALF + 1U];           /*!< as ChanFilter_t */
+  float    buf[2U * CHF_TAPS];
+  uint16_t idx;
+} AudioFilter_t;
+static AudioFilter_t s_tx_lpf     CACHED_RAM;
+static Hilbert_t     s_tx_hilbert CACHED_RAM;
+
+/* CW filters below 500 Hz.  255 taps at 48 kHz cannot pass less than about
+ * 380 Hz, so the passband (centred on 0 Hz here) is taken down to 3 kHz,
+ * filtered there and interpolated back.  Images of the linear interpolation
+ * end up in the rejected sideband or above the 1.5 kHz audio low-pass. */
+#define CWN_DECIM        16U
+#define CWN_MAX_TAPS     255U
+#define CWN_CHAN_HZ      450.0f             /* channel filter in front of it */
+typedef struct {
+  float    coeff[CWN_MAX_TAPS / 2U + 1U];  /*!< [k] = tap k samples from the centre */
+  float    buf_i[2U * CWN_MAX_TAPS];
+  float    buf_q[2U * CWN_MAX_TAPS];
+  float    i0, q0, i1, q1;                 /*!< last two outputs */
+  uint16_t idx;
+  uint16_t half;                           /*!< (taps - 1) / 2 */
+  uint8_t  phase;
+} CwNarrow_t;
+static CwNarrow_t s_cwn CACHED_RAM;
 /* USER CODE END PV */
 
 /* USER CODE BEGIN PFP */
@@ -289,7 +327,9 @@ void ChanFilter_Reset(ChanFilter_t *f)
   f->idx = 0U;
 }
 
-void ChanFilter_SetCutoff(ChanFilter_t *f, float cutoff_norm)
+/* Half of a symmetric Hann-windowed sinc low-pass, unity gain at 0 Hz.
+ * c[0] = edge ... c[CHF_HALF] = centre. */
+static void lpf255_coeffs(float *c, float cutoff_norm)
 {
   float sum = 0.0f;
   for (uint32_t k = 0U; k <= CHF_HALF; k++) {
@@ -298,12 +338,88 @@ void ChanFilter_SetCutoff(ChanFilter_t *f, float cutoff_norm)
                          : (sinf(DSP_TWO_PI * cutoff_norm * (float)n)
                             / (3.14159265f * (float)n));
     float   w = 0.5f - 0.5f * cosf(DSP_TWO_PI * (float)k / (float)(CHF_TAPS - 1U));
-    f->coeff[k] = h * w;
-    sum += (n == 0) ? f->coeff[k] : 2.0f * f->coeff[k];
+    c[k] = h * w;
+    sum += (n == 0) ? c[k] : 2.0f * c[k];
   }
   if (fabsf(sum) > 1e-10f) {
-    for (uint32_t k = 0U; k <= CHF_HALF; k++) f->coeff[k] /= sum;
+    for (uint32_t k = 0U; k <= CHF_HALF; k++) c[k] /= sum;
   }
+}
+
+void ChanFilter_SetCutoff(ChanFilter_t *f, float cutoff_norm)
+{
+  lpf255_coeffs(f->coeff, cutoff_norm);
+}
+
+static float AudioFilter_Process(AudioFilter_t *f, float x)
+{
+  uint32_t w = f->idx;
+  f->buf[w] = f->buf[w + CHF_TAPS] = x;
+  f->idx = (uint16_t)((w + 1U < CHF_TAPS) ? (w + 1U) : 0U);
+  const float *c = f->coeff, *a = &f->buf[w + 1U], *b = &f->buf[w + CHF_TAPS];
+  float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f;
+  for (uint32_t k = CHF_HALF / 3U; k > 0U; k--) {        /* 127 = 42*3 + 1 */
+    s0 += c[0] * (a[0] + b[ 0]);
+    s1 += c[1] * (a[1] + b[-1]);
+    s2 += c[2] * (a[2] + b[-2]);
+    c += 3; a += 3; b -= 3;
+  }
+  s0 += c[0] * (a[0] + b[0]);
+  return s0 + s1 + s2 + c[1] * a[1];
+}
+
+/* ── Narrow CW filter ─────────────────────────────────────────────────────── */
+static void CwNarrow_Reset(void)
+{
+  memset(s_cwn.buf_i, 0, sizeof(s_cwn.buf_i));
+  memset(s_cwn.buf_q, 0, sizeof(s_cwn.buf_q));
+  s_cwn.i0 = s_cwn.q0 = s_cwn.i1 = s_cwn.q1 = 0.0f;
+  s_cwn.idx   = 0U;
+  s_cwn.phase = 0U;
+}
+
+/* bw = full width.  The narrower, the longer: 255 taps (45 ms) at 50 Hz,
+ * 127 (24 ms) at 100 Hz, 63 (13 ms) at 200 Hz. */
+static void CwNarrow_SetBW(float bw_hz, uint32_t sample_rate)
+{
+  float    fs = (float)sample_rate / (float)CWN_DECIM;
+  uint32_t n  = (uint32_t)(4.2f * fs / bw_hz) | 1U;
+  if (n > CWN_MAX_TAPS) n = CWN_MAX_TAPS;
+  if (n < 31U)          n = 31U;
+  uint32_t half = (n - 1U) / 2U;
+  float cut = 0.5f * bw_hz / fs, sum = 0.0f;
+  for (uint32_t k = 0U; k <= half; k++) {
+    float h = (k == 0U) ? (2.0f * cut)
+                        : (sinf(DSP_TWO_PI * cut * (float)k) / (3.14159265f * (float)k));
+    float w = 0.5f + 0.5f * cosf(3.14159265f * (float)k / (float)half);
+    s_cwn.coeff[k] = h * w;
+    sum += (k == 0U) ? s_cwn.coeff[k] : 2.0f * s_cwn.coeff[k];
+  }
+  for (uint32_t k = 0U; k <= half; k++) s_cwn.coeff[k] /= sum;
+  s_cwn.half = (uint16_t)half;
+}
+
+static inline void CwNarrow_Process(float *i, float *q)
+{
+  if (s_cwn.phase == 0U) {
+    uint32_t w = s_cwn.idx;
+    s_cwn.buf_i[w] = s_cwn.buf_i[w + CWN_MAX_TAPS] = *i;
+    s_cwn.buf_q[w] = s_cwn.buf_q[w + CWN_MAX_TAPS] = *q;
+    s_cwn.idx = (uint16_t)((w + 1U < CWN_MAX_TAPS) ? (w + 1U) : 0U);
+    const float *ic = &s_cwn.buf_i[w + CWN_MAX_TAPS - s_cwn.half];
+    const float *qc = &s_cwn.buf_q[w + CWN_MAX_TAPS - s_cwn.half];
+    float si = s_cwn.coeff[0] * ic[0], sq = s_cwn.coeff[0] * qc[0];
+    for (int32_t k = 1; k <= (int32_t)s_cwn.half; k++) {
+      si += s_cwn.coeff[k] * (ic[k] + ic[-k]);
+      sq += s_cwn.coeff[k] * (qc[k] + qc[-k]);
+    }
+    s_cwn.i0 = s_cwn.i1;  s_cwn.i1 = si;
+    s_cwn.q0 = s_cwn.q1;  s_cwn.q1 = sq;
+  }
+  float t = (float)s_cwn.phase * (1.0f / (float)CWN_DECIM);
+  *i = s_cwn.i0 + t * (s_cwn.i1 - s_cwn.i0);
+  *q = s_cwn.q0 + t * (s_cwn.q1 - s_cwn.q0);
+  s_cwn.phase = (uint8_t)((s_cwn.phase + 1U) & (CWN_DECIM - 1U));
 }
 
 /* Runs at 48 kHz on every RX sample: built at -O3 (the project is -Os) and
@@ -391,8 +507,10 @@ float IIR_Biquad_Process(IIR_Biquad_t *f, float x)
 
 void Notch_Init(IIR_Biquad_t *f, float fc_hz, uint32_t sample_rate)
 {
-  /* Standard biquad notch: zeros at ±jω₀, poles at r·e^±jω₀ (r=0.97 → narrow) */
-  float r  = 0.97f;
+  /* Zeros on the unit circle at ±ω₀, poles behind them.  Width at −3 dB =
+   * (1−r)·fs/π = 150 Hz.  (0.97 until 2027-01: 450 Hz, a notch at 300 Hz took
+   * everything up to 535 Hz with it.) */
+  float r  = 0.99f;
   float w0 = 2.0f * 3.14159265f * fc_hz / (float)sample_rate;
   float c  = cosf(w0);
   f->b0 = 1.0f;  f->b1 = -2.0f * c;  f->b2 = 1.0f;
@@ -622,7 +740,7 @@ void DSP_BC_Set(DSP_State_t *dsp, uint8_t mode)
  * SSB (USB/LSB):  1 ms attack, 200 ms hang (slow) / 100 ms (fast), 1 s / 300 ms decay.
  * CW:             1 ms attack,  75 ms hang (slow) /  25 ms (fast), 400 ms / 150 ms decay.
  * AM:             1 ms attack, 500 ms hang (slow) / 300 ms (fast), 2 s / 800 ms decay.
- * AUTO:           blend between fast/slow constants based on |d(level)/dt|, τ≈70ms.
+ * AUTO:           blend between fast/slow constants based on |d(level)|/level, τ≈70ms.
  * FM / DIGI:      bypass=true, gain=1.0 — constant amplitude, AGC causes pumping.
  */
 void AGC_SetMode(AGC_t *agc, SDR_Mode_t mode, uint8_t speed, uint32_t sample_rate)
@@ -712,11 +830,12 @@ float AGC_Process(AGC_t *agc, float x)
   }
 
   /* AUTO mode: blend decay/hang_time by rate-of-change of level.
-   * drate tracks |d(level)/dt| with τ≈70ms; high drate → fast signal → faster release. */
+   * drate tracks the RELATIVE change with τ≈70ms, so it works the same on weak
+   * and strong signals: a static crash → fast release, a steady signal → slow. */
   if (agc->auto_mode) {
-    float dlevel = fabsf(agc->level - agc->prev_level);
+    float dlevel = fabsf(agc->level - agc->prev_level) / (agc->level + 1e-6f);
     agc->drate = 0.9997f * agc->drate + 0.0003f * dlevel;   /* τ ≈ 70 ms at 48 kHz */
-    float blend = agc->drate / (agc->drate + 0.0008f);       /* 0=slow … 1=fast     */
+    float blend = agc->drate / (agc->drate + AGC_AUTO_K);    /* 0=slow … 1=fast     */
     agc->decay = agc->decay_slow + blend * (agc->decay_fast - agc->decay_slow);
     agc->hang_time = agc->hang_fast +
                      (uint32_t)((1.0f - blend) * (float)(agc->hang_slow - agc->hang_fast));
@@ -778,7 +897,21 @@ static uint16_t s_fft_avg_n [DSP_AVG_COUNT];   /* 0 = holds a finished mean */
 static uint32_t s_fft_avg_centre[DSP_AVG_COUNT];
 static uint32_t s_fft_centre;
 
+static bool     s_fft_tx;       /* fft_buf is being filled from the modulator */
+
 void DSP_SetDisplayCentre(uint32_t hz) { s_fft_centre = hz; }
+
+/* No FFT across a T/R change: one with samples of both put the last of the over
+ * on the RX waterfall. */
+static void fft_source(DSP_State_t *dsp, bool tx)
+{
+  if (s_fft_tx == tx) return;
+  s_fft_tx              = tx;
+  dsp->fft_fill         = 0U;
+  dsp->fft_ready        = false;
+  dsp->spec_decim_flush = tx ? 0U : 2U;
+  memset(s_fft_avg_n, 0, sizeof(s_fft_avg_n));
+}
 
 static void fft_avg_add(const float *pwr)
 {
@@ -842,6 +975,73 @@ float Demod_FM(FM_Demod_t *fm, float i, float q)
 float Demod_USB(float i, float hq) { return (i - hq) * 0.5f; }
 float Demod_LSB(float i, float hq) { return (i + hq) * 0.5f; }
 
+/* Mute until the filters have filled; the narrow CW filter takes longest. */
+static void rx_soft_start(DSP_State_t *dsp)
+{
+  dsp->rx_soft = (uint16_t)(RX_SOFT_MUTE + RX_SOFT_RAMP
+                 + (dsp->cw_narrow ? (uint32_t)s_cwn.half * CWN_DECIM : 0U));
+}
+
+/* Empty every RX filter and start the AGC from zero. */
+static void rx_flush(DSP_State_t *dsp)
+{
+  ChanFilter_Reset(&dsp->chan);
+  CwNarrow_Reset();
+
+  /* DC blockers: no residue from the previous mode */
+  IIR_DCBlock_Init(&dsp->dc_postmix_i);
+  IIR_DCBlock_Init(&dsp->dc_postmix_q);
+  IIR_DCBlock_Init(&dsp->dc_block_audio);
+
+  dsp->fm.prev_re    = 0.0f;
+  dsp->fm.prev_im    = 0.0f;
+  dsp->fm.de_emph.y1 = 0.0f;
+
+  memset(dsp->fir_audio.buf, 0, sizeof(dsp->fir_audio.buf));
+  dsp->fir_audio.idx = 0U;
+
+  memset(dsp->rx_hilbert.buf, 0, sizeof(dsp->rx_hilbert.buf));
+  dsp->rx_hilbert.idx = 0U;
+  memset(dsp->rx_i_delay, 0, sizeof(dsp->rx_i_delay));
+  dsp->rx_delay_idx   = 0U;
+
+  IIR_Biquad_t *bq[3] = { &dsp->notch, &dsp->bass_shelf, &dsp->treble_shelf };
+  for (uint32_t k = 0U; k < 3U; k++)
+    bq[k]->x1 = bq[k]->x2 = bq[k]->y1 = bq[k]->y2 = 0.0f;
+
+  dsp->agc.level      = 0.0f;
+  dsp->agc.env_smooth = 0.0f;
+  dsp->agc.gain       = 1.0f;
+  dsp->agc.hang_timer = 0U;
+  dsp->agc.prev_level = 0.0f;
+  dsp->agc.drate      = 0.0f;
+
+  if (!isfinite(dsp->rx_last)) dsp->rx_last = 0.0f;
+  rx_soft_start(dsp);
+}
+
+/* Channel filter for dsp->mode and dsp->bw_hz.
+ * CW: bw_hz is the full passband width centred on the tuned signal (the −pitch
+ * pre-shift in eff_if puts it at 0 Hz here), so the one-sided LPF cutoff is half
+ * of it; below 500 Hz the narrow filter behind it sets the width.  AM: bw_hz is
+ * the full RF bandwidth centred on the carrier (TS-2000 FW semantics — FW6000 =
+ * ±3 kHz sidebands), so the cutoff is likewise half.  SSB/DIGI: the sideband is
+ * selected in the phasing demod, so the cutoff equals the audio bandwidth. */
+static void chan_set_width(DSP_State_t *dsp)
+{
+  uint32_t sr  = dsp->sample_rate ? dsp->sample_rate : 48000U;
+  bool  narrow = (dsp->mode == MODE_CW) && (dsp->bw_hz < 499.5f);
+  float cutoff = (dsp->mode == MODE_CW || dsp->mode == MODE_AM)
+                   ? (dsp->bw_hz * 0.5f) : dsp->bw_hz;
+  if (narrow) {
+    CwNarrow_SetBW(dsp->bw_hz, sr);
+    if (!dsp->cw_narrow) CwNarrow_Reset();
+    cutoff = CWN_CHAN_HZ;
+  }
+  dsp->cw_narrow = narrow;
+  ChanFilter_SetCutoff(&dsp->chan, cutoff / (float)sr);
+}
+
 /* ============================================================
  *  DSP Engine – init / config
  * ============================================================ */
@@ -898,7 +1098,8 @@ void DSP_Init(DSP_State_t *dsp, uint32_t sample_rate)
   float bw = 6000.0f / (float)sample_rate;
   ChanFilter_Reset(&dsp->chan);
   ChanFilter_SetCutoff(&dsp->chan, bw);
-  FIR_Init_LPF(&dsp->fir_audio, 4000.0f / (float)sample_rate, 32U);
+  FIR_Init_LPF(&dsp->fir_audio, 4000.0f / (float)sample_rate, 63U);
+  memset(&s_cwn, 0, sizeof(s_cwn));            /* .cached_ram is not cleared at boot */
 
   IIR_DCBlock_Init(&dsp->dc_block_audio);
   IIR_DCBlock_Init(&dsp->dc_postmix_i);
@@ -946,9 +1147,9 @@ void DSP_Init(DSP_State_t *dsp, uint32_t sample_rate)
   memset(dsp->rx_i_delay, 0, sizeof(dsp->rx_i_delay));
   dsp->rx_delay_idx = 0U;
 
-  Hilbert_Init(&dsp->tx.hilbert);
-  memset(dsp->tx.audio_delay, 0, sizeof(dsp->tx.audio_delay));
-  dsp->tx.delay_idx    = 0;
+  Hilbert_Init(&s_tx_hilbert);
+  memset(&s_tx_lpf, 0, sizeof(s_tx_lpf));
+  dsp->tx.if_phase_acc = 0U;
   dsp->tx.fm_phase_acc = 0U;
   dsp->tx.fm_pre_x1    = 0.0f;
   /* Full-scale audio (±1.0) → NCO increment for ±FM_TX_DEV_HZ deviation */
@@ -961,11 +1162,11 @@ void DSP_Init(DSP_State_t *dsp, uint32_t sample_rate)
   dsp->tx.clip_count   = 0U;
   dsp->tx.cw_phase_acc    = 0;
   dsp->tx.cw_bfo_inc      = (uint32_t)((int64_t)700 * (int64_t)4294967296LL / (int64_t)sample_rate);
-  dsp->tx.cw_env_amp      = 0.0f;
+  dsp->tx.cw_env_pos      = 0.0f;
   dsp->tx.audio_gain   = 1.0f;
   dsp->tx.tx_lp_hz     = 2800.0f;
   dsp->tx.tx_hp_hz     = 200.0f;
-  FIR_Init_LPF(&dsp->tx.fir_audio, 2800.0f / (float)sample_rate, 32U);
+  lpf255_coeffs(s_tx_lpf.coeff, 2800.0f / (float)sample_rate);
   IIR_DCBlock_Init(&dsp->tx.dc_block);
   IIR_HP1_Init(&dsp->tx.hp_audio, 200.0f, sample_rate);
   dsp->tx.comp_env    = 0.0f;
@@ -1044,60 +1245,26 @@ void DSP_SetMode(DSP_State_t *dsp, SDR_Mode_t mode, uint32_t sample_rate)
    * this function; that is the sole place that updates dsp->bw_hz. */
   if (dsp->bw_hz <= 0.0f) dsp->bw_hz = mode_bw_hz;
 
-  /* Same half-width rule as DSP_SetBW (CW: bw_hz = full width around pitch;
-   * AM: bw_hz = full RF bandwidth around the carrier). */
-  float cutoff  = (mode == MODE_CW || mode == MODE_AM) ? (dsp->bw_hz * 0.5f)
-                                                       : dsp->bw_hz;
-  float bw_norm = cutoff / (float)sample_rate;
-  ChanFilter_Reset(&dsp->chan);
-  ChanFilter_SetCutoff(&dsp->chan, bw_norm);
-
-  /* Reset all DC blockers on mode switch to avoid residue from previous mode */
-  IIR_DCBlock_Init(&dsp->dc_postmix_i);
-  IIR_DCBlock_Init(&dsp->dc_postmix_q);
-  IIR_DCBlock_Init(&dsp->dc_block_audio);
-
-  /* Reset FM differentiator and de-emphasis to avoid stale IQ leaking into FM */
-  dsp->fm.prev_re    = 0.0f;
-  dsp->fm.prev_im    = 0.0f;
-  dsp->fm.de_emph.y1 = 0.0f;
+  chan_set_width(dsp);
 
   /* Reset TX FM modulator: pre-emphasis state and NCO phase (phase itself is
    * arbitrary, but a defined start keeps loopback tests deterministic) */
   dsp->tx.fm_phase_acc = 0U;
   dsp->tx.fm_pre_x1    = 0.0f;
 
-  /* Flush audio FIR buffer to prevent cross-mode transient (up to 64/4kHz ~16ms) */
-  memset(dsp->fir_audio.buf, 0, sizeof(dsp->fir_audio.buf));
-  dsp->fir_audio.idx = 0U;
-
   /* Per-mode audio LPF cutoff: CW audio now sits at pitch ± bw/2 (up to
    * 900 + 250 = 1150 Hz), so use 1.5 kHz — selectivity is provided by the
    * pitch-centred IF LPF, this only trims wideband noise.  Fixed (not
    * pitch-coupled) so pitch changes never re-init/flush this FIR mid-RX.
-   * All other modes use 4 kHz. */
+   * All other modes use 4 kHz (63 taps: −0.5 dB at 3 kHz). */
   {
     float audio_lp_hz = (mode == MODE_CW) ? 1500.0f : 4000.0f;
-    FIR_Init_LPF(&dsp->fir_audio, audio_lp_hz / (float)sample_rate, 32U);
+    FIR_Init_LPF(&dsp->fir_audio, audio_lp_hz / (float)sample_rate, 63U);
   }
 
-  /* Reset RX Hilbert FIR and I delay line: 31-sample startup transient is
-   * inaudible (~0.65 ms) and prevents stale data leaking across modes. */
-  memset(dsp->rx_hilbert.buf, 0, sizeof(dsp->rx_hilbert.buf));
-  dsp->rx_hilbert.idx = 0U;
-  memset(dsp->rx_i_delay, 0, sizeof(dsp->rx_i_delay));
-  dsp->rx_delay_idx   = 0U;
-
-  /* Reset AGC runtime: inherited level/gain from previous mode can cause
-   * an initial burst (if previous mode was loud) or silence (if quiet).
-   * env_smooth is also cleared so the smoothed envelope starts from zero.
-   * bypass and timing constants are set by AGC_SetMode() after this call. */
-  dsp->agc.level      = 0.0f;
-  dsp->agc.env_smooth = 0.0f;
-  dsp->agc.gain       = 1.0f;
-  dsp->agc.hang_timer = 0U;
-  dsp->agc.prev_level = 0.0f;
-  dsp->agc.drate      = 0.0f;
+  /* Nothing of the previous mode may leak into this one.  AGC bypass and
+   * timing constants are set by AGC_SetMode() after this call. */
+  rx_flush(dsp);
 
   /* Reset CW keying envelope so the decoder starts fresh after a mode change.
    * floor_sq restarts HIGH and settles down (20 ms fall) so keyed stays 0
@@ -1112,21 +1279,12 @@ void DSP_SetMode(DSP_State_t *dsp, SDR_Mode_t mode, uint32_t sample_rate)
 
 void DSP_SetBW(DSP_State_t *dsp, float bw_hz)
 {
-  if (bw_hz < 100.0f)   bw_hz = 100.0f;
+  float min_hz = (dsp->mode == MODE_CW) ? 50.0f : 100.0f;
+  if (bw_hz < min_hz)   bw_hz = min_hz;
   if (bw_hz > 24000.0f) bw_hz = 24000.0f;
-  uint32_t sr = dsp->sample_rate ? dsp->sample_rate : 48000U;
   dsp->bw_hz = bw_hz;
-  /* CW: bw_hz is the full passband width centred on the tuned signal (the
-   * −pitch pre-shift in eff_if puts it at 0 Hz here), so the one-sided LPF
-   * cutoff is half of it.  AM: bw_hz is the full RF bandwidth centred on
-   * the carrier (TS-2000 FW semantics — FW6000 = ±3 kHz sidebands), so the
-   * complex LPF cutoff is likewise half.  SSB/DIGI: sideband selection
-   * happens in the phasing demod, so the cutoff equals the full audio
-   * bandwidth. */
-  float cutoff  = (dsp->mode == MODE_CW || dsp->mode == MODE_AM)
-                    ? (bw_hz * 0.5f) : bw_hz;
-  float bw_norm = cutoff / (float)sr;
-  ChanFilter_SetCutoff(&dsp->chan, bw_norm);
+  chan_set_width(dsp);
+  if (dsp->rx_soft > RX_SOFT_RAMP) rx_soft_start(dsp);   /* set together with the mode */
 }
 
 void DSP_SetNotch(DSP_State_t *dsp, bool on, float hz)
@@ -1149,7 +1307,7 @@ void DSP_SetTxPassband(DSP_State_t *dsp, float hp_hz, float lp_hz)
   dsp->tx.tx_lp_hz = lp_hz;
   uint32_t sr = dsp->sample_rate ? dsp->sample_rate : 48000U;
   IIR_HP1_Init(&dsp->tx.hp_audio, hp_hz, sr);
-  FIR_Init_LPF(&dsp->tx.fir_audio, lp_hz / (float)sr, 32U);
+  lpf255_coeffs(s_tx_lpf.coeff, lp_hz / (float)sr);
 }
 
 /* ── CW pitch / reverse / sidetone ─────────────────────────────────────────
@@ -1308,6 +1466,7 @@ void DSP_Process(DSP_State_t *dsp,
                   uint32_t       len)
 {
   /* USER CODE BEGIN DSP_Process_0 */
+  fft_source(dsp, false);
   float power_acc = 0.0f;
   int32_t  adc_peak = 0;                  /* raw level for the RF AGC / OVL tag */
   uint32_t adc_hot = 0U, adc_clip = 0U;
@@ -1319,12 +1478,10 @@ void DSP_Process(DSP_State_t *dsp,
    * AGC_SetSpeed never reset these fields, so nothing else recovers them. */
   if (!isfinite(dsp->agc.level) || !isfinite(dsp->agc.env_smooth) ||
       !isfinite(dsp->agc.gain)) {
-    dsp->agc.level      = 0.0f;
-    dsp->agc.env_smooth = 0.0f;
-    dsp->agc.prev_level = 0.0f;
-    dsp->agc.drate      = 0.0f;
-    dsp->agc.gain       = 1.0f;
-    dsp->agc.hang_timer = 0U;
+    rx_flush(dsp);                 /* the bad value may still be in a filter */
+    lms_reset(&dsp->nr);
+    lms_reset(&dsp->bc);
+    NRSpec_Reset();
     dbg_agc_nan_resets++;
   }
 
@@ -1563,6 +1720,7 @@ void DSP_Process(DSP_State_t *dsp,
     /* ── 5. FIR LPF I and Q (band-limit for demod) */
     float filt_i = shift_i, filt_q = shift_q;
     ChanFilter_Process(&dsp->chan, &filt_i, &filt_q);
+    if (dsp->cw_narrow) CwNarrow_Process(&filt_i, &filt_q);
 
     /* ── 5b. S-meter: band-limited IQ power before AGC.
      *        filt_i²+filt_q² is the instantaneous complex baseband power,
@@ -1634,13 +1792,12 @@ void DSP_Process(DSP_State_t *dsp,
     /* ── 5e. Hilbert FIR on Q + matched I delay for USB/LSB phasing demod.
      *
      *  Demod_USB/LSB expect H{Q} (Hilbert-transformed Q) as second argument,
-     *  not raw Q.  The Hilbert FIR has group delay = HILBERT_DELAY = 31 samples;
-     *  I is delayed through a ring buffer of size (HILBERT_DELAY+1) = 32 to
+     *  not raw Q.  The Hilbert FIR has group delay = HILBERT_DELAY samples;
+     *  I is delayed through a ring buffer of size (HILBERT_DELAY+1) to
      *  keep I and H{Q} time-aligned.
      *
      *  Only active in USB/LSB/CW modes to save computation.  The Hilbert FIR
-     *  and delay buffer are reset in DSP_SetMode so the first 31 startup
-     *  samples output zero (inaudible at 48 kHz).
+     *  and delay buffer are reset in DSP_SetMode.
      *
      *  CW reuses the same phasing product detector as USB/LSB (picked via
      *  cw_reverse below) instead of an envelope detector with a reinserted
@@ -1659,8 +1816,8 @@ void DSP_Process(DSP_State_t *dsp,
        * mirrored spectrum display, but the demodulator works on raw filt_q.
        * Negate Q here so the Hilbert sees +sin convention that Demod_USB/LSB
        * expect: H{+sin}=-cos for USB, H{-sin}=+cos for LSB. */
-      filt_q_h = Hilbert_Process(&dsp->rx_hilbert, -filt_q);
-      /* Ring-buffer I delay: write current, read oldest (31 samples ago) */
+      filt_q_h = Hilbert_Process(&dsp->rx_hilbert, -filt_q, NULL);
+      /* Ring-buffer I delay: write current, read oldest */
       dsp->rx_i_delay[dsp->rx_delay_idx] = filt_i;
       uint16_t rd = (uint16_t)((dsp->rx_delay_idx + 1U) % (HILBERT_DELAY + 1U));
       filt_i_d     = dsp->rx_i_delay[rd];
@@ -1733,6 +1890,16 @@ void DSP_Process(DSP_State_t *dsp,
     audio = IIR_Biquad_Process(&dsp->bass_shelf,   audio);
     audio = IIR_Biquad_Process(&dsp->treble_shelf, audio);
 
+    /* ── 8c. Fade out, silent while the filters fill after a mode change, fade in. */
+    if (dsp->rx_soft > 0U) {
+      dsp->rx_soft--;
+      if (dsp->rx_soft >= RX_SOFT_RAMP)
+        audio = dsp->rx_last * 0.98f;       /* let the old audio die out, ~1 ms */
+      else
+        audio *= 1.0f - (float)dsp->rx_soft * (1.0f / (float)RX_SOFT_RAMP);
+    }
+    dsp->rx_last = audio;
+
     /* ── 9. Write: 16-bit sample right-justified in bits[15:0] of 32-bit DMA word.
      *           STM32H7 SAI non-pack: DataSize=16 in bits[15:0], bits[31:16] ignored by SAI. */
     int32_t out_val = (int32_t)(audio * dsp->rx_volume_scale * 32767.0f);
@@ -1769,60 +1936,54 @@ void DSP_Process(DSP_State_t *dsp,
 /* USER CODE END 1 */
 
 /* ============================================================
- *  Hilbert Transform FIR (90° phase shift for SSB TX)
+ *  Hilbert Transform FIR (90° phase shift)
  *
- *  h[n] = 0                         if (n-M) even
- *  h[n] = (2 / (pi*(n-M))) * w[n]   if (n-M) odd
- *  Hamming window, N = HILBERT_TAPS (63), M = 31.
- *
- *  After computing coefficients, normalize passband gain to 1.0 at Fs/8
- *  (≈6kHz @ 48kHz) so that the Hilbert Q-branch and the linear delay
- *  I-branch have equal amplitude → good carrier suppression in SSB.
+ *  h[k] = 2/(pi*k) * w[k] for odd k, 0 for even k (k = distance from the
+ *  centre, older samples positive).  Kaiser window, beta = 4: best compromise
+ *  between the low end (TX Low 200 Hz) and the ripple above it.
  * ============================================================ */
-void Hilbert_Init(Hilbert_t *h)
+static float bessel_i0(float x)
 {
-  const int N = HILBERT_TAPS;
-  const int M = (N - 1) / 2;
-
-  for (int n = 0; n < N; n++) {
-    int k = n - M;
-    float c = 0.0f;
-    if ((k & 1) != 0) {
-      c = 2.0f / (3.14159265358979f * (float)k);
-      float w = 0.54f - 0.46f * cosf(2.0f * 3.14159265358979f
-                                      * (float)n / (float)(N - 1));
-      c *= w;
-    }
-    h->coeff[n] = c;
-    h->buf[n]   = 0.0f;
+  float s = 1.0f, t = 1.0f;
+  for (uint32_t k = 1U; k < 20U; k++) {
+    float a = x / (2.0f * (float)k);
+    t *= a * a;
+    s += t;
   }
-  h->idx = 0;
-
-  /* Normalize passband gain to 1.0 at f = Fs/8.
-   * Hamming windowing reduces the ideal-Hilbert unity gain to ~0.94;
-   * without correction the Q branch is weaker than the I (delay) branch,
-   * leaving an uncanncelled carrier residue in the SSB output. */
-  float re = 0.0f, im = 0.0f;
-  const float omega = 2.0f * 3.14159265358979f / 8.0f; /* 2pi * (Fs/8)/Fs */
-  for (int n = 0; n < N; n++) {
-    float phase = omega * (float)(n - M);
-    re += h->coeff[n] * cosf(phase);
-    im += h->coeff[n] * sinf(phase);
-  }
-  float gain = sqrtf(re * re + im * im);
-  if (gain > 0.01f) {
-    float inv = 1.0f / gain;
-    for (int n = 0; n < N; n++) h->coeff[n] *= inv;
-  }
+  return s;
 }
 
-float Hilbert_Process(Hilbert_t *h, float x)
+void Hilbert_Init(Hilbert_t *h)
 {
-  uint32_t w = h->idx, n = w + 1U;
-  h->buf[w] = x;
-  h->idx = (uint16_t)((n < HILBERT_TAPS) ? n : 0U);
-  return fir_mac(h->coeff, &h->buf[w], n)
-       + fir_mac(&h->coeff[n], &h->buf[HILBERT_TAPS - 1U], HILBERT_TAPS - n);
+  const float beta = 4.0f, inv = 1.0f / bessel_i0(beta);
+  for (uint32_t m = 0U; m < HILBERT_COEFFS; m++) {
+    float k = (float)(2U * m + 1U);
+    float r = k / (float)HILBERT_DELAY;
+    h->coeff[m] = 2.0f / (3.14159265f * k)
+                * bessel_i0(beta * sqrtf(fmaxf(0.0f, 1.0f - r * r))) * inv;
+  }
+  memset(h->buf, 0, sizeof(h->buf));
+  h->idx = 0U;
+}
+
+float Hilbert_Process(Hilbert_t *h, float x, float *delayed)
+{
+  uint32_t w = h->idx;
+  h->buf[w] = h->buf[w + HILBERT_TAPS] = x;
+  h->idx = (uint16_t)((w + 1U < HILBERT_TAPS) ? (w + 1U) : 0U);
+
+  const float *mid = &h->buf[w + 1U + HILBERT_DELAY];
+  if (delayed != NULL) *delayed = mid[0];
+  const float *o = mid - 1, *n = mid + 1, *c = h->coeff;  /* older, newer side */
+  float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+  for (uint32_t k = HILBERT_COEFFS / 4U; k > 0U; k--) {
+    float d0 = o[ 0] - n[0], d1 = o[-2] - n[2];
+    float d2 = o[-4] - n[4], d3 = o[-6] - n[6];
+    s0 += c[0] * d0;  s1 += c[1] * d1;
+    s2 += c[2] * d2;  s3 += c[3] * d3;
+    o -= 8; n += 8; c += 4;
+  }
+  return (s0 + s1) + (s2 + s3);
 }
 
 /* ============================================================
@@ -1851,6 +2012,7 @@ static inline int16_t tx_ring_sample(uint32_t base, uint32_t k)
 void DSP_ProcessTX(DSP_State_t *dsp, int32_t *iq_out, uint32_t len)
 {
   /* USER CODE BEGIN DSP_ProcessTX_0 */
+  fft_source(dsp, true);
 
   /* Snapshot tx_count once under a brief critical section.
    * USB_Audio_WriteTX (USB IRQ) increments tx_count concurrently.  We read a
@@ -1951,7 +2113,7 @@ void DSP_ProcessTX(DSP_State_t *dsp, int32_t *iq_out, uint32_t len)
      *       Filtering the real audio signal band-limits and ensures
      *       equal spectral amplitude entering both I (delay) and Q (Hilbert)
      *       branches. Do NOT add another filter after the modulator. */
-    float audio_lp = FIR_Process(&dsp->tx.fir_audio, audio);
+    float audio_lp = AudioFilter_Process(&s_tx_lpf, audio);
 
     /* ── 4b. TX compressor + soft limiter.
      *
@@ -2007,14 +2169,10 @@ void DSP_ProcessTX(DSP_State_t *dsp, int32_t *iq_out, uint32_t len)
       case MODE_LSB:
       case MODE_DIGU:
       case MODE_DIGL: {
-        /* Phasing method: delay I by Hilbert group delay = (N-1)/2 samples.
+        /* Phasing method: I = audio delayed by the group delay of the Hilbert FIR.
          * DIGU uses USB polarity (Q=+H), DIGL uses LSB polarity (Q=-H). */
-        const uint16_t M = (HILBERT_TAPS - 1U) / 2U;
-        dsp->tx.audio_delay[dsp->tx.delay_idx] = audio_lp;
-        uint16_t ridx = (uint16_t)((dsp->tx.delay_idx + HILBERT_TAPS - M) % HILBERT_TAPS);
-        float audio_d = dsp->tx.audio_delay[ridx];
-        dsp->tx.delay_idx = (uint16_t)((dsp->tx.delay_idx + 1U) % HILBERT_TAPS);
-        float audio_h = Hilbert_Process(&dsp->tx.hilbert, audio_lp);
+        float audio_d;
+        float audio_h = Hilbert_Process(&s_tx_hilbert, audio_lp, &audio_d);
         tx_i = audio_d;
         tx_q = (dsp->mode == MODE_USB || dsp->mode == MODE_DIGU) ? +audio_h : -audio_h;
         break;
@@ -2029,10 +2187,12 @@ void DSP_ProcessTX(DSP_State_t *dsp, int32_t *iq_out, uint32_t len)
         /* Keyed CW carrier at LO+pitch Hz (USB sideband) with click-free envelope.
          * cw_key_out is written by the main-loop keyer; volatile for ISR safety.
          * PA_Protect foldback/trip and tx_power act via drive at step 5b. */
-        float env_tgt = dsp->cw_key_out ? CW_TX_AMP : 0.0f;
-        /* Attack ~3 ms, release ~6 ms at 48 kHz (1 sample ≈ 0.021 ms) */
-        float coeff = (env_tgt > dsp->tx.cw_env_amp) ? 0.9994f : 0.9988f;
-        dsp->tx.cw_env_amp = dsp->tx.cw_env_amp * coeff + env_tgt * (1.0f - coeff);
+        float pos = dsp->tx.cw_env_pos + (dsp->cw_key_out ? CW_EDGE_STEP : -CW_EDGE_STEP);
+        if (pos > 1.0f) pos = 1.0f;
+        if (pos < 0.0f) pos = 0.0f;
+        dsp->tx.cw_env_pos = pos;
+        uint32_t ei  = (uint32_t)(pos * (float)(NCO_LUT_SIZE / 2U)) + NCO_LUT_SIZE / 4U;
+        float    env = CW_TX_AMP * (0.5f - 0.5f * s_nco_sin_lut[ei & NCO_LUT_MASK]);
         dsp->tx.cw_phase_acc += dsp->tx.cw_bfo_inc;
         uint32_t cw_idx = dsp->tx.cw_phase_acc >> (32U - NCO_LUT_BITS);
         float cw_cos = s_nco_sin_lut[(cw_idx + (NCO_LUT_SIZE / 4U)) & NCO_LUT_MASK];
@@ -2042,8 +2202,8 @@ void DSP_ProcessTX(DSP_State_t *dsp, int32_t *iq_out, uint32_t len)
          * own frequency (mirrors the RX ±pitch convention above).  Sidetone
          * monitor taps the I channel only, so it is unaffected. */
         if (dsp->cw_reverse) cw_sin = -cw_sin;
-        tx_i = cw_cos * dsp->tx.cw_env_amp;
-        tx_q = cw_sin * dsp->tx.cw_env_amp;
+        tx_i = cw_cos * env;
+        tx_q = cw_sin * env;
         break;
       }
       case MODE_FM: {
@@ -2082,6 +2242,20 @@ void DSP_ProcessTX(DSP_State_t *dsp, int32_t *iq_out, uint32_t len)
     tx_i *= drive_s;
     tx_q *= drive_s;
 
+    /* ── 5b2. AM and FM: the carrier is at 0 Hz here and the codec is AC-coupled
+     *        to the QSE (C21/C22), so as it stands no carrier would leave the
+     *        radio.  Turn the pair up by TX_CARRIER_IF_HZ; csdr_apply_tx puts the
+     *        LO the same amount lower.  The display keeps the unshifted pair. */
+    float out_i = tx_i, out_q = tx_q;
+    if (dsp->mode == MODE_AM || dsp->mode == MODE_FM) {
+      dsp->tx.if_phase_acc += TX_IF_PHASE_INC;
+      uint32_t ix = dsp->tx.if_phase_acc >> (32U - NCO_LUT_BITS);
+      float cs = s_nco_sin_lut[(ix + (NCO_LUT_SIZE / 4U)) & NCO_LUT_MASK];
+      float sn = s_nco_sin_lut[ix];
+      out_i = tx_i * cs - tx_q * sn;
+      out_q = tx_i * sn + tx_q * cs;
+    }
+
     /* ── 5c. TX ALC — DAC overload guard on the FINAL IQ pair.
      *        Peak = max(|I|, |Q after IQ pre-correction|) so Hilbert
      *        overshoot and iq_q_gain > 1 are both covered.  Instant attack
@@ -2089,17 +2263,18 @@ void DSP_ProcessTX(DSP_State_t *dsp, int32_t *iq_out, uint32_t len)
      *        τ ≈ 200 ms.  Only engages near full scale: low drive, the
      *        0.7 CW/FM carrier, etc. never touch it.  Scaling commutes with
      *        the linear IQ correction, so qc is reused at step 6b. */
-    float qc = dsp->tx.iq_q_gain * tx_q + dsp->tx.iq_q_xi * tx_i;
+    float qc = dsp->tx.iq_q_gain * out_q + dsp->tx.iq_q_xi * out_i;
     {
-      float pk = fabsf(tx_i);
+      float pk = fabsf(out_i);
       float aq = fabsf(qc);
       if (aq > pk) pk = aq;
       pk *= alc_g;
       if (pk > TX_ALC_REF) alc_g *= TX_ALC_REF / pk;
       else                 alc_g += TX_ALC_REL_K * (1.0f - alc_g);
-      tx_i *= alc_g;
-      tx_q *= alc_g;
-      qc   *= alc_g;
+      tx_i  *= alc_g;
+      tx_q  *= alc_g;
+      out_i *= alc_g;
+      qc    *= alc_g;
       float tot = comp_gr * alc_g;          /* meter: compressor × ALC */
       if (tot < gr_min) gr_min = tot;
     }
@@ -2129,12 +2304,11 @@ void DSP_ProcessTX(DSP_State_t *dsp, int32_t *iq_out, uint32_t len)
     /* ── 6b. QSE IQ pre-correction — after the FFT feed so the TX spectrum
      *        shows the ideal signal, not the cal predistortion.
      *        qc = iq_q_gain·Q + iq_q_xi·I, already ALC-scaled at 5c. */
-    tx_q = qc;
 
     /* ── 7. Write to SAI TX DMA: 16-bit sample right-justified in bits[15:0].
      *       After 5c this clamp should never fire — count it if it does. */
-    int32_t i_val = (int32_t)(tx_i * 32767.0f);
-    int32_t q_val = (int32_t)(tx_q * 32767.0f);
+    int32_t i_val = (int32_t)(out_i * 32767.0f);
+    int32_t q_val = (int32_t)(qc * 32767.0f);
     if (i_val >  32767)  { i_val =  32767; clips++; }
     if (i_val < -32768)  { i_val = -32768; clips++; }
     if (q_val >  32767)  { q_val =  32767; clips++; }
@@ -2172,6 +2346,9 @@ void DSP_TxResetForKeyDown(DSP_State_t *dsp)
   dsp->tx.alc_gain     = 1.0f;   /* no stale ALC from the previous over */
   dsp->tx.alc_gr_min   = 1.0f;
   dsp->tx.clip_count   = 0U;
+  dsp->tx.cw_env_pos   = 0.0f;
+  memset(s_tx_lpf.buf,     0, sizeof(s_tx_lpf.buf));       /* end of the previous over */
+  memset(s_tx_hilbert.buf, 0, sizeof(s_tx_hilbert.buf));
 }
 
 uint32_t DSP_TxTakeClips(DSP_State_t *dsp)

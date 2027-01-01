@@ -126,6 +126,7 @@ static PA_Fault_t s_pa_wflt_drawn  = (PA_Fault_t)0xFFU;
 
 /* CPU-only: IIR smoother + colour LUT */
 static float    s_wf_smooth[DSP_FFT_SIZE];
+static bool     s_wf_smooth_valid = false;   /* false: RX↔TX or zoom changed → start over */
 static uint16_t s_wf_lut[256];
 static int16_t  s_smeter_voltage_x10 = 0;
 
@@ -178,7 +179,7 @@ static bool     s_mtr_static_valid = false;
 static struct {
   uint32_t freq_hz;
   uint32_t freq_b_hz;
-  int16_t  rit_hz;
+  bool     split;
   bool     tx_mode;
   uint8_t  active_vfo;
   uint8_t  tx_power;
@@ -222,6 +223,11 @@ static struct {
 /* ── pwr_compress: fast log2-based amplitude normalise ───────────────────── */
 #define PWR_LOG2_FLOOR  (-26.6f)
 #define PWR_LOG2_RANGE  ( 26.6f)
+/* TX spectrum and waterfall: the modulator output is a known quantity, so the
+ * top of the scale is a full-scale tone (the 512-point FFT adds 48 dB), not the
+ * −48 dBFS of the RX scale, where speech, its unwanted sideband and its IMD
+ * products all hit the top. */
+#define TX_SPEC_GAIN    (1.0f / 65536.0f)
 static inline float pwr_compress(float pwr)
 {
   if (pwr < 1e-9f) return 0.0f;
@@ -485,6 +491,7 @@ bool SDR_UI_IsTXZoneBlanked(void) { return s_tx_zone_blanked; }
 
 void SDR_UI_SetTXMode(bool tx_active)
 {
+  if (tx_active != s_tx_zone_blanked) s_wf_smooth_valid = false;
   if (s_ui_overlay) {
     /* Remember the wanted zone state; SDR_UI_SetOverlayActive(false) blanks. */
     s_tx_zone_blanked = tx_active;
@@ -593,7 +600,7 @@ void SDR_UI_DrawTXSpectrum(const float *fft_db, uint16_t bins,
     float    fbin = (float)b_lo + (float)x * bpp;
     uint16_t bi   = (uint16_t)(fbin + 0.5f);
     if (bi >= bins) bi = (uint16_t)(bins - 1U);
-    float    p    = pwr_compress(fft_db[bi]);
+    float    p    = pwr_compress(fft_db[bi] * TX_SPEC_GAIN);
     uint16_t h    = (uint16_t)(p * (float)(SPEC_H - 2U) + 0.5f);
     if (h > fill_bot) h = fill_bot;
     s_spec_py[x]  = (h > 0U) ? (uint16_t)(SPEC_H - 1U - h) : NO_SIG;
@@ -647,6 +654,10 @@ void SDR_UI_DrawTXSpectrum(const float *fft_db, uint16_t bins,
   /* ── TX waterfall ────────────────────────────────────────────────────────── *
    * Newest row on top, history moves down: same direction as the RX waterfall,
    * which continues on this buffer when the over ends.                       */
+  if (!s_wf_smooth_valid) {
+    s_wf_smooth_valid = true;
+    memcpy(s_wf_smooth, fft_db, ((bins < DSP_FFT_SIZE) ? bins : DSP_FFT_SIZE) * sizeof(float));
+  }
   for (uint16_t b = b_lo; b <= b_hi; b++)
     s_wf_smooth[b] = WF_SMOOTH_TX * s_wf_smooth[b]
                    + (1.0f - WF_SMOOTH_TX) * fft_db[b];
@@ -656,7 +667,7 @@ void SDR_UI_DrawTXSpectrum(const float *fft_db, uint16_t bins,
     float    fbin = (float)b_lo + (float)x * bpp;
     uint16_t bi   = (uint16_t)(fbin + 0.5f);
     if (bi >= bins) bi = (uint16_t)(bins - 1U);
-    int idx = (int)(pwr_compress(s_wf_smooth[bi]) * 255.0f + 0.5f);
+    int idx = (int)(pwr_compress(s_wf_smooth[bi] * TX_SPEC_GAIN) * 255.0f + 0.5f);
     if (idx < 0) idx = 0; else if (idx > 255) idx = 255;
     wf_row[x] = s_wf_lut[(uint8_t)idx];
   }
@@ -666,12 +677,8 @@ void SDR_UI_DrawTXSpectrum(const float *fft_db, uint16_t bins,
 }
 
 /* ── Spectrum zoom state ─────────────────────────────────────────────────────
- * zoom=0 → ±24kHz   half=128
- * zoom=1 → ±18kHz   half= 96
- * zoom=2 → ±12kHz   half= 64
- * zoom=3 → ±6kHz    half= 32
- * zoom=4 → ±3kHz    half= 16
- * ─────────────────────────────────────────────────────────────────────────── */
+ * zoom 0..3 → ±24 / ±12 / ±6 / ±3 kHz: the DSP decimates (DSP_SetSpecDecim), so
+ * the FFT always covers the whole width. */
 static uint8_t  s_spec_zoom     = 0U;
 static uint32_t s_spec_sr       = 48000U;
 static uint32_t s_spec_orig_sr  = 48000U;   /* SR at DrawFrame (never changes with zoom) */
@@ -1305,7 +1312,7 @@ void SDR_UI_DrawSidebarRight(const SDR_UI_State_t *ui)
   const uint16_t item_h  = 24U;
   const uint16_t val_off =  4U;
 
-  /* RIT in Hz.  Menu and FN stop at ±999, CAT at ±9999: "+9999" still fits
+  /* RIT in Hz, up to ±9999: "+9999" still fits
    * next to the label (28 + 53 of 84 px). */
   char rit_str[8];
   snprintf(rit_str, sizeof(rit_str), (ui->rit_hz != 0) ? "%+d" : "%d", (int)ui->rit_hz);
@@ -1387,10 +1394,10 @@ void SDR_UI_DrawVFO(const SDR_UI_State_t *ui)
     uint32_t bk = (ui->freq_b_hz % 1000000UL) / 1000UL;
     uint32_t bh = ui->freq_b_hz % 1000UL;
     const char *pfx = (ui->active_vfo == 0U) ? "B:" : "A:";
-    snprintf(sub_str, sizeof(sub_str), "%s%lu.%03lu.%03lu",
-             pfx, (unsigned long)bm, (unsigned long)bk, (unsigned long)bh);
-  } else if (ui->rit_hz != 0) {
-    snprintf(sub_str, sizeof(sub_str), "RIT %+d Hz", (int)ui->rit_hz);
+    /* Split: this VFO transmits; while it does, the large reading is the TX
+     * frequency and this line the receive one. */
+    snprintf(sub_str, sizeof(sub_str), "%s%s%lu.%03lu.%03lu",
+             !ui->split ? "" : ui->tx_mode ? "RX " : "TX ", pfx, (unsigned long)bm, (unsigned long)bk, (unsigned long)bh);
   }
 
   /* RX = green (subtle), TX = red — per UI spec */
@@ -1467,14 +1474,10 @@ void SDR_UI_DrawVFO(const SDR_UI_State_t *ui)
       ln_medchar(ln, 2U, row - vfoi_y, *vl, vc, UI_VFO_BG);
     }
 
-    /* Sub-line: secondary VFO freq | RIT offset — MED (12×16) for visibility */
-    if (ui->freq_b_hz > 0U) {
-      if (row >= sub_y && (row - sub_y) < MED_H)
-        ln_medstr(ln, 4U, row - sub_y, sub_str, UI_FREQ_SUB, UI_VFO_BG);
-    } else if (ui->rit_hz != 0) {
-      if (row >= sub_y && (row - sub_y) < MED_H)
-        ln_medstr(ln, 4U, row - sub_y, sub_str, UI_FREQ_SUB, UI_VFO_BG);
-    }
+    /* Sub-line: the other VFO — MED (12×16) for visibility, amber in split */
+    if (row >= sub_y && (row - sub_y) < MED_H)
+      ln_medstr(ln, 4U, row - sub_y, sub_str,
+                ui->split ? UI_STATUS_WARN : UI_FREQ_SUB, UI_VFO_BG);
 
     /* RX/TX badge — 1-px rounded corners */
     if (row >= rt_by && row < rt_by + rt_bad_h) {
@@ -1528,7 +1531,7 @@ void SDR_UI_DrawVFO(const SDR_UI_State_t *ui)
 
   bool lower_chg = !s_vfo_cache.valid
       || s_vfo_cache.freq_b_hz  != ui->freq_b_hz
-      || s_vfo_cache.rit_hz     != ui->rit_hz
+      || s_vfo_cache.split      != ui->split
       || s_vfo_cache.tx_mode    != ui->tx_mode
       || s_vfo_cache.active_vfo != ui->active_vfo
       || s_vfo_cache.tx_power   != ui->tx_power
@@ -1549,7 +1552,7 @@ void SDR_UI_DrawVFO(const SDR_UI_State_t *ui)
   /* Update cache */
   s_vfo_cache.freq_hz    = ui->freq_hz;
   s_vfo_cache.freq_b_hz  = ui->freq_b_hz;
-  s_vfo_cache.rit_hz     = ui->rit_hz;
+  s_vfo_cache.split      = ui->split;
   s_vfo_cache.tx_mode    = ui->tx_mode;
   s_vfo_cache.active_vfo = ui->active_vfo;
   s_vfo_cache.tx_power   = ui->tx_power;
@@ -1603,7 +1606,7 @@ void SDR_UI_DrawVFO(const SDR_UI_State_t *ui)
     s_vfo_skip_count++;
   }
 
-  /* Push lower section (sub-line / RIT / TX indicator) */
+  /* Push lower section (sub-line / TX power) */
   if (lower_chg) {
     LCD_PushWindow(VFO_X, (uint16_t)(VFO_Y + VFO_SPLIT),
                    (uint16_t)(VFO_X + VFO_W - 1U), VFO_Y2 - 1U,
@@ -2406,8 +2409,10 @@ void SDR_UI_WaterfallPush(uint8_t buf_idx)
 void SDR_UI_DrawWaterfall(const float *fft_db, uint16_t bins, uint32_t centre_hz)
 {
   if (!bins || bins > DSP_FFT_SIZE) return;
-  if (!avg_scroll(s_wf_smooth, bins, &s_wf_centre_hz, centre_hz, s_spec_sr))
+  if (!avg_scroll(s_wf_smooth, bins, &s_wf_centre_hz, centre_hz, s_spec_sr)
+      || !s_wf_smooth_valid)
     memcpy(s_wf_smooth, fft_db, bins * sizeof(float));
+  s_wf_smooth_valid = true;
   uint8_t idx = SDR_UI_WaterfallPrecompute(fft_db, bins);
   SDR_UI_WaterfallPush(idx);
 }
@@ -2423,6 +2428,7 @@ void SDR_UI_SetSpecZoom(uint8_t zoom)
   s_spec_half_ovr  = s_zoom_half_ovr[zoom];
   s_spec_py_valid  = false;   /* force full redraw; old cache mismatches new decimation */
   s_spec_avg_valid = false;
+  s_wf_smooth_valid = false;
   draw_footer_rows(spec_half_span_hz());
 }
 
@@ -2495,6 +2501,7 @@ void SDR_UI_GetSpecSkipStats(uint32_t *skip_hits, uint32_t *draw_hits)
 static bool     s_cw_dec_active = false;
 static bool     s_info_msg      = false;   /* a timed status message is shown */
 static uint32_t s_info_msg_ms   = 0U;
+static char     s_info_msg_txt[48];
 
 static void cw_text_draw_rows(const char *text)
 {
@@ -2529,20 +2536,33 @@ static void cw_text_draw_rows(const char *text)
   }
 }
 
-void SDR_UI_DrawCWText(const char *text)  { s_info_msg = false; cw_text_draw_rows(text); }
-void SDR_UI_ClearCWText(void)             { s_info_msg = false; cw_text_draw_rows(NULL);  }
+/* While the menu covers the strip a decoder draws nothing, so it does not take
+ * the place of a message either. */
+void SDR_UI_DrawCWText(const char *text)
+{
+  if (!s_ui_overlay) s_info_msg = false;
+  cw_text_draw_rows(text);
+}
+void SDR_UI_ClearCWText(void)             { SDR_UI_DrawCWText(NULL); }
 void SDR_UI_SetCWDecActive(bool on)       { s_cw_dec_active = on; SDR_UI_ClearCWText(); }
 
 void SDR_UI_ShowMessage(const char *text)
 {
-  cw_text_draw_rows(text);
+  snprintf(s_info_msg_txt, sizeof(s_info_msg_txt), "%s", text);
+  cw_text_draw_rows(s_info_msg_txt);
   s_info_msg    = true;
   s_info_msg_ms = HAL_GetTick();
 }
 
+const char *SDR_UI_GetMessage(void)
+{
+  return (s_info_msg && (HAL_GetTick() - s_info_msg_ms) < SDR_UI_INFO_MSG_MS)
+         ? s_info_msg_txt : NULL;
+}
+
 void SDR_UI_InfoTick(void)
 {
-  if (s_info_msg && !s_ui_overlay && (HAL_GetTick() - s_info_msg_ms) >= SDR_UI_INFO_MSG_MS)
+  if (s_info_msg && !s_ui_overlay && SDR_UI_GetMessage() == NULL)
     SDR_UI_ClearCWText();
 }
 
@@ -2551,6 +2571,7 @@ void SDR_UI_DrawCWText(const char *text)  { (void)text; }
 void SDR_UI_ClearCWText(void)             {}
 void SDR_UI_SetCWDecActive(bool on)       { (void)on; }
 void SDR_UI_ShowMessage(const char *text) { (void)text; }
+const char *SDR_UI_GetMessage(void)       { return NULL; }
 void SDR_UI_InfoTick(void)                {}
 #endif
 
@@ -2581,7 +2602,7 @@ void SDR_UI_SetOverlayActive(bool on)
   draw_footer_rows(spec_half_span_hz());
 #if INFO_H > 0
   LCD_FillRect(0U, INFO_Y, (uint16_t)(LCD_W - 1U), (uint16_t)(INFO_Y2 - 1U), UI_BG);
-  cw_text_draw_rows(NULL);          /* "[DEC]" prefix when a decoder is armed */
+  cw_text_draw_rows(SDR_UI_GetMessage());   /* or just "[DEC]" when a decoder is armed */
   if (s_pa_warn_drawn != PA_STATE_NORMAL) s_pa_warn_drawn = (PA_State_t)0xFFU;
 #endif
   ui_yield();

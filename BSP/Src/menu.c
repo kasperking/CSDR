@@ -75,6 +75,7 @@ static int32_t _fan_val;   /* mirrors Fan_IsEnabled(), refreshed on menu open li
 static int32_t _spk_val;   /* mirrors CSDR_IsSpeakerAuto(), same scheme */
 static int32_t _bl_val, _usb_val, _iq_stream_val, _tx_src_val;
 static int32_t _clk_val;   /* seconds 0-86399, decomposed to HH:MM:SS for display */
+static int32_t s_clk_ofs;  /* what the edit adds to the running clock, seconds   */
 static int32_t _utcofs_val; /* Time Zone: RTC = UTC + offset (giờ, -12..+14) */
 
 /* Misc */
@@ -109,12 +110,37 @@ static MenuApplyFn s_reload_cb = NULL;
 static int32_t s_rfpwr_ref = -1;
 static uint8_t s_rfpct_ref = 100U;
 
-static void apply_clock(void)
+/* The clock keeps running while it is edited: the row shows clock + offset and
+ * the result is written once, when the edit ends — and only if it changed. */
+static void clock_load(void)
 {
+  uint8_t h, mi, s;
+  SDR_UI_GetClock(&h, &mi, &s);
+  int32_t t = (int32_t)h * 3600 + (int32_t)mi * 60 + (int32_t)s + s_clk_ofs;
+  _clk_val = ((t % 86400) + 86400) % 86400;
+}
+
+static void clock_commit(void)
+{
+  if (s_clk_ofs == 0) return;
+  clock_load();
   uint32_t s = (uint32_t)_clk_val;
-  SDR_UI_SetClock((uint8_t)((s / 3600U) % 24U),
-                  (uint8_t)((s % 3600U) / 60U),
-                  (uint8_t)(s % 60U));
+  SDR_UI_SetClock((uint8_t)(s / 3600U), (uint8_t)((s % 3600U) / 60U), (uint8_t)(s % 60U));
+  s_clk_ofs = 0;
+}
+
+/* Ends the edit of the current item, whichever key did it. */
+static void edit_done(Menu_Handle_t *m)
+{
+  MenuItem_t *it = Menu_CurrentItem(m);
+  if (m->editing && it && it->type == MENU_TYPE_TIME) clock_commit();
+  m->editing    = false;
+  m->time_field = 0U;
+}
+
+static void apply_backlight(void)
+{
+  CSDR_SetBacklight((uint8_t)_bl_val);
 }
 
 static void apply_utcofs(void)
@@ -368,7 +394,6 @@ void Menu_Init(Menu_Handle_t *m)
   m->item_count    = MENU_ITEM_COUNT;
   m->current_group = -1;
   m->prev_group    = -1;
-  _bl_val          = 80;
 
   /* ── Root groups (parent = -1) — appear in index order in root view ── */
   m->items[0] = (MenuItem_t){ "RX",    MENU_TYPE_GROUP,0,0,0,NULL,NULL,0U,NULL,NULL,-1 };
@@ -395,7 +420,7 @@ void Menu_Init(Menu_Handle_t *m)
   /* Every slot 0..MENU_ITEM_COUNT-1 MUST be assigned: a hole is zero-filled
    * by the memset above (label=NULL, parent=0) and would surface as a ghost
    * item in the RX group whose render dereferences NULL → hard fault. */
-  m->items[19] = (MenuItem_t){ "RIT(Hz)", MENU_TYPE_INT,  -999,999,1,    &_rit_val,    NULL,      0U, NULL,NULL,0 };
+  m->items[19] = (MenuItem_t){ "RIT(Hz)", MENU_TYPE_INT,  -9999,9999,1,  &_rit_val,    NULL,      0U, NULL,NULL,0 };
   m->items[63] = (MenuItem_t){ "RX Shift",MENU_TYPE_INT,  -2000,2000,50, &_rxshift_val,NULL,      0U, NULL,"Hz",0 };
 
   /* ── RTTY group (slot 53 root, children parent = 53) ─────────────── */
@@ -439,7 +464,7 @@ void Menu_Init(Menu_Handle_t *m)
 
   /* ── System group (parent = 5) — high-impact / calibration-type settings
    *    live here (PA sub-group).  On-screen order: s_view_order[]. ─── */
-  m->items[45] = (MenuItem_t){ "Backlight",   MENU_TYPE_INT,   0,100,10,&_bl_val,        NULL,          0U,NULL,NULL,5 };
+  m->items[45] = (MenuItem_t){ "Backlight",   MENU_TYPE_INT,  10,100,10,&_bl_val,        NULL,          0U,apply_backlight,"%",5 };
   m->items[46] = (MenuItem_t){ "USB",         MENU_TYPE_ENUM,  0,0,0,   &_usb_val,       usb_strs,      2U,NULL,NULL,5 };
   m->items[47] = (MenuItem_t){ "USB Stream",  MENU_TYPE_ENUM,  0,0,0,   &_iq_stream_val, iq_stream_strs,2U,NULL,NULL,5 };
   m->items[76] = (MenuItem_t){ "Cooling Fan", MENU_TYPE_ENUM,  0,0,0,   &_fan_val,       offauto_strs,  2U,apply_fan,NULL,5 };
@@ -475,7 +500,7 @@ void Menu_Init(Menu_Handle_t *m)
   m->items[73] = (MenuItem_t){ "Clear ATU Memory",MENU_TYPE_ACTION,0,0,0,NULL,NULL,           0U,NULL,NULL,49 };
 
   /* ── Clock sub-group (parent = 55) ──────────────────────── */
-  m->items[61] = (MenuItem_t){ "Set Time",  MENU_TYPE_TIME, 0,86399,1,&_clk_val,   NULL,0U,apply_clock, NULL,55 };
+  m->items[61] = (MenuItem_t){ "Set Time",  MENU_TYPE_TIME, 0,86399,1,&_clk_val,   NULL,0U,NULL,        NULL,55 };
   m->items[62] = (MenuItem_t){ "Time Zone", MENU_TYPE_INT,  -12,14,1, &_utcofs_val,NULL,0U,apply_utcofs,"h", 55 };
 
   /* ── About sub-group (parent = 67) ──────────────────────── */
@@ -523,14 +548,14 @@ static void menu_apply(void)
 /* ════ Navigation ════ */
 void Menu_Toggle(Menu_Handle_t *m)
 {
+  edit_done(m);
   menu_set_open(m, !m->open);
-  m->editing = false;
   m->current_group = -1;
   m->prev_group    = -1;
   if (m->open) {
-    uint8_t ch, cm, cs;
-    SDR_UI_GetClock(&ch, &cm, &cs);
-    _clk_val = (int32_t)((uint32_t)ch * 3600U + (uint32_t)cm * 60U + cs);
+    s_clk_ofs   = 0;
+    clock_load();
+    _bl_val     = (int32_t)CSDR_GetBacklight();
     _utcofs_val = GPS_NMEA_GetUtcOffset();
     menu_load_atu();
     _fan_val     = Fan_IsEnabled() ? 1 : 0;
@@ -555,6 +580,7 @@ static void change_val(Menu_Handle_t *m, int32_t d)
   MenuItem_t *it = Menu_CurrentItem(m);
   if (!it) return;
   menu_refresh_values();
+  if (it->type == MENU_TYPE_TIME) clock_load();
   int32_t v = *it->value_ptr;
   if (it->type == MENU_TYPE_INT) {
     v += d * it->step;
@@ -567,7 +593,9 @@ static void change_val(Menu_Handle_t *m, int32_t d)
     if (m->time_field == 0U)      { hh = (hh + d + 24) % 24; }
     else if (m->time_field == 1U) { mm = (mm + d + 60) % 60; }
     else                          { ss = (ss + d + 60) % 60; }
-    v = hh * 3600 + mm * 60 + ss;
+    s_clk_ofs += hh * 3600 + mm * 60 + ss - v;
+    clock_load();
+    return;
   } else {
     v += d;
     if (v < 0) v = (int32_t)it->enum_count - 1;
@@ -616,11 +644,7 @@ void Menu_Select(Menu_Handle_t *m)
       m->time_field = 0U;
     } else {
       m->time_field++;
-      if (m->time_field >= 3U) {
-        m->time_field = 0U;
-        m->editing    = false;
-        if (it->on_change) it->on_change();
-      }
+      if (m->time_field >= 3U) edit_done(m);
     }
   } else if (it->type != MENU_TYPE_ACTION && it->type != MENU_TYPE_INFO) {
     m->editing = !m->editing;
@@ -633,12 +657,7 @@ void Menu_Select(Menu_Handle_t *m)
 void Menu_Confirm(Menu_Handle_t *m)
 {
   if (!m->open) return;
-  if (m->editing) {
-    MenuItem_t *it = Menu_CurrentItem(m);
-    if (it && it->type == MENU_TYPE_TIME && it->on_change) it->on_change();
-  }
-  m->editing    = false;
-  m->time_field = 0U;
+  edit_done(m);
   menu_refresh_values();
   menu_apply();
   Menu_Render(m);
@@ -648,8 +667,7 @@ void Menu_Back(Menu_Handle_t *m)
 {
   if (!m->open) return;
   if (m->editing) {
-    m->editing    = false;
-    m->time_field = 0U;
+    edit_done(m);
     Menu_Render(m);
   } else if (m->current_group >= 0) {
     int8_t was_group = m->current_group;
@@ -692,15 +710,56 @@ static bool mcut_text_update(void)
   return true;
 }
 
-void Menu_LiveRefresh(Menu_Handle_t *m)
+/* Hint row: a status message of the radio if there is one (the strip it is
+ * normally drawn on is covered), else what the keys do. */
+static char s_hint_msg[48];         /* message on screen, "" = key hint */
+static void render_hint(Menu_Handle_t *m)
 {
-  if (!m->open || !s_rc.valid || !mcut_text_update()) return;
+  const uint16_t txt_hint = (uint16_t)((MENU_HINT_H - MCH_H) / 2U);
+  const uint16_t hint_y   = (uint16_t)(LCD_H - MENU_HINT_H);
+  const char *msg = SDR_UI_GetMessage();
+  snprintf(s_hint_msg, sizeof(s_hint_msg), "%s", (msg != NULL) ? msg : "");
+  const char *hint = (msg != NULL) ? s_hint_msg
+                   : m->editing
+                   ? "ENC=CHANGE  BTN/F4=DONE"
+                   : (m->current_group >= 0)
+                   ? "ENC=MOVE BTN=EDIT F4=BACK"
+                   : "ENC=MOVE BTN=SEL  F4=EXIT";
+  uint16_t fg = (msg != NULL) ? UI_STATUS_WARN : MENU_LBL_COLOR;
+  char cnt[12];
+  snprintf(cnt, sizeof(cnt), "%d/%d", m->cursor + 1, m->view_count);
+  uint16_t cnt_w = LCD_TextWidth(cnt, MFONT);
+  for (uint16_t fr = 0U; fr < MENU_HINT_H; fr++) {
+    uint16_t *ln = LN;
+    LCD_LineFill(ln, 0U, LCD_W, UI_BG);
+    if (fr >= txt_hint && fr < txt_hint + MCH_H) {
+      (void)mtxt(ln, (uint16_t)(MENU_X + MENU_PAD), fr - txt_hint, hint, fg, UI_BG);
+      (void)mtxt(ln, (uint16_t)(MENU_X + MENU_W - MENU_PAD - cnt_w), fr - txt_hint,
+                 cnt, MENU_LBL_COLOR, UI_BG);
+    }
+    push_ln((uint16_t)(hint_y + fr));
+  }
+}
+
+static void render_slot_row(Menu_Handle_t *m, uint8_t slot)
+{
   for (uint8_t vi = 0U; vi < m->view_count; vi++) {
-    if (m->view[vi] != MENU_IDX_MCUTEMP) continue;
+    if (m->view[vi] != slot) continue;
     uint16_t y = row_y(m, vi);
     if (y != 0xFFFFU) render_item(m, vi, y);
     return;
   }
+}
+
+void Menu_LiveRefresh(Menu_Handle_t *m)
+{
+  if (!m->open || !s_rc.valid) return;
+  if (mcut_text_update()) render_slot_row(m, MENU_IDX_MCUTEMP);
+  int32_t t = _clk_val;
+  clock_load();
+  if (_clk_val != t) render_slot_row(m, MENU_IDX_SETTIME);
+  const char *msg = SDR_UI_GetMessage();
+  if (strcmp((msg != NULL) ? msg : "", s_hint_msg) != 0) render_hint(m);
 }
 
 /* ════ Menu_Render ════ */
@@ -719,7 +778,6 @@ void Menu_Render(Menu_Handle_t *m)
            || s_rc.editing    != m->editing;
 
   const uint16_t txt_hdr  = (uint16_t)((MENU_HDR_H  - MCH_H) / 2U);
-  const uint16_t txt_hint = (uint16_t)((MENU_HINT_H - MCH_H) / 2U);
   const uint16_t items_y  = (uint16_t)(MENU_Y + MENU_HDR_H);
   const uint16_t items_h  = (uint16_t)(MENU_VISIBLE_ROWS * MENU_ITEM_H);
   const uint16_t hint_y   = (uint16_t)(LCD_H - MENU_HINT_H);
@@ -778,28 +836,7 @@ void Menu_Render(Menu_Handle_t *m)
     if (ny != 0xFFFFU) render_item(m, m->cursor, ny);
   }
 
-  /* Hint row — draw hint first, counter on top so it always wins on overlap */
-  {
-    const char *hint = m->editing
-                     ? "ENC=CHANGE  BTN/F4=DONE"
-                     : (m->current_group >= 0)
-                     ? "ENC=MOVE BTN=EDIT F4=BACK"
-                     : "ENC=MOVE BTN=SEL  F4=EXIT";
-    char cnt[12];
-    snprintf(cnt, sizeof(cnt), "%d/%d", m->cursor + 1, m->view_count);
-    uint16_t cnt_w = LCD_TextWidth(cnt, MFONT);
-    for (uint16_t fr = 0U; fr < MENU_HINT_H; fr++) {
-      uint16_t *ln = LN;
-      LCD_LineFill(ln, 0U, LCD_W, UI_BG);
-      if (fr >= txt_hint && fr < txt_hint + MCH_H) {
-        (void)mtxt(ln, (uint16_t)(MENU_X + MENU_PAD), fr - txt_hint, hint,
-                   MENU_LBL_COLOR, UI_BG);
-        (void)mtxt(ln, (uint16_t)(MENU_X + MENU_W - MENU_PAD - cnt_w), fr - txt_hint,
-                   cnt, MENU_LBL_COLOR, UI_BG);
-      }
-      push_ln((uint16_t)(hint_y + fr));
-    }
-  }
+  render_hint(m);
 
   s_rc.valid      = true;
   s_rc.group      = m->current_group;
@@ -874,7 +911,14 @@ void Menu_LoadFromSDR(Menu_Handle_t *m,
   _sq_val   = (int32_t)sq;
   _step_val = 2;
   for (uint8_t i = 0; i < 6U; i++) if (step == sv[i]) { _step_val = (int32_t)i; break; }
-  _bw_val   = (bw_hz >= 100U && bw_hz <= 24000U) ? (int32_t)bw_hz : 3000;
+  _bw_val   = (bw_hz >= 50U && bw_hz <= 24000U) ? (int32_t)bw_hz : 3000;
+  {   /* same limits as over CAT (cat_set_bw); in CW this is the CW filter */
+    MenuItem_t *it = &m->items[MENU_IDX_BW];
+    bool cw = (mode == (uint8_t)MODE_CW), am = (mode == (uint8_t)MODE_AM), fm = (mode == (uint8_t)MODE_FM);
+    it->min  = cw ? 50  : am ? 1500 : fm ? 5000  : 100;
+    it->max  = cw ? 500 : am ? 9000 : fm ? 15000 : 24000;
+    it->step = cw ? 50  : 100;
+  }
   _att_val  = (int32_t)att;
   _band_val = (int32_t)band;
   _mode_val = (int32_t)mode;
@@ -911,24 +955,19 @@ void Menu_LoadFromSDR(Menu_Handle_t *m,
   _cwrev_val     = cw_reverse ? 1 : 0;
   _cwfilter_val  = (cw_filter_hz >= 50U && cw_filter_hz <= 500U)   ? (int32_t)cw_filter_hz  : 500;
 
-  /* RF Power: Watts when PA configured, else percent */
+  /* RF Power: watts when a PA is configured, else percent.  Rounded to the
+   * nearest both ways: with 45 W a watt is more than 2 %, and rounding down
+   * twice gave the old value back on every step up. */
   s_pa_watts = pa_watts;
-  if (pa_watts > 0U) {
-    uint8_t pct = (rf_power_pct > 0U && rf_power_pct <= 100U) ? rf_power_pct : 100U;
-    int32_t w   = (int32_t)((uint32_t)pct * pa_watts / 100U);
-    if (w < 1) w = 1;
-    if (w > (int32_t)pa_watts) w = (int32_t)pa_watts;
-    _rfpwr_val                    = w;
-    m->items[MENU_IDX_RFPOWER].min    = 1;
-    m->items[MENU_IDX_RFPOWER].max    = (int32_t)pa_watts;
-    m->items[MENU_IDX_RFPOWER].step   = (pa_watts >= 50U) ? 5 : 1;
-    m->items[MENU_IDX_RFPOWER].suffix = "W";
-  } else {
-    _rfpwr_val                    = (rf_power_pct >= 5U && rf_power_pct <= 100U) ? (int32_t)rf_power_pct : 100;
-    m->items[MENU_IDX_RFPOWER].min    = 5;
-    m->items[MENU_IDX_RFPOWER].max    = 100;
-    m->items[MENU_IDX_RFPOWER].step   = 5;
-    m->items[MENU_IDX_RFPOWER].suffix = "%";
+  if (rf_power_pct > 100U) rf_power_pct = 100U;
+  {
+    MenuItem_t *it = &m->items[MENU_IDX_RFPOWER];
+    _rfpwr_val = (pa_watts > 0U) ? (int32_t)(((uint32_t)rf_power_pct * pa_watts + 50U) / 100U)
+                                 : (int32_t)rf_power_pct;
+    it->min    = 0;
+    it->max    = (pa_watts > 0U) ? (int32_t)pa_watts : 100;
+    it->step   = (pa_watts == 0U || pa_watts >= 50U) ? 5 : 1;
+    it->suffix = (pa_watts > 0U) ? "W" : "%";
   }
 
   s_rfpwr_ref = _rfpwr_val;
@@ -987,7 +1026,7 @@ void Menu_SaveToSDR(Menu_Handle_t *m,
   *digi_gain = (uint8_t)_digi_val;
   *sq        = (uint8_t)_sq_val;
   *step      = sv[(_step_val >= 0 && _step_val < 6) ? _step_val : 2];
-  *bw_hz     = (uint32_t)(_bw_val >= 100 && _bw_val <= 24000 ? _bw_val : 3000);
+  *bw_hz     = (uint32_t)(_bw_val >= 50 && _bw_val <= 24000 ? _bw_val : 3000);
   *att       = (uint8_t)_att_val;
   *band      = (uint8_t)_band_val;
   *mode      = (uint8_t)_mode_val;
@@ -999,14 +1038,10 @@ void Menu_SaveToSDR(Menu_Handle_t *m,
   *ext_pa_max_drive = (uint8_t)(_extpadrv_val >= 5 && _extpadrv_val <= 100 ? _extpadrv_val : 50);
   if (_rfpwr_val == s_rfpwr_ref) {
     *rf_power = s_rfpct_ref;
-  } else if (s_pa_watts > 0U) {
-    int32_t w = (_rfpwr_val >= 1) ? _rfpwr_val : 1;
-    uint32_t pct = (uint32_t)w * 100U / s_pa_watts;
-    if (pct < 1U)   pct = 1U;
-    if (pct > 100U) pct = 100U;
-    *rf_power = (uint8_t)pct;
   } else {
-    *rf_power = (uint8_t)(_rfpwr_val >= 5 && _rfpwr_val <= 100 ? _rfpwr_val : 100);
+    uint32_t v   = (_rfpwr_val > 0) ? (uint32_t)_rfpwr_val : 0U;
+    uint32_t pct = (s_pa_watts > 0U) ? (v * 100U + s_pa_watts / 2U) / s_pa_watts : v;
+    *rf_power = (uint8_t)((pct > 100U) ? 100U : pct);
   }
   *tx_audio_low_hz  = (uint16_t)_tx_low_val;
   *tx_audio_high_hz = (uint16_t)_tx_high_val;
