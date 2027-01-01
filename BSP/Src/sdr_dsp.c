@@ -1036,7 +1036,7 @@ static void rx_retune(DSP_State_t *dsp)
  * pitch, so the one-sided LPF cutoff is half
  * of it; below 500 Hz the narrow filter behind it sets the width.  AM: bw_hz is
  * the full RF bandwidth centred on the carrier (TS-2000 FW semantics — FW6000 =
- * ±3 kHz sidebands), so the cutoff is likewise half.  SSB/DIGI: the sideband is
+ * ±3 kHz sidebands), so the cutoff is likewise half; FM the same.  SSB/DIGI: the sideband is
  * selected in the phasing demod, so without a lower edge the filter stays
  * centred on the carrier and the cutoff equals the audio bandwidth; with one
  * (low cut, IF shift) the filter covers lo..hi of the wanted sideband only. */
@@ -1053,6 +1053,7 @@ static void chan_set_width(DSP_State_t *dsp)
       cutoff *= 0.5f;
       break;
     case MODE_AM:
+    case MODE_FM:
       cutoff *= 0.5f;
       break;
     case MODE_USB:
