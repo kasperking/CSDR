@@ -13,8 +13,8 @@ from PySide6.QtGui import QColor, QDesktopServices, QFont, QImage, QPainter, QPa
 from PySide6.QtWidgets import (
     QApplication, QButtonGroup, QCheckBox, QComboBox, QFileDialog, QFormLayout, QGridLayout,
     QGroupBox, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QMainWindow, QMessageBox,
-    QPlainTextEdit, QProgressBar, QPushButton, QSlider, QSpinBox, QTabWidget, QVBoxLayout,
-    QWidget)
+    QPlainTextEdit, QProgressBar, QPushButton, QScrollArea, QSlider, QSpinBox, QTabWidget,
+    QVBoxLayout, QWidget)
 
 import backup
 import flash_tool as ft
@@ -26,6 +26,7 @@ from memories import MemoryPage
 from recorder import Recorder
 from rigserver import PORT as RIG_PORT, RigServer
 from settings import NoWheel, SettingsPage
+from speaker import Speaker, outputs
 from stream import RATE, Balance, Capture, spectrum
 
 FMIN, FMAX = 100_000, 30_000_000
@@ -295,7 +296,9 @@ class Window(QMainWindow):
         self.centres = deque([(0.0, 14_200_000)], maxlen=200)
         self.balance = Balance()
         self.rec = Recorder()
-        self.cap.sink = self.rec.feed
+        self.spk = Speaker()
+        self.spk_retry, self.spk_rescan, self.spk_err = 0.0, True, ""
+        self.cap.sink = self._audio
         self.was_connected = False      # before a firmware update
         self.online, self.cap_retry, self.digi, self.cap_err = False, 0.0, None, ""
         self._build()
@@ -357,14 +360,22 @@ class Window(QMainWindow):
         sb.addWidget(self.lbl_status)
         sb.addWidget(self.lbl_cap)
         sb.addPermanentWidget(self.bar)
-        self.resize(1280, 780)
+        room = self.screen().availableSize()
+        self.resize(min(1300, room.width()), min(920, room.height() - 40))
 
     def _radio_tab(self):
         page = QWidget()
         root = QHBoxLayout(page)
         left, right = QVBoxLayout(), QVBoxLayout()
         root.addLayout(left, 1)
-        root.addLayout(right)
+        side = QWidget()                # scrolls on a low screen
+        side.setLayout(right)
+        right.setContentsMargins(0, 0, 0, 0)
+        area = QScrollArea(widgetResizable=True, frameShape=QScrollArea.NoFrame)
+        area.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        area.setWidget(side)
+        area.setFixedWidth(252 + area.verticalScrollBar().sizeHint().width())
+        root.addWidget(area)
 
         # connection, frequency, meter
         top = QHBoxLayout()
@@ -483,7 +494,22 @@ class Window(QMainWindow):
         self.nrl = self._ctl("rl", self._slider(0, 9, 5), lambda v: f"RL{v:02d};", "RL;")
         self.nb = self._ctl("nb", self._combo(["Off", "On"]), lambda v: f"NB{v};", "NB;")
         self.bc = self._ctl("bc", self._combo(["Off", "BC1", "BC2"]), lambda v: f"BC{v};", "BC;")
-        for name, w in (("Volume", self.vol), ("Squelch", self.sql), ("Width Hz", self.bw),
+        self.btn_spk = QPushButton("PC speaker", checkable=True, checked=self.cfg.value("speaker", "0") == "1")
+        self.btn_spk.setToolTip("Play the receiver audio on this PC (USB audio: Demod)")
+        self.btn_spk.toggled.connect(self._spk_toggle)
+        self.spk_vol = self._slider(0, 100, int(self.cfg.value("speaker_vol", 50)))
+        self.spk_vol.installEventFilter(self._no_wheel)
+        self.spk_vol.valueChanged.connect(self._spk_gain)
+        self._spk_gain()
+        self.spk_dev = QComboBox()
+        self.spk_dev.installEventFilter(self._no_wheel)
+        self.spk_dev.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self._spk_list()
+        self.spk_dev.activated.connect(self._spk_choose)
+        f.addRow("Volume", self.vol)
+        f.addRow(self.btn_spk, self.spk_vol)
+        f.addRow("Play on", self.spk_dev)
+        for name, w in (("Squelch", self.sql), ("Width Hz", self.bw),
                         ("Low cut", self.lo), ("IF shift", self.shift), ("ATT", self.att),
                         ("RF AGC", self.rfagc), ("NR", self.nr), ("NR level", self.nrl),
                         ("NB", self.nb), ("Beat cancel", self.bc)):
@@ -622,6 +648,55 @@ class Window(QMainWindow):
         if t != self.lbl_rig.text():
             self.lbl_rig.setText(t)
 
+    # ── PC loudspeaker ─────────────────────────────────────────────────────
+    def _audio(self, data):
+        """From the capture thread."""
+        self.rec.feed(data)
+        self.spk.feed(data)
+
+    def _spk_gain(self, *_):
+        self.spk.gain = (self.spk_vol.value() / 50) ** 2        # middle: as received, end: +12 dB
+
+    def _spk_list(self):
+        """Fill the list as PortAudio knows it now; the user's choice stays."""
+        want = self.cfg.value("speaker_dev", "")
+        self.spk_dev.clear()
+        for i, name in outputs():
+            self.spk_dev.addItem(name, i)
+            self.spk_dev.setItemData(self.spk_dev.count() - 1, name, Qt.ToolTipRole)
+        self.spk_dev.setCurrentIndex(max(0, self.spk_dev.findText(want)))
+
+    def _spk_choose(self, *_):
+        self.cfg.setValue("speaker_dev", self.spk_dev.currentText())
+        self._spk_toggle(self.btn_spk.isChecked())
+
+    def _spk_toggle(self, on):
+        self.cfg.setValue("speaker", "1" if on else "0")
+        self.spk.stop()
+        self.spk_retry, self.spk_rescan, self.spk_err = 0.0, True, ""
+
+    def _spk_tick(self, now):
+        """Keep the loudspeaker running while it is wanted."""
+        self.spk.mute = self.r.get("xs") != DEMOD or bool(self.r.get("tx"))
+        if not (self.btn_spk.isChecked() and self.online and self.cap.active):
+            if self.spk.active:
+                self.spk.stop()
+            return
+        if self.spk.active or now < self.spk_retry:
+            return
+        self.spk_retry = now + 3.0
+        try:
+            if self.spk_dev.currentData() is None:
+                raise RuntimeError("no output device")
+            self.spk.start(self.spk_dev.currentData())
+            self.spk_err, self.spk_rescan = "", True
+        except Exception as e:          # PortAudio: unplugged, or in exclusive use
+            self.spk_err = f"PC speaker: {e}"
+            if self.spk_rescan and not self.btn_rec.isChecked():
+                self.spk_rescan = False         # once: look for devices again
+                self.cap.stop()
+                self.cap_retry = self.spk_retry = 0.0
+
     # ── memories, recording, decoded text ──────────────────────────────────
     def _tab_changed(self, *_):
         w = self.tabs.currentWidget()
@@ -697,7 +772,8 @@ class Window(QMainWindow):
         r = self.r
         return [self.lbl_status.text(),
                 f"{r.get('freq', 0)} Hz, CAT mode {r.get('mode', '-')}, USB audio {'IQ' if r.get('xs') == IQ else 'Demod'}",
-                self.lbl_tx.text().replace("\n", "   "), f"Capture losses on the PC: {self.cap.lost}"]
+                self.lbl_tx.text().replace("\n", "   "), f"Capture losses on the PC: {self.cap.lost}",
+                f"PC speaker ran empty: {self.spk.ran_empty}, overflow: {self.spk.overflow}, late: {self.spk.late}"]
 
     def _meta(self, tool):
         m = dict(version=self.link.version)
@@ -809,6 +885,7 @@ class Window(QMainWindow):
         iq = self.r.get("xs") == IQ
         self.streams.button(IQ if iq else DEMOD).setChecked(True)
         self.cap.flush(skip=RATE // 5)          # samples of the old kind still on the way
+        self.spk.hold(0.25)
         self.balance.reset()
         self.scope.clear()
         self.scope.axis.absolute = iq
@@ -929,6 +1006,7 @@ class Window(QMainWindow):
             p.setEnabled(self.online)
         if st == "off":
             self._rec_stop("connection lost")
+            self.spk.stop()
             self.cap.stop()
             self.page_srv.can_restore, self.page_srv.uid = False, ""
             self.page_diag.clear("Not connected")
@@ -1008,19 +1086,24 @@ class Window(QMainWindow):
         now = time.monotonic()
         if self.online and "xs" in self.r and not self.cap.active and now > self.cap_retry:
             self.cap_retry = now + 3.0
+            self.spk.stop()             # start() restarts PortAudio
             try:
                 self.cap.start()
+                self._spk_list()
                 self.cap_err = ""
             except Exception as e:      # PortAudio, or no such device yet
                 self.cap_err = f"USB audio: {e}"
+        self._spk_tick(now)
         if self.online and self.r.get("tx"):
             note = "Transmitting: the spectrum is paused"
         elif self.online and self.cap.active:
             x = self.cap.last(self.fft.currentData())
             if x is not None:
                 note = self._draw(x, now)
+        if self.btn_spk.isChecked() and self.online and self.r.get("xs") == IQ:
+            note = "PC speaker is silent: the USB audio is I/Q, choose Demod" + (f".  {note}" if note else "")
         self.lbl_note.setText(note or " ")
-        self.lbl_cap.setText(self.cap_err
+        self.lbl_cap.setText(self.cap_err or self.spk_err
                              or (f"capture losses: {self.cap.lost}" if self.cap.lost else ""))
 
     def _draw(self, x, now):
@@ -1224,8 +1307,9 @@ class Window(QMainWindow):
         self.link.gui_ptt(False)
         self.rig.stop()
         for k, v in (("tx_limit", self.tx_limit.currentIndex()), ("step", self.step.currentIndex()), ("fft", self.fft.currentIndex()),
-                     ("smooth", self.smooth.value()), ("range", self.range.value())):
+                     ("smooth", self.smooth.value()), ("range", self.range.value()), ("speaker_vol", self.spk_vol.value())):
             self.cfg.setValue(k, v)
+        self.spk.stop()
         self.cap.stop()
         self.link.close()
         e.accept()
