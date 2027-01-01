@@ -1497,24 +1497,50 @@ static void csdr_usb_ring_trim(uint32_t now)
  * TX; over CAT keys the radio until RX; arrives.  With the cable pulled, the
  * PC asleep or USB Mode switched off, RX; can never arrive: release the over.
  * Only an over keyed by CAT; PTT key, VOX, keyer and TUNE have their own end.
- * A program that hangs while the PC keeps the bus alive is NOT detected. */
+ * A CAT program that hangs while the PC keeps the bus alive is NOT detected;
+ * the PC tool keys with a lease instead (CSDR_RemotePtt). */
 #define CAT_TX_USB_LOST_MS  1000U
 static bool              s_tx_from_cat    = false;
 static volatile bool     s_cat_link_reset = false;   /* set in the USB IRQ */
 static volatile uint32_t dbg_cat_tx_released = 0U;
+static bool              s_ptt_leased     = false;   /* the over ends at s_ptt_lease_ms + lease */
+static uint32_t          s_ptt_lease_ms   = 0U;
 
 static void csdr_cat_ptt_guard(uint32_t now)
 {
   static uint32_t s_sof_last = 0U, s_sof_ms = 0U;
   uint32_t sof = dbg_usb_sof_cnt;
   if (sof != s_sof_last) { s_sof_last = sof; s_sof_ms = now; }
-  if (!g_sdr.tx_mode || !s_tx_from_cat) { s_cat_link_reset = false; return; }
-  if (!s_cat_link_reset && g_sdr.usb_mode != 0U
-      && (now - s_sof_ms) < CAT_TX_USB_LOST_MS) return;
+  if (!g_sdr.tx_mode || !s_tx_from_cat) {
+    s_cat_link_reset = false;
+    s_ptt_leased     = false;
+    if (!g_sdr.tx_mode) s_tx_from_cat = false;   /* also when the key-down was refused */
+    return;
+  }
+  bool usb_lost = s_cat_link_reset || g_sdr.usb_mode == 0U
+               || (now - s_sof_ms) >= CAT_TX_USB_LOST_MS;
+  /* signed: the lease may have been renewed after the caller read `now` */
+  bool pc_lost  = s_ptt_leased && (int32_t)(now - s_ptt_lease_ms) >= (int32_t)CSDR_PTT_LEASE_MS;
+  if (!usb_lost && !pc_lost) return;
   s_cat_link_reset = false;
+  s_ptt_leased     = false;
   dbg_cat_tx_released++;
   cat_set_tx(false);
-  SDR_UI_ShowMessage("TX OFF: USB LOST");
+  SDR_UI_ShowMessage(usb_lost ? "TX OFF: USB LOST" : "TX OFF: PC LOST");
+}
+
+uint8_t CSDR_RemotePtt(CSDR_RemotePttOp_t op)
+{
+  if (op == CSDR_PTT_ON && g_sdr.usb_mode != 0U && !HW_Fault_IsCritical()) {
+    cat_set_tx(true);          /* an over the operator has keyed stays theirs */
+    s_ptt_leased = s_tx_from_cat;
+  } else if (op == CSDR_PTT_OFF && g_sdr.tx_mode && s_tx_from_cat) {
+    cat_set_tx(false);
+  }
+  /* KEEP never keys: an over the radio has ended stays ended. */
+  bool held = g_sdr.tx_mode && s_tx_from_cat && s_ptt_leased;
+  if (held) s_ptt_lease_ms = HAL_GetTick();
+  return (uint8_t)((g_sdr.tx_mode ? 1U : 0U) | (held ? 2U : 0U));
 }
 
 /* CSDR_ProcessAudioPending — public wrapper around csdr_process_audio_pending.

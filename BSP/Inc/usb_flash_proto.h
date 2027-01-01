@@ -37,6 +37,10 @@
  *  │  0x12 MENU_INFO   slot → see Menu_RemoteInfo (menu.h)                │
  *  │  0x13 MENU_VALUES first slot, dlen = count 1..60 → i32[count]        │
  *  │  0x14 MENU_SET    slot, dlen 4, i32 → i32 value now in the radio     │
+ *  │  0x15 PTT         addr 0 = off, 1 = on, 2 = keep on → u8             │
+ *  │                     bit 0 transmitting, bit 1 keyed by this command. │
+ *  │                     Without "keep on" the radio goes back to RX      │
+ *  │                     after CSDR_PTT_LEASE_MS.                         │
  *  ├──────────────────────────────────────────────────────────────────────┤
  *  │ STATUS CODES                                                         │
  *  │  0x00 OK  0x01 ERR_FLASH  0x02 ERR_ADDR  0x03 ERR_LEN  0x04 ERR_CMD │
@@ -76,7 +80,8 @@ extern "C" {
 #define FP_CMD_MENU_INFO        0x12U
 #define FP_CMD_MENU_VALUES      0x13U
 #define FP_CMD_MENU_SET         0x14U
-#define FP_TOOL_PROTO           1U      /* HELLO byte 0 */
+#define FP_CMD_PTT              0x15U
+#define FP_TOOL_PROTO           2U      /* HELLO byte 0; 2 = has PTT */
 
 /* ── Status codes ───────────────────────────────────────────────────────── */
 #define FP_STATUS_OK            0x00U

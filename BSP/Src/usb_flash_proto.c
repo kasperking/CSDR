@@ -147,6 +147,12 @@ static void exec_tool(uint8_t cmd, uint32_t slot, uint16_t dlen)
         break;
     }
 
+    case FP_CMD_PTT:
+        if (slot > CSDR_PTT_KEEP) { build_resp(FP_STATUS_ERR_ADDR, NULL, 0U); break; }
+        out[0] = CSDR_RemotePtt((CSDR_RemotePttOp_t)slot);
+        build_resp(FP_STATUS_OK, NULL, 1U);
+        break;
+
     default:
         build_resp(FP_STATUS_ERR_CMD, NULL, 0U);
         break;

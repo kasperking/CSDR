@@ -367,6 +367,13 @@ typedef struct __attribute__((packed)) {
 void CSDR_GetRemoteState(CSDR_RemoteState_t *s);
 bool CSDR_RemoteMenuSetOk(uint8_t slot);   /* false: not now (TX, menu open, fault) */
 
+/* PTT for the PC tool.  Unlike CAT TX; the over ends by itself when the PC
+ * stops asking for it: a crashed or stopped program cannot leave the radio on. */
+#define CSDR_PTT_LEASE_MS  1000U
+typedef enum { CSDR_PTT_OFF = 0, CSDR_PTT_ON = 1, CSDR_PTT_KEEP = 2 } CSDR_RemotePttOp_t;
+/* Returns bit 0 = transmitting, bit 1 = this over is held by the PC tool. */
+uint8_t CSDR_RemotePtt(CSDR_RemotePttOp_t op);
+
 void CSDR_PrepareShutdown(void);   /*!< Save settings + power-off screen, then cut power */
 void CSDR_VerifyIRQConfig(void);   /*!< IRQ priority sanity-check; call after MX_USB_DEVICE_Init() */
 
