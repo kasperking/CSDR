@@ -18,7 +18,7 @@ from PySide6.QtCore import QObject, Signal
 
 import toolproto as tp
 from flash_tool import (CMD_BLOCK64_ERASE, CMD_READ, CMD_SECTOR_ERASE, CMD_WRITE,
-                        BLOCK64_SIZE, SECTOR_SIZE, FlashTool)
+                        BLOCK64_SIZE, SECTOR_SIZE, FlashProtoError, FlashTool)
 
 USB_ID = (0x0483, 0x5740)
 REPLY_S = 0.3
@@ -30,6 +30,8 @@ SLOW = ("XS;", "FW;", "FA;", "FB;", "AG0;", "SL;", "SQ0;", "NR;", "RL;", "NB;",
         "BC;", "RA;", "XA;", "PC;", "IS;")
 # Firmware v1.19+: one STATE request covers IF, SM and these
 IN_STATE = ("IF;", "SM0;", "XS;", "FW;", "FA;", "FB;", "MD;", "PC;", "IS;")
+TEXT_S = 0.5                # decoded text: the radio keeps 64 characters, over 10 s of CW
+DIAG_S = 1.0
 MENU_S = 1.0                # settings page: read all values this often
 GUI_ALIVE_S = 1.0           # the window must have called beat() within this time
 LIVE_ITEMS = ("BW", "RF Power", "MCU Temp")     # limits or text that change
@@ -99,7 +101,14 @@ class JobFlash(FlashTool):
         self.ser, self._progress, self._done, self.total = ser, progress, 0, 0
 
     def _send(self, cmd, addr, payload, **kw):
-        r = super()._send(cmd, addr, payload, **kw)
+        for left in (3, 2, 1, 0):
+            try:
+                r = super()._send(cmd, addr, payload, **kw)
+                break
+            except FlashProtoError as e:
+                # firmware before v1.21 fails 1.5 % of the reads while USB audio runs
+                if cmd != CMD_READ or "ERR_FLASH" not in str(e) or not left:
+                    raise
         self._done += {CMD_READ: kw.get("wire_dlen", 0), CMD_WRITE: len(payload),
                        CMD_SECTOR_ERASE: SECTOR_SIZE, CMD_BLOCK64_ERASE: BLOCK64_SIZE}.get(cmd, 0)
         if self.total:
@@ -116,6 +125,8 @@ class Link(QObject):
     menu_item = Signal(object)      # one item whose limits or text may have changed
     menu_values = Signal(object)    # dict slot -> value (Signal(dict) takes str keys only)
     menu_reply = Signal(int, str)   # slot, error
+    diag = Signal(object)           # toolproto.diag()
+    text = Signal(int, str)         # decoder (0 none, 1 CW, 2 RTTY), new characters
     ptt = Signal(bool, bool, str)   # keyed, by the window (else by another program), why it ended
 
     def __init__(self, opener=serial.Serial):
@@ -129,6 +140,8 @@ class Link(QObject):
         self._tool, self._items = None, []      # HELLO answer: dict, False = old firmware
         self.watch_menu = False                 # set by the GUI while the page is visible
         self._menu_t = 0.0
+        self.watch_diag, self.zero_diag, self._diag_t = False, False, 0.0
+        self._text_t, self._text_src, self._text_at = 0.0, None, {}     # decoder -> write index
         self._calls = queue.Queue()
         self.last, self.ready = {}, False       # state as last read, for other threads
         self._ptt, self.tx_limit = None, 180
@@ -331,7 +344,7 @@ class Link(QObject):
             self._tool = None
             return False
         self.menu.emit(self._items)
-        self._emit({"can_ptt": self.proto >= 2})
+        self._emit({"can_ptt": self.proto >= 2, "proto": self.proto})
         return True
 
     def _menu_poll(self, ser):
@@ -341,6 +354,27 @@ class Link(QObject):
                 if it.label in LIVE_ITEMS:
                     self.menu_item.emit(tp.menu_item(ser, it.slot))
             self.menu_values.emit(dict(enumerate(tp.menu_values(ser, self._tool["slots"]))))
+        except tp.NoReply:
+            pass                            # STATE decides whether the radio is there
+
+    def _tool_poll(self, ser):
+        """Diagnostics and decoded text, firmware v1.21 or later."""
+        now = time.monotonic()
+        try:
+            if now - self._text_t >= TEXT_S:
+                self._text_t = now
+                src, head, s = tp.text(ser)
+                new = s
+                if src in self._text_at:
+                    n = (head - self._text_at[src]) % 64
+                    new = s[-n:] if n else ""
+                self._text_at[src] = head
+                if new or src != self._text_src:
+                    self._text_src = src
+                    self.text.emit(src, new)
+            if self.zero_diag or (self.watch_diag and now - self._diag_t >= DIAG_S):
+                self._diag_t, zero, self.zero_diag = now, self.zero_diag, False
+                self.diag.emit(tp.diag(ser, zero))
         except tp.NoReply:
             pass                            # STATE decides whether the radio is there
 
@@ -386,6 +420,7 @@ class Link(QObject):
     def _session(self, ser, port):
         self._first_xs, missed, slow = None, 0, 0
         self._tool, self._items, self._menu_t = None, [], 0.0
+        self._text_src, self._text_at, self._diag_t = None, {}, 0.0
         self.last = {}
         with self._lock:
             self._sets.clear()
@@ -444,6 +479,8 @@ class Link(QObject):
             if self._tool and self.watch_menu and not missed \
                     and time.monotonic() - self._menu_t >= MENU_S:
                 self._menu_poll(ser)
+            if self.proto >= 3 and not missed:
+                self._tool_poll(ser)
             if not todo or missed >= 3 or new.get("usb_off"):
                 self._nap(CYCLE_S - (time.monotonic() - t0))
         if self._ptt:

@@ -31,6 +31,7 @@ class Capture:
         self._s = None
         self.count = 0          # samples since start() or flush()
         self.lost = 0           # capture overflows reported by Windows
+        self.sink = None        # the recorder takes every block too
 
     @property
     def active(self):
@@ -64,6 +65,8 @@ class Capture:
             self._buf[:-n] = self._buf[n:]
             self._buf[-n:] = data
             self.count += n
+        if self.sink:
+            self.sink(data)
 
     def flush(self, skip=0):
         """Forget what came in so far and the next `skip` samples."""

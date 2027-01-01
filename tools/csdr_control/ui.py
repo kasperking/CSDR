@@ -1,5 +1,6 @@
 """CSDR Control main window."""
 import hashlib
+import os
 import sys
 import time
 from collections import deque
@@ -7,16 +8,22 @@ from collections import deque
 import numpy as np
 import pyqtgraph as pg
 from PIL import Image
-from PySide6.QtCore import QRectF, QSettings, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QFont, QImage, QPainter, QPalette, QPixmap
+from PySide6.QtCore import QRectF, QSettings, QStandardPaths, Qt, QTimer, QUrl, Signal
+from PySide6.QtGui import QColor, QDesktopServices, QFont, QImage, QPainter, QPalette, QPixmap, QTextCursor
 from PySide6.QtWidgets import (
     QApplication, QButtonGroup, QCheckBox, QComboBox, QFileDialog, QFormLayout, QGridLayout,
     QGroupBox, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QMainWindow, QMessageBox,
     QPlainTextEdit, QProgressBar, QPushButton, QSlider, QSpinBox, QTabWidget, QVBoxLayout,
     QWidget)
 
+import backup
 import flash_tool as ft
+import toolproto as tp
+from diag import DiagPage
+from firmware import ServicePage
 from link import Link, radio_ports
+from memories import MemoryPage
+from recorder import Recorder
 from rigserver import PORT as RIG_PORT, RigServer
 from settings import NoWheel, SettingsPage
 from stream import RATE, Balance, Capture, spectrum
@@ -287,6 +294,9 @@ class Window(QMainWindow):
         self.held = {}                  # control -> time until which the user owns it
         self.centres = deque([(0.0, 14_200_000)], maxlen=200)
         self.balance = Balance()
+        self.rec = Recorder()
+        self.cap.sink = self.rec.feed
+        self.was_connected = False      # before a firmware update
         self.online, self.cap_retry, self.digi, self.cap_err = False, 0.0, None, ""
         self._build()
         self.link.state.connect(self._on_state)
@@ -298,6 +308,8 @@ class Window(QMainWindow):
         self.link.menu_values.connect(self.page_set.show_values)
         self.link.menu_reply.connect(self._on_menu_reply)
         self.link.ptt.connect(self._on_ptt)
+        self.link.diag.connect(self._on_diag)
+        self.link.text.connect(self._on_text)
         self.rig = RigServer(self.link)
         self.rig.changed.connect(self._rig_state)
         self.rig_on.setChecked(self.cfg.value("rig_server", "0") == "1")
@@ -318,9 +330,22 @@ class Window(QMainWindow):
         self.page_set = SettingsPage()
         self.page_set.changed.connect(self.link.set_menu)
         self.tabs.addTab(self.page_set, "Settings")
-        self.tabs.currentChanged.connect(
-            lambda _: setattr(self.link, "watch_menu", self.tabs.currentWidget() is self.page_set))
+        self.page_mem = MemoryPage(self.cfg, dict(MODES))
+        self.page_mem.wanted.connect(self._mem_store)
+        self.page_mem.recall.connect(self._mem_recall)
+        self.tabs.addTab(self.page_mem, "Memories")
         self.tabs.addTab(self._logo_tab(), "Boot logo")
+        self.page_srv = ServicePage(self.cfg)
+        self.page_srv.may_update = self._may_update
+        self.page_srv.make_backup.connect(self._backup)
+        self.page_srv.restore.connect(self._restore)
+        self.page_srv.updating.connect(self._updating)
+        self.tabs.addTab(self.page_srv, "Backup, firmware")
+        self.page_diag = DiagPage()
+        self.page_diag.restart.connect(lambda: setattr(self.link, "zero_diag", True))
+        self.page_diag.extra = self._report_head
+        self.tabs.addTab(self.page_diag, "Diagnostics")
+        self.tabs.currentChanged.connect(self._tab_changed)
         self.tab_flash = self._flash_tab()
         corner = QPushButton("Flash…", clicked=self._unlock_flash)
         self.tabs.setCornerWidget(corner)
@@ -424,6 +449,11 @@ class Window(QMainWindow):
         row.addWidget(self.peak)
         row.addWidget(self.image_fix)
         row.addStretch(1)
+        self.btn_rec = QPushButton("Record", checkable=True)
+        self.btn_rec.setToolTip("Writes the USB audio (sound or I/Q) to a WAV file")
+        self.btn_rec.clicked.connect(self._record)
+        row.addWidget(self.btn_rec)
+        row.addWidget(QPushButton("Folder", clicked=self._rec_open))
 
         self.scope = Scope(self._near_edge)
         for vb in (self.scope.view_s, self.scope.view_w):
@@ -434,6 +464,10 @@ class Window(QMainWindow):
         self.lbl_note = QLabel()
         self.lbl_note.setStyleSheet("color:#f2c14e")
         left.addWidget(self.lbl_note)
+        self.decoded = QPlainTextEdit(readOnly=True, maximumBlockCount=500)
+        self.decoded.setFixedHeight(76)
+        self.decoded.hide()
+        left.addWidget(self.decoded)
 
         # receiver
         box = QGroupBox("Receiver")
@@ -588,6 +622,129 @@ class Window(QMainWindow):
         if t != self.lbl_rig.text():
             self.lbl_rig.setText(t)
 
+    # ── memories, recording, decoded text ──────────────────────────────────
+    def _tab_changed(self, *_):
+        w = self.tabs.currentWidget()
+        self.link.watch_menu, self.link.watch_diag = w is self.page_set, w is self.page_diag
+
+    def _mem_store(self):
+        if "freq" in self.r:
+            b = self.modes.checkedButton()
+            self.page_mem.add(self.r["freq"], b.text() if b else "USB", self.r.get("fw", 3000))
+
+    def _mem_recall(self, hz, mode, width):
+        if not self.online or self.r.get("tx"):
+            return
+        code = dict(MODES)[mode]
+        self.modes.button(code).setChecked(True)
+        self._mode(code)
+        self._set("fw", f"FW{min(width, 9999):04d};", "FW;")    # after the mode, which sets its own
+        self.tune(hz)
+
+    def _rec_dir(self):
+        d = QStandardPaths.writableLocation(QStandardPaths.MusicLocation) or os.path.expanduser("~")
+        return os.path.join(d, "CSDR")
+
+    def _rec_open(self):
+        os.makedirs(self._rec_dir(), exist_ok=True)
+        QDesktopServices.openUrl(QUrl.fromLocalFile(self._rec_dir()))
+
+    def _record(self, on):
+        if not on:
+            self.btn_rec.setChecked(True)       # _rec_stop() looks at it
+            self._rec_stop()
+            return
+        if not (self.online and self.cap.active and "xs" in self.r):
+            self.btn_rec.setChecked(False)
+            self.statusBar().showMessage("No USB audio to record", 5000)
+            return
+        iq = self.r["xs"] == IQ
+        b = self.modes.checkedButton()
+        hz = self.centres[-1][1] if iq else self.r["freq"]      # I/Q: what matters is the LO
+        try:
+            self.rec.start(self._rec_dir(), f"{hz / 1000:.3f}".rstrip("0").rstrip("."),
+                           "IQ" if iq else b.text() if b else "audio", iq)
+        except OSError as e:
+            self.btn_rec.setChecked(False)
+            QMessageBox.warning(self, "Record", str(e))
+
+    def _rec_stop(self, why=""):
+        if self.btn_rec.isChecked():
+            self.rec.stop()
+            self.btn_rec.setChecked(False)
+            self.btn_rec.setText("Record")
+            why = self.rec.error or why
+            self.statusBar().showMessage((f"Recording ended, {why}: " if why else "Recorded: ") + self.rec.path, 15000)
+
+    def _on_text(self, source, new):
+        self.decoded.setVisible(source != 0)
+        self.decoded.setToolTip({1: "CW decoder", 2: "RTTY decoder"}.get(source, ""))
+        if new:
+            bar = self.decoded.verticalScrollBar()
+            end = bar.value() == bar.maximum()
+            c = QTextCursor(self.decoded.document())    # the user's selection stays
+            c.movePosition(QTextCursor.End)
+            c.insertText(new)
+            if end:
+                bar.setValue(bar.maximum())
+
+    # ── diagnostics, backup, firmware ──────────────────────────────────────
+    def _on_diag(self, d):
+        self.page_srv.uid = d["uid"]
+        self.page_diag.show_diag(d)
+
+    def _report_head(self):
+        r = self.r
+        return [self.lbl_status.text(),
+                f"{r.get('freq', 0)} Hz, CAT mode {r.get('mode', '-')}, USB audio {'IQ' if r.get('xs') == IQ else 'Demod'}",
+                self.lbl_tx.text().replace("\n", "   "), f"Capture losses on the PC: {self.cap.lost}"]
+
+    def _meta(self, tool):
+        m = dict(version=self.link.version)
+        if self.link.proto >= 3:
+            m["uid"] = tp.diag(tool.ser)["uid"]
+        return m
+
+    def _backup(self, path):
+        names = tuple(backup.AREAS)
+
+        def run(t):
+            backup.save(path, backup.read_areas(t, names), self._meta(t))
+            return path
+        self._job("Backup", backup.size(names), run)
+
+    def _restore(self, data):
+        def run(t):
+            keep = backup.auto_path("before_restore")
+            backup.save(keep, backup.read_areas(t, data), self._meta(t))
+            return backup.write_areas(t, data) + f" (the old contents: {keep})"
+        # read the old, compare, erase, write, verify
+        self._job("Restore", 5 * sum(len(b) for b in data.values()), run)
+
+    def _may_update(self):
+        if self.r.get("tx") and self.online:
+            return "Not while transmitting"
+        return "Wait for the flash operation to finish" if self.bar.isVisible() else ""
+
+    def _updating(self, on):
+        if on:
+            self.was_connected = self.btn_conn.isChecked()
+            self.btn_conn.setChecked(False)
+        self.btn_conn.setEnabled(not on)
+        if not on and self.was_connected:
+            self._reconnect(8)
+
+    def _reconnect(self, tries):
+        """Windows needs some seconds to find the restarted radio."""
+        if self.btn_conn.isChecked():
+            return
+        self._ports()
+        self.port.setCurrentIndex(0)            # radios come first
+        if self.port.count() and self.port.currentData()[1]:
+            self.btn_conn.setChecked(True)
+        elif tries:
+            QTimer.singleShot(2000, lambda: self._reconnect(tries - 1))
+
     # ── user → radio ───────────────────────────────────────────────────────
     def _set(self, key, cmd, check):
         if not self.online:
@@ -648,6 +805,7 @@ class Window(QMainWindow):
         self._stream_changed()
 
     def _stream_changed(self):
+        self._rec_stop("the USB audio changed")
         iq = self.r.get("xs") == IQ
         self.streams.button(IQ if iq else DEMOD).setChecked(True)
         self.cap.flush(skip=RATE // 5)          # samples of the old kind still on the way
@@ -752,6 +910,11 @@ class Window(QMainWindow):
                                  + ("   SPLIT" if r.get("split") else ""))
         if r.get("xs") != old_xs:
             self._stream_changed()
+        if "proto" in new:
+            self.page_srv.can_restore = new["proto"] >= 3
+            self.link.zero_diag = new["proto"] >= 3             # also tells which radio it is
+            if new["proto"] < 3:
+                self.page_diag.clear("This firmware does not report diagnostics (v1.21 or later does)")
         if "can_ptt" in new:
             self.btn_ptt.setEnabled(new["can_ptt"])
             if not new["can_ptt"]:
@@ -765,7 +928,11 @@ class Window(QMainWindow):
         for p in self.panels:
             p.setEnabled(self.online)
         if st == "off":
+            self._rec_stop("connection lost")
             self.cap.stop()
+            self.page_srv.can_restore, self.page_srv.uid = False, ""
+            self.page_diag.clear("Not connected")
+            self.decoded.hide()
             for k in ("xs", "lo", "pitch", "sl_hz", "cw_rev"):      # may be another firmware next
                 self.r.pop(k, None)
 
@@ -831,6 +998,12 @@ class Window(QMainWindow):
 
     def _tick(self):
         self.link.beat()
+        if self.btn_rec.isChecked():
+            if self.rec.active:
+                s = self.rec.samples // RATE
+                self.btn_rec.setText(f"Stop {s // 60}:{s % 60:02d}")
+            else:
+                self._rec_stop()
         note = ""
         now = time.monotonic()
         if self.online and "xs" in self.r and not self.cap.active and now > self.cap_retry:
@@ -889,7 +1062,7 @@ class Window(QMainWindow):
             self._preview(result)
 
     def _log(self, s):
-        for w in (self.log_logo, self.log_flash):
+        for w in (self.log_logo, self.log_flash, self.page_srv.log):
             w.appendPlainText(time.strftime("%H:%M:%S  ") + s)
 
     def _ask(self, title, text):
@@ -1042,11 +1215,12 @@ class Window(QMainWindow):
             self._job("Flash erase", r[1], lambda t: t.erase_range(*r, verbose=False))
 
     def closeEvent(self, e):
-        if self.bar.isVisible():
+        if self.bar.isVisible() or self.page_srv.busy:
             QMessageBox.information(self, "CSDR Control", "Wait for the flash operation to finish.")
             e.ignore()
             return
         self.timer.stop()
+        self._rec_stop()
         self.link.gui_ptt(False)
         self.rig.stop()
         for k, v in (("tx_limit", self.tx_limit.currentIndex()), ("step", self.step.currentIndex()), ("fft", self.fft.currentIndex()),

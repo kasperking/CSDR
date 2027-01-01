@@ -3,6 +3,7 @@ import struct
 from collections import namedtuple
 
 HELLO, STATE, MENU_INFO, MENU_VALUES, MENU_SET, PTT = 0x10, 0x11, 0x12, 0x13, 0x14, 0x15
+DIAG, TEXT, RESTART = 0x16, 0x17, 0x18
 PTT_OFF, PTT_ON, PTT_KEEP = 0, 1, 2     # the radio drops PTT 1 s after the last ON or KEEP
 OK, ERR_CMD = 0, 4
 ERRORS = {2: "no such setting", 5: "not now: the radio transmits or its menu is open",
@@ -12,6 +13,8 @@ T_BOOL, T_INT, T_ENUM, T_ACTION, T_GROUP, T_INFO, T_TIME = range(7)     # MenuIt
 
 # CSDR_RemoteState_t (csdr_app.h)
 _STATE = struct.Struct("<6Ii4h2H2hH7B")
+# CSDR_RemoteDiag_t
+_DIAG = struct.Struct("<5I19II6I7I2I2B")
 _NAMES = ("freq other lo bw sl_hz fwd_mw marker rit shift dbm10 pitch swr_x100 supply_mv "
           "pa_temp_c10 mcu_temp flags mode band vfo att_x2 pc alc cpu").split()
 # SDR_Mode_t -> CAT mode code; DIGU/DIGL keep the codes that set them
@@ -74,6 +77,30 @@ def ptt(ser, op):
     if st != OK or not d:
         raise NoReply
     return bool(d[0] & 1), bool(d[0] & 2)
+
+
+def diag(ser, zero=False):
+    """Dict of CSDR_RemoteDiag_t; zero: the audio peaks start again after this answer."""
+    st, d = request(ser, DIAG, int(zero))
+    if st != OK or len(d) < _DIAG.size:
+        raise NoReply
+    v = _DIAG.unpack(d[:_DIAG.size])
+    return dict(uptime_ms=v[0], uid="%08X%08X%08X" % v[1:4], cyc_per_us=v[4], audio=v[5:24],
+                sai_lost=v[24], usb=v[25:31], crash=v[31:38], stack_free=v[38], hw_faults=v[39],
+                pa_state=v[40], pa_fault=v[41], zeroed=zero)
+
+
+def text(ser):
+    """(source: 0 none, 1 CW, 2 RTTY; write index modulo 64; last characters)."""
+    st, d = request(ser, TEXT)
+    if st != OK or len(d) < 68:
+        raise NoReply
+    return d[0], d[1], d[4:4 + d[2]].decode("latin1")
+
+
+def restart(ser):
+    """Restart without saving; False = not now."""
+    return request(ser, RESTART)[0] == OK
 
 
 def menu_item(ser, slot):
