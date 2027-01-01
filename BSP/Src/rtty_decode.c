@@ -512,6 +512,8 @@ bool RTTY_Poll(void)
     return changed;
 }
 
+uint8_t RTTY_TextHead(void) { return s_head; }
+
 void RTTY_GetText(char *buf, uint8_t max_chars)
 {
     if (!buf || max_chars == 0U) return;

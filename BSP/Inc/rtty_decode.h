@@ -89,6 +89,9 @@ void RTTY_FeedAudio(float sample);
  * true when the text ring changed (new printable char or space). */
 bool RTTY_Poll(void);
 
+/* Write index of the text ring (0..RTTY_TEXT_LEN-1). */
+uint8_t RTTY_TextHead(void);
+
 /* Copy the last max_chars decoded characters (null-terminated) into buf,
  * oldest-to-newest — same contract as CWDec_GetText. */
 void RTTY_GetText(char *buf, uint8_t max_chars);

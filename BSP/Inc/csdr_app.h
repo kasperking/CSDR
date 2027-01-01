@@ -374,6 +374,34 @@ typedef enum { CSDR_PTT_OFF = 0, CSDR_PTT_ON = 1, CSDR_PTT_KEEP = 2 } CSDR_Remot
 /* Returns bit 0 = transmitting, bit 1 = this over is held by the PC tool. */
 uint8_t CSDR_RemotePtt(CSDR_RemotePttOp_t op);
 
+/* Answer to FP_CMD_DIAG.  Times in CPU cycles; fields only get added at the end. */
+typedef struct __attribute__((packed)) {
+  uint32_t uptime_ms;
+  uint32_t uid[3];             /* MCU unique ID: which radio a backup came from */
+  uint32_t cyc_per_us;
+  uint32_t audio[19];          /* RuntimeDiag_Audio_t */
+  uint32_t sai_lost;           /* audio blocks never processed */
+  uint32_t usb[6];             /* USB_Audio_Handle_t rx_overrun .. dropped_packets */
+  uint32_t crash[7];           /* RuntimeDiag_Crash_t: what ended the previous run */
+  uint32_t stack_free;         /* bytes of stack never used */
+  uint32_t hw_faults;          /* HW_FAULT_* */
+  uint8_t  pa_state, pa_fault; /* PA_State_t, PA_Fault_t */
+} CSDR_RemoteDiag_t;
+void CSDR_GetRemoteDiag(CSDR_RemoteDiag_t *d, bool zero_audio);
+
+/* Answer to FP_CMD_TEXT: the decoder's last `count` characters, oldest first.
+ * `head` moves by one for each new character (modulo 64), which tells the PC how
+ * many of them it has not seen. */
+#define CSDR_REMOTE_TEXT_LEN  64U
+typedef struct __attribute__((packed)) {
+  uint8_t source;              /* 0 = no decoder runs, 1 = CW, 2 = RTTY */
+  uint8_t head, count, reserved;
+  char    text[CSDR_REMOTE_TEXT_LEN];
+} CSDR_RemoteText_t;
+void CSDR_GetRemoteText(CSDR_RemoteText_t *t);
+
+bool CSDR_RemoteRestart(void);   /* false: transmitting or a save is running */
+
 void CSDR_PrepareShutdown(void);   /*!< Save settings + power-off screen, then cut power */
 void CSDR_VerifyIRQConfig(void);   /*!< IRQ priority sanity-check; call after MX_USB_DEVICE_Init() */
 

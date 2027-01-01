@@ -457,6 +457,7 @@ static void csdr_update_waterfall(void);
 static void csdr_refresh_display(void);
 static void menu_apply_cb(void);
 static void csdr_menu_load(void);
+static void csdr_restart_poll(void);
 /* ATT value the menu was loaded with.  The RF AGC moves g_sdr.att_db while the
  * menu is open, so only a difference from this value is a user edit. */
 static uint8_t s_menu_att_ref = 0U;
@@ -1998,6 +1999,7 @@ void CSDR_Loop(void)
     RuntimeDiag_WatchdogKick();
     PWR_Poll();
     FlashProto_Process();
+    csdr_restart_poll();
     if (g_sdr.usb_mode != 0U) {
       if ((now_c - s_crit_cat_ms) >= 10U) {
         s_crit_cat_ms = now_c;
@@ -2500,6 +2502,7 @@ void CSDR_Loop(void)
   /* Flash protocol: execute any pending command and send response.
    * Runs before CAT_FlushTX so the CDC TX is free when CAT needs it. */
   FlashProto_Process();
+  csdr_restart_poll();
 
   /* CAT TX flush — single call site, runs every main-loop tick (~1 ms).
    * Positioned AFTER CAT_Process so new responses are drained on the same
@@ -2583,6 +2586,82 @@ bool CSDR_RemoteMenuSetOk(uint8_t slot)
   if (Menu_IsOpen(&g_menu) || HW_Fault_IsCritical()) return false;
   return !CSDR_TxHwActive() || slot == MENU_IDX_RFPOWER || slot == MENU_IDX_MICGAIN
       || slot == MENU_IDX_DIGIDRIVE;
+}
+
+_Static_assert(sizeof(RuntimeDiag_Audio_t) == 19U * 4U && sizeof(RuntimeDiag_Crash_t) == 7U * 4U,
+               "CSDR_RemoteDiag_t no longer matches");
+/* One answer fits in a frame and does not end on a full 64 B packet. */
+_Static_assert(sizeof(CSDR_RemoteDiag_t) <= 252U && (sizeof(CSDR_RemoteDiag_t) + 4U) % 64U != 0U,
+               "CSDR_RemoteDiag_t size");
+
+void CSDR_GetRemoteDiag(CSDR_RemoteDiag_t *d, bool zero_audio)
+{
+  volatile uint32_t *a = (volatile uint32_t *)&g_audio_diag;
+  const volatile uint32_t *c = (const volatile uint32_t *)&g_crash;
+
+  d->uptime_ms  = HAL_GetTick();
+  d->uid[0]     = HAL_GetUIDw0();
+  d->uid[1]     = HAL_GetUIDw1();
+  d->uid[2]     = HAL_GetUIDw2();
+  d->cyc_per_us = SystemCoreClock / 1000000U;
+  for (uint32_t i = 0U; i < 19U; i++) {
+    d->audio[i] = a[i];
+    if (zero_audio) a[i] = 0U;
+  }
+  d->sai_lost = rx_overrun_count;
+  d->usb[0]   = g_usb_audio.rx_overrun;
+  d->usb[1]   = g_usb_audio.rx_overrun_write;
+  d->usb[2]   = g_usb_audio.rx_underrun;
+  d->usb[3]   = g_usb_audio.tx_overrun;
+  d->usb[4]   = g_usb_audio.tx_underrun;
+  d->usb[5]   = g_usb_audio.dropped_packets;
+  for (uint32_t i = 0U; i < 7U; i++) d->crash[i] = c[i];
+  d->stack_free = RuntimeDiag_StackFree();
+  d->hw_faults  = g_hw_fault_mask;
+  d->pa_state   = (uint8_t)PA_Protect_GetState();
+  d->pa_fault   = (uint8_t)PA_Protect_GetFault();
+}
+
+void CSDR_GetRemoteText(CSDR_RemoteText_t *t)
+{
+  _Static_assert(CSDR_REMOTE_TEXT_LEN == CWDEC_TEXT_LEN && CSDR_REMOTE_TEXT_LEN == RTTY_TEXT_LEN,
+                 "text rings of another size");
+  char buf[CSDR_REMOTE_TEXT_LEN + 1U] = {0};
+  memset(t, 0, sizeof(*t));
+  if (g_sdr.cw_decode_on && g_sdr.mode == MODE_CW) {
+    t->source = 1U;
+    t->head   = g_cw_dec.head;
+    CWDec_GetText(&g_cw_dec, buf, (uint8_t)sizeof(buf));
+  } else if (g_sdr.rtty_decode_on && csdr_rtty_mode(g_sdr.mode)) {
+    t->source = 2U;
+    t->head   = RTTY_TextHead();
+    RTTY_GetText(buf, (uint8_t)sizeof(buf));
+  }
+  t->count = (uint8_t)strlen(buf);
+  memcpy(t->text, buf, sizeof(t->text));
+}
+
+/* The PC has written settings or calibration to the flash: the radio reads them
+ * only at boot, and its next save would overwrite them.  Restart without saving;
+ * the delay lets the answer leave. */
+#define RESTART_DELAY_MS  100U
+static uint32_t s_restart_ms = 0U;       /* 0 = none asked for */
+
+bool CSDR_RemoteRestart(void)
+{
+  if (CSDR_TxHwActive() || Flash_SaveBusy()) return false;
+  s_restart_ms = HAL_GetTick() | 1U;
+  return true;
+}
+
+static void csdr_restart_poll(void)
+{
+  if (s_restart_ms == 0U || (HAL_GetTick() - s_restart_ms) < RESTART_DELAY_MS) return;
+  if (CSDR_TxHwActive()) { s_restart_ms = 0U; return; }      /* keyed meanwhile */
+  PA_Bias_SetEnable(false);
+  csdr_spk_set_tx_mute(true);            /* no click from the stopping codec clocks */
+  (void)csdr_hp_write(csdr_hp_level(0U));
+  NVIC_SystemReset();
 }
 
 /* Called from CDC_Close (USB disconnect) to flush stale parser state so the

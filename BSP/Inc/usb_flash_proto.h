@@ -41,6 +41,12 @@
  *  │                     bit 0 transmitting, bit 1 keyed by this command. │
  *  │                     Without "keep on" the radio goes back to RX      │
  *  │                     after CSDR_PTT_LEASE_MS.                         │
+ *  │  0x16 DIAG        addr 1 = zero the audio peaks after reading        │
+ *  │                     → CSDR_RemoteDiag_t                              │
+ *  │  0x17 TEXT        → CSDR_RemoteText_t: decoded CW / RTTY text        │
+ *  │  0x18 RESTART     restarts 0.1 s later WITHOUT saving the settings:  │
+ *  │                     makes the radio use settings written to flash.   │
+ *  │                     ERR_BUSY while transmitting or saving            │
  *  ├──────────────────────────────────────────────────────────────────────┤
  *  │ STATUS CODES                                                         │
  *  │  0x00 OK  0x01 ERR_FLASH  0x02 ERR_ADDR  0x03 ERR_LEN  0x04 ERR_CMD │
@@ -81,7 +87,10 @@ extern "C" {
 #define FP_CMD_MENU_VALUES      0x13U
 #define FP_CMD_MENU_SET         0x14U
 #define FP_CMD_PTT              0x15U
-#define FP_TOOL_PROTO           2U      /* HELLO byte 0; 2 = has PTT */
+#define FP_CMD_DIAG             0x16U
+#define FP_CMD_TEXT             0x17U
+#define FP_CMD_RESTART          0x18U
+#define FP_TOOL_PROTO           3U      /* HELLO byte 0; 2 = has PTT, 3 = DIAG to RESTART */
 
 /* ── Status codes ───────────────────────────────────────────────────────── */
 #define FP_STATUS_OK            0x00U

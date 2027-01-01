@@ -416,7 +416,7 @@ void RuntimeDiag_VfoReport(uint32_t glyph_count, uint32_t skip_count,
 volatile RuntimeDiag_Crash_t g_crash;
 
 /* Unused stack is filled so that its lowest use can be read back over SWD
- * (tools/audio_diag.py stack). */
+ * (tools/audio_diag.py stack) or by RuntimeDiag_StackFree. */
 #define STACK_PAINT          0xDEADC0DEUL
 extern void *_sbrk(ptrdiff_t incr);
 
@@ -425,6 +425,15 @@ static void diag_paint_stack(void)
   uint32_t *p  = (uint32_t *)(((uint32_t)_sbrk(0) + 3U) & ~3U);
   uint32_t *sp = (uint32_t *)(__get_MSP() - 128U);
   while (p < sp) *p++ = STACK_PAINT;
+}
+
+uint32_t RuntimeDiag_StackFree(void)
+{
+  const uint32_t *p  = (const uint32_t *)(((uint32_t)_sbrk(0) + 3U) & ~3U);
+  const uint32_t *sp = (const uint32_t *)__get_MSP();
+  const uint32_t *lo = p;
+  while (p < sp && *p == STACK_PAINT) p++;
+  return (uint32_t)(p - lo) * 4U;
 }
 
 static void crash_bkp_open(void)

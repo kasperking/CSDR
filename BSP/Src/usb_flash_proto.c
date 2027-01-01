@@ -153,6 +153,24 @@ static void exec_tool(uint8_t cmd, uint32_t slot, uint16_t dlen)
         build_resp(FP_STATUS_OK, NULL, 1U);
         break;
 
+    case FP_CMD_DIAG: {
+        CSDR_RemoteDiag_t d;
+        CSDR_GetRemoteDiag(&d, slot == 1U);
+        build_resp(FP_STATUS_OK, (const uint8_t *)&d, (uint16_t)sizeof(d));
+        break;
+    }
+
+    case FP_CMD_TEXT: {
+        CSDR_RemoteText_t t;
+        CSDR_GetRemoteText(&t);
+        build_resp(FP_STATUS_OK, (const uint8_t *)&t, (uint16_t)sizeof(t));
+        break;
+    }
+
+    case FP_CMD_RESTART:
+        build_resp(CSDR_RemoteRestart() ? FP_STATUS_OK : FP_STATUS_ERR_BUSY, NULL, 0U);
+        break;
+
     default:
         build_resp(FP_STATUS_ERR_CMD, NULL, 0U);
         break;

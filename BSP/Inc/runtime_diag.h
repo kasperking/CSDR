@@ -169,6 +169,7 @@ typedef struct {
 } RuntimeDiag_Crash_t;
 extern volatile RuntimeDiag_Crash_t g_crash;
 
+uint32_t RuntimeDiag_StackFree(void);     /* bytes of stack never used; ~0.2 ms */
 void RuntimeDiag_BootCause(void);        /* before the RCC reset flags are cleared */
 void RuntimeDiag_WatchdogStart(void);    /* cannot be stopped again except by a reset */
 /* Call from every loop that keeps the main loop waiting for more than ~1 s.

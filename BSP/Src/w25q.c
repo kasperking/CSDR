@@ -94,6 +94,12 @@ HAL_StatusTypeDef W25Q_Init(W25Q_Handle_t *dev, SPI_HandleTypeDef *hspi,
   dev->present = false;
   dev->jedec_id = 0U;
 
+  /* Stop SCK while the RX FIFO is full.  Without it a USB audio interrupt in the
+   * middle of a receive overran the FIFO: 1.5 % of the 256 B reads failed while
+   * the PC was recording.  Set here because CubeMX writes main.c. */
+  hspi->Init.MasterReceiverAutoSusp = SPI_MASTER_RX_AUTOSUSP_ENABLE;
+  if (HAL_SPI_Init(hspi) != HAL_OK) return HAL_ERROR;
+
   _CS_H(dev);
   HAL_Delay(5U);
 
