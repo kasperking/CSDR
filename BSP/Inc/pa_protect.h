@@ -128,6 +128,13 @@ void PA_Protect_FastAlcTick(void);
 void PA_Protect_OnTxStart(void);
 
 /**
+  * @brief A PTT Auto Tune has ended and the over goes on at full drive.
+  *        Starts the SWR filter from the tuner's result and holds it there until
+  *        the SWR readings no longer contain the points of the search.
+  */
+void PA_Protect_OnTuneDone(uint16_t swr_x100);
+
+/**
   * @brief Notify that TX has stopped.
   *        Resets foldback state on voluntary TX→RX transition.
   *        Call from csdr_apply_tx() on the RX path.

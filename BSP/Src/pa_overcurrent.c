@@ -174,6 +174,7 @@ bool PA_OC_HandleFaultInLoop(void)
 
     /* Cập nhật UI: TX=OFF, màn hình vẽ lại trạng thái RX */
     g_sdr.tx_mode       = false;
+    g_sdr.cat_tx_dirty  = true;    /* lượt phát lại trong 200 ms này cũng phải nhả phần cứng */
     g_sdr.display_dirty = 0xFFU;
 
     return true;

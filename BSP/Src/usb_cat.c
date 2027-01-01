@@ -7,6 +7,7 @@
  */
 
 #include "usb_cat.h"
+#include "csdr_app.h"   /* CSDR_FREQ_MIN/MAX_HZ */
 #include "stm32h7xx_hal.h"
 #include <string.h>
 #include <stdio.h>
@@ -1079,6 +1080,16 @@ static uint32_t cat_swr_to_meter(uint32_t swr_x100)
 /* =========================================================
  * Command executor
  * ========================================================= */
+/* Frequency of an FA/FB SET; false outside the radio's range (as the knob). */
+static bool cat_parse_freq(const char *s, uint32_t *f)
+{
+    uint64_t v = 0U;   /* 11 digits do not fit in 32 bits */
+    for (uint8_t i = 0U; i < 11U && s[i] >= '0' && s[i] <= '9'; i++)
+        v = v * 10U + (uint64_t)(s[i] - '0');
+    *f = (uint32_t)v;
+    return v >= CSDR_FREQ_MIN_HZ && v <= CSDR_FREQ_MAX_HZ;
+}
+
 static void cat_exec(CAT_Handle_t *cat, const char *cmd, char *resp)
 {
     resp[0]       = '\0';
@@ -1089,8 +1100,10 @@ static void cat_exec(CAT_Handle_t *cat, const char *cmd, char *resp)
         if (cmd[2] == '\0') {
             cat_build_FA(cat, resp);
         } else {
-            uint32_t f = cat_parse_u(&cmd[2], 11U);
-            if (cat->active_vfo == 1U) {
+            uint32_t f;
+            if (!cat_parse_freq(&cmd[2], &f)) {
+                cat_mark_malformed(cmd); cat_copy(resp, "?;");
+            } else if (cat->active_vfo == 1U) {
                 cat->vfo_b_freq = f;
                 if (cat->cb.set_vfo_b_freq) cat->cb.set_vfo_b_freq(f);
             } else if (cat->cb.set_freq) {
@@ -1105,8 +1118,10 @@ static void cat_exec(CAT_Handle_t *cat, const char *cmd, char *resp)
         if (cmd[2] == '\0') {
             cat_build_FB(cat, resp);
         } else {
-            uint32_t f = cat_parse_u(&cmd[2], 11U);
-            if (cat->active_vfo == 1U) {
+            uint32_t f;
+            if (!cat_parse_freq(&cmd[2], &f)) {
+                cat_mark_malformed(cmd); cat_copy(resp, "?;");
+            } else if (cat->active_vfo == 1U) {
                 /* VFO B = active slot (freq_hz) — defer LO retune via set_freq */
                 if (cat->cb.set_freq) cat->cb.set_freq(f);
             } else {

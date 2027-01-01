@@ -397,15 +397,16 @@ static void atu_finish(bool ok)
                   s_tune.best_c_tx, s_tune.best_bypass);
     s_tune.result = 1U;
   } else {
-    /* Aborted: fall back to bypass rather than leaving whatever half-searched
-     * L/C happened to be latched in the antenna path.  Key already released
-     * but the release drain still running → park it, ATU_Poll applies it
-     * once the relays are cold. */
+    /* Aborted: back to the stored solution, or bypass when there is none —
+     * never leave whatever half-searched L/C happened to be latched.  Key
+     * already released but the release drain still running → park it,
+     * ATU_Poll applies it once the relays are cold. */
     if (!g_sdr.tx_mode && atu_rf_live()) {
       s_recall_pending = true;
-      s_defer_bypass   = true;
+      s_defer_bypass   = false;
+      s_recall_freq    = g_sdr.freq_hz;
     } else {
-      atu_apply(0U, 0U, false, true);
+      atu_mem_recall(g_sdr.tx_mode ? s_tune.freq_hz : g_sdr.freq_hz);
     }
     g_atu.status  = (uint8_t)ATU_STATUS_FAILED;
     s_tune.result = 2U;
@@ -420,7 +421,7 @@ static void atu_finish(bool ok)
   else if (good && ti == s_auto_skip_idx) s_auto_skip_idx = ATU_IDX_NONE;
   if (ok && ti == s_retune_idx) s_retune_idx = ATU_IDX_NONE;
   /* Split: tuned the TX bucket — restore the RX match on release. */
-  if (ok && ti != atu_mem_idx(g_sdr.freq_hz)) s_tx_override = true;
+  if (!s_recall_pending && ti != atu_mem_idx(g_sdr.freq_hz)) s_tx_override = true;
 
   if (s_tune.ptt_hold) {
     s_tune.ptt_hold = false;
@@ -528,12 +529,12 @@ void ATU_Init(void)
 void ATU_SetEnabled(bool on)
 {
   /* USER CODE BEGIN ATU_SetEnabled_0 */
-  if (ATU_IsTuning()) return;
+  if (ATU_IsTuning() || atu_rf_live()) return;   /* both directions move relays */
   g_atu.enabled = on;
   if (!on) {
     atu_apply(0U, 0U, false, true);        /* out of the RF path entirely */
     g_atu.status = (uint8_t)ATU_STATUS_IDLE;
-  } else if (!atu_rf_live()) {
+  } else {
     atu_mem_recall(g_sdr.freq_hz);
   }
   /* USER CODE END ATU_SetEnabled_0 */
@@ -848,7 +849,7 @@ void ATU_MemClear(void)
   /* USER CODE BEGIN ATU_MemClear_0 */
   memset(s_mem, 0, sizeof(s_mem));
   s_mem_dirty = true;
-  if (!g_sdr.tx_mode && !ATU_IsTuning() && g_atu.enabled)
+  if (!atu_rf_live() && !ATU_IsTuning() && g_atu.enabled)
     atu_apply(0U, 0U, false, true);
   /* USER CODE END ATU_MemClear_0 */
 }

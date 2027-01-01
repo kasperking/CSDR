@@ -138,6 +138,12 @@ static inline float ext_alc_pct_of_range(float adc_pct)
     return adc_pct * (EXT_ALC_FS_MV / k_ext_alc_range_mv[r]);
 }
 
+/* After a PTT Auto Tune the first SWR windows still hold the search points:
+ * keep the tuner's result until a clean window is in. */
+#define TUNE_SWR_HOLD_MS  250U
+static bool     s_swr_hold    = false;
+static uint32_t s_swr_hold_ms = 0U;
+
 static void update_filters(void)
 {
     /* swr_prot_x100: coupler REF-gain cal only, no leak subtraction —
@@ -153,7 +159,9 @@ static void update_filters(void)
 
     /* SWR and temperature: slow IIR (α=0.1) — τ ≈ 200 ms at 20 ms tick.
      * Suppresses SSB peaks, ADC noise, and relay-switching transients. */
-    s_filt_swr  = s_filt_swr  * 0.9f + new_swr  * 0.1f;
+    if (s_swr_hold && (HAL_GetTick() - s_swr_hold_ms) >= TUNE_SWR_HOLD_MS) s_swr_hold = false;
+    if (!s_swr_hold)
+        s_filt_swr = s_filt_swr * 0.9f + new_swr * 0.1f;
     s_filt_temp = s_filt_temp * 0.9f + new_temp  * 0.1f;
 
     /* Current: faster IIR (α=0.3) — τ ≈ 67 ms — for quicker soft foldback.
@@ -224,6 +232,7 @@ void PA_Protect_Init(void)
 void PA_Protect_OnTxStart(void)
 {
     s_tx_start_ms = HAL_GetTick();
+    s_swr_hold    = false;
 
     /* Seed IIR filters with pre-TX readings so the state machine starts from
      * a known-good baseline rather than the cold-boot defaults.  This prevents
@@ -245,6 +254,13 @@ void PA_Protect_OnTxStart(void)
      * correction from a different band/frequency into the new TX. */
     s_pwr_env      = 0.0f;
     s_pwr_corr_pct = 100.0f;
+}
+
+void PA_Protect_OnTuneDone(uint16_t swr_x100)
+{
+    s_filt_swr    = (swr_x100 > 2000U) ? 2000.0f : (float)swr_x100;
+    s_swr_hold    = true;
+    s_swr_hold_ms = HAL_GetTick();
 }
 
 void PA_Protect_OnTxStop(void)

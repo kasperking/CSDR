@@ -6,16 +6,14 @@
   *
   *  ── Where the chain lives / why it rides the shared CTL bus ─────────────
   *  2026-11-20: the ATU relays + their 2-chip shift chain sit on the PA BOARD,
-  *  behind the PA FPC.  The chain is still NOT daisy-chained from the BPF
-  *  595 (that one stays alone in the congested BPF area on the main board),
-  *  but its SER/SRCLK now share CTL_SDO/CTL_SCK with the BPF 595, the PE4312
-  *  and the MCP4822 (ctl_bus.h) — each device keeps its own latch, so a
+  *  behind the PA FPC.  Its SER/SRCLK share CTL_SDO/CTL_SCK with the PE4312
+  *  and the MCP4822 (ctl_bus.h; the BPF 595 has its own SER/SRCLK pins) — each device keeps its own latch, so a
   *  frame for one never moves another's outputs.  This saves 2 FPC pins and
   *  2 long cross-board traces versus the old 4 dedicated pins.
   *
   *  Price of sharing: other devices' frames leave junk in the ATU shift
   *  register.  Two defences keep a noise spike on ATU_RCLK from latching it:
-  *    - CtlBus_FrameDone() (called at the end of every BPF/ATT/DAC frame)
+  *    - CtlBus_FrameDone() (called at the end of every ATT/DAC frame)
   *      re-shifts the current word without latching, so the shift register
   *      always holds what is already on the relays;
   *    - ATU_Poll() re-latches that word once per second in RX (self-heal:
@@ -203,7 +201,8 @@ void ATU_Init(void);
 
 /**
   * @brief  Enable/disable the tuner.  Disabling forces bypass immediately.
-  *         Safe to call at any time; ignored while a tune is running.
+  *         Ignored while transmitting or tuning (relays would switch under RF):
+  *         read g_atu.enabled back.
   */
 void ATU_SetEnabled(bool on);
 
@@ -226,7 +225,8 @@ void ATU_SetBypass(bool on);
   */
 bool ATU_StartTune(void);
 
-/** @brief  Abort a running cycle and drop TX; keeps the best word so far. */
+/** @brief  Abort a running cycle and drop TX; the relays go back to the stored
+  *         solution for the frequency, or to bypass when there is none. */
 void ATU_AbortTune(void);
 
 /** @brief  true while a tune cycle is in progress. */

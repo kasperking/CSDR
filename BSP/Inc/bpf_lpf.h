@@ -7,8 +7,8 @@
   *
   *  ── BPF (4× SN74CBT3253 dual 4:1 FET mux, 2 banks of {QSD-side, ant-side}
   *         pair, driven by one 74AHC595 shift register — NOT direct GPIO) ──
-  *  PA5 CTL_SCK   – 595 shift clock (SRCLK) — shared control bus, ctl_bus.h
-  *  PA6 CTL_SDO   – 595 serial data in (SER) — shared control bus
+  *  PC3_C BPF_SCK – 595 shift clock (SRCLK) — own pin, not the CTL bus
+  *  PC2_C BPF_SER – 595 serial data in (SER) — own pin
   *  PC4 BPF_RCLK  – 595 storage-register latch (pulse HIGH then LOW to commit)
   *  PC5 BPF_OE    – 595 chip output-enable, active-LOW. Tri-states Q0..Q7
   *                  (all mux OE pins float) when HIGH. Pull-ups on the 3253

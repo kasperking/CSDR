@@ -171,6 +171,10 @@ bool    Menu_GetRfAgc(void);
 /* ── Apply callback type ─────────────────────────────── */
 typedef void (*MenuApplyFn)(void);
 
+/* Called before and after every edit to load the live radio state again
+ * (Menu_LoadFromSDR plus the values that are set one by one). */
+void Menu_SetReloadCb(MenuApplyFn fn);
+
 /**
   * @brief  Load SDR state vào menu trước khi mở.
   */

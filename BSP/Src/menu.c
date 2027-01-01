@@ -103,6 +103,11 @@ static const char *rtty_baud_strs[]  = { "45.45", "50", "75" };
 static const char *rtty_shift_strs[] = { "170", "425", "850" };
 
 static MenuApplyFn s_apply_cb = NULL;
+static MenuApplyFn s_reload_cb = NULL;
+/* RF Power is edited in whole watts: an untouched value must give back the
+ * exact percentage it came from (97 % of 20 W is not 19 W = 95 %). */
+static int32_t s_rfpwr_ref = -1;
+static uint8_t s_rfpct_ref = 100U;
 
 static void apply_clock(void)
 {
@@ -131,11 +136,13 @@ static void apply_spk(void)
 }
 
 /* ATU: push straight into the tuner module.  ATU_SetEnabled/SetBypass move
- * relays, and both refuse to do so while transmitting or mid-tune, so these
- * are safe to fire from the menu at any moment. */
+ * relays: the first refuses while transmitting or mid-tune, the second waits
+ * for RX, so these are safe to fire from the menu at any moment. */
 static void apply_atu_on(void)
 {
   ATU_SetEnabled(_atuon_val != 0);
+  if (g_atu.enabled != (_atuon_val != 0)) SDR_UI_ShowMessage("TX: STOP TX FIRST");
+  _atuon_val  = g_atu.enabled ? 1 : 0;
   _atubyp_val = g_atu.bypass ? 1 : 0;   /* disabling forces bypass */
 }
 
@@ -487,6 +494,32 @@ void Menu_Init(Menu_Handle_t *m)
   /* USER CODE END Menu_Init_0 */
 }
 
+/* ATU state is owned by atu.c, not by the settings blob — read it back so the
+ * group always shows the live relay/enable state. */
+static void menu_load_atu(void)
+{
+  _atuon_val   = g_atu.enabled   ? 1 : 0;
+  _atuauto_val = g_atu.auto_tune ? 1 : 0;
+  _atubyp_val  = g_atu.bypass    ? 1 : 0;
+}
+
+void Menu_SetReloadCb(MenuApplyFn fn) { s_reload_cb = fn; }
+
+/* The apply callback writes ALL items back.  Bring them up to date before an
+ * edit (CAT may have changed any of them since the menu opened) and after it
+ * (the radio may have refused the edit, e.g. a mode change during TX). */
+static void menu_refresh_values(void)
+{
+  if (s_reload_cb) s_reload_cb();
+  menu_load_atu();
+}
+
+static void menu_apply(void)
+{
+  if (s_apply_cb) s_apply_cb();
+  menu_refresh_values();
+}
+
 /* ════ Navigation ════ */
 void Menu_Toggle(Menu_Handle_t *m)
 {
@@ -499,11 +532,7 @@ void Menu_Toggle(Menu_Handle_t *m)
     SDR_UI_GetClock(&ch, &cm, &cs);
     _clk_val = (int32_t)((uint32_t)ch * 3600U + (uint32_t)cm * 60U + cs);
     _utcofs_val = GPS_NMEA_GetUtcOffset();
-    /* ATU state is owned by atu.c, not by the settings blob — read it back
-     * here so the group always opens showing the live relay/enable state. */
-    _atuon_val   = g_atu.enabled   ? 1 : 0;
-    _atuauto_val = g_atu.auto_tune ? 1 : 0;
-    _atubyp_val  = g_atu.bypass    ? 1 : 0;
+    menu_load_atu();
     _fan_val     = Fan_IsEnabled() ? 1 : 0;
     _spk_val     = CSDR_IsSpeakerAuto() ? 1 : 0;
     m->time_field = 0U;
@@ -525,6 +554,7 @@ static void change_val(Menu_Handle_t *m, int32_t d)
 {
   MenuItem_t *it = Menu_CurrentItem(m);
   if (!it) return;
+  menu_refresh_values();
   int32_t v = *it->value_ptr;
   if (it->type == MENU_TYPE_INT) {
     v += d * it->step;
@@ -545,7 +575,7 @@ static void change_val(Menu_Handle_t *m, int32_t d)
   }
   *it->value_ptr = v;
   if (it->on_change) it->on_change();
-  if (s_apply_cb) s_apply_cb();
+  menu_apply();
 }
 
 void Menu_Up(Menu_Handle_t *m)
@@ -594,7 +624,8 @@ void Menu_Select(Menu_Handle_t *m)
     }
   } else if (it->type != MENU_TYPE_ACTION && it->type != MENU_TYPE_INFO) {
     m->editing = !m->editing;
-    if (!m->editing && s_apply_cb) s_apply_cb();
+    menu_refresh_values();
+    if (!m->editing) menu_apply();
   }
   Menu_Render(m);
 }
@@ -608,7 +639,8 @@ void Menu_Confirm(Menu_Handle_t *m)
   }
   m->editing    = false;
   m->time_field = 0U;
-  if (s_apply_cb) s_apply_cb();
+  menu_refresh_values();
+  menu_apply();
   Menu_Render(m);
 }
 
@@ -899,6 +931,8 @@ void Menu_LoadFromSDR(Menu_Handle_t *m,
     m->items[MENU_IDX_RFPOWER].suffix = "%";
   }
 
+  s_rfpwr_ref = _rfpwr_val;
+  s_rfpct_ref = rf_power_pct;
   s_apply_cb = apply_cb;
   /* USER CODE END Menu_LoadFromSDR_0 */
 }
@@ -963,7 +997,9 @@ void Menu_SaveToSDR(Menu_Handle_t *m,
   *ext_pa           = (_extpa_val != 0);
   *ext_pa_delay_ms  = (uint8_t)(_extpadly_val >= 0 && _extpadly_val <= 50 ? _extpadly_val : 25);
   *ext_pa_max_drive = (uint8_t)(_extpadrv_val >= 5 && _extpadrv_val <= 100 ? _extpadrv_val : 50);
-  if (s_pa_watts > 0U) {
+  if (_rfpwr_val == s_rfpwr_ref) {
+    *rf_power = s_rfpct_ref;
+  } else if (s_pa_watts > 0U) {
     int32_t w = (_rfpwr_val >= 1) ? _rfpwr_val : 1;
     uint32_t pct = (uint32_t)w * 100U / s_pa_watts;
     if (pct < 1U)   pct = 1U;
